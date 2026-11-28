@@ -1,13 +1,15 @@
-// kcpp_media.h — read-only media views over shared storage (pixels, audio
+// kcpp_media.h — read-only media over shared storage (pixels, audio
 // samples) for the sdcpp boundary. Owned by Koboldcpp.
 //
-// A KcppImage owns or borrows its pixels (HWC, interleaved uint8) and a
-// KcppAudio owns or borrows its samples (interleaved float), through a
-// shared_ptr. Both hand out plain sd_image_t / sd_audio_t views for the sdcpp
-// boundary. All operations are read-only: derived media (resize, flipped_mask)
-// are new objects and never mutate their source. Borrowed views keep their
-// owner alive through the shared_ptr, so they remain valid as long as the
-// media object itself.
+// A KcppImage owns its pixels (HWC, interleaved uint8) and a KcppAudio owns
+// its samples (interleaved float) through a shared_ptr. Both hand out plain
+// interleaved buffers for the sdcpp boundary (the [C,W,H]/[C,N] tensor shape
+// of the library's sd_tensor_t handles is metadata only — the library reads
+// the buffer as an interleaved sd::Image/sd::Audio), and from_tensor copies
+// sdcpp result tensors back. All operations are read-only: derived media
+// (resize, flipped_mask) are new objects and never mutate their source.
+// Borrowed views keep their owner alive through the shared_ptr, so they
+// remain valid as long as the media object itself.
 //
 // The media encoders live here too (PNG base64, animated GIF/WebP, MJPG AVI),
 // so the rest of the sdcpp boundary only deals with encoded strings.
@@ -42,10 +44,9 @@ struct KcppImage {
     // null image on failure
     static KcppImage from_b64(const std::string& b64);
 
-    // old API bridge: copy of a vendored sd_image_t (replaced by a borrowed
-    // result view once the sdcpp results move to tensors); null image on an
-    // invalid source
-    static KcppImage from_sd_image(const sd_image_t&);
+    // copy of a U8 [C,W,H] image tensor, or of frame `frame` of a U8 [C,W,H,T]
+    // video tensor; null image on an invalid source
+    static KcppImage from_tensor(const sd_tensor_t* tensor, int frame = 0);
 
     // center-crop to the target aspect, resize to exact w/h, convert to c
     // channels; short-circuits when the target already matches; null image
@@ -65,45 +66,30 @@ struct KcppImage {
     // PNG's text chunk (empty: none); empty string on failure
     std::string png_base64(const std::string& metadata = "") const;
 
-    // old API boundary: borrows the pixels; a null image views as {0,0,0,nullptr}
-    sd_image_t view() const;
-
     // copy count pixels, converting between channel counts (the vendored
     // stb_image_resize only handles a single channel count); false when the
     // conversion is unsupported
     static bool convert_pixels(const uint8_t* src, uint32_t src_c,
                                uint8_t* dst, uint32_t dst_c, size_t count);
-
-    /* future api
-    static KcppImage from_tensor(const sd_tensor_t*); // borrowed result/preview view
-    */
 };
 
+// a list of KcppImages (e.g. reference images, preview frames)
 struct KcppAudio;
 
-// a list of KcppImages (e.g. reference images, preview frames)
 struct KcppImages {
-    KcppImages() = default;
-    // copied views hold pointers into the source's pixel storage: rebuild
-    KcppImages(const KcppImages& other) : items_(other.items_), views_stale_(true) {}
-    KcppImages& operator=(const KcppImages& other) {
-        items_ = other.items_;
-        views_stale_ = true;
-        return *this;
-    }
-
-    // build a list by copying a source frame array; with max_dimension > 0,
-    // frames longer than it are scaled down to fit it, preserving the aspect
-    // ratio. Empty on a null/count <= 0 source or a failed frame resize.
-    static KcppImages from_sd_images(const sd_image_t* frames, int count,
-                                     uint32_t max_dimension = 0);
+    // copies of U8 [C,W,H] image tensors (or of video-tensor frames); with
+    // max_dimension > 0, frames longer than it are scaled down to fit it,
+    // preserving the aspect ratio. Empty on a null/count <= 0 source or a
+    // failed frame resize.
+    static KcppImages from_tensors(const sd_tensor_t* const* frames, int count,
+                                   uint32_t max_dimension = 0);
 
     bool empty() const { return items_.empty(); }
     size_t size() const { return items_.size(); }
     const KcppImage& at(size_t i) const { return items_[i]; }
     const KcppImage& operator[](size_t i) const { return items_[i]; }
-    void push_back(const KcppImage& img) { items_.push_back(img); views_stale_ = true; }
-    void clear() { items_.clear(); views_stale_ = true; }
+    void push_back(const KcppImage& img) { items_.push_back(img); }
+    void clear() { items_.clear(); }
 
     // animated encoders: base64 of the encoded file; empty on failure (the
     // frames must be non-empty, valid and of the same size)
@@ -112,23 +98,8 @@ struct KcppImages {
     std::string mjpg_avi_base64(int fps, int quality,
                                 const KcppAudio* audio = nullptr) const;
 
-    // old API boundary: views owned by *this, invalidated by push_back/clear
-    // (views are only needed while the sdcpp call is in flight)
-    sd_image_t* views() const {
-        if (views_stale_) {
-            views_.resize(items_.size());
-            for (size_t i = 0; i < items_.size(); ++i) {
-                views_[i] = items_[i].view();
-            }
-            views_stale_ = false;
-        }
-        return views_.data();
-    }
-
 private:
     std::vector<KcppImage> items_;
-    mutable std::vector<sd_image_t> views_;
-    mutable bool views_stale_ = true;
 };
 
 // an audio track: interleaved float PCM plus sample-rate/channel metadata
@@ -147,122 +118,52 @@ struct KcppAudio {
     // base64 audio file (any format the kcpp decoder reads) at its natural
     // rate/channels, no resampling; null audio on failure
     static KcppAudio from_b64(const std::string& b64audio);
-
-    // old API bridge: copy of a vendored sd_audio_t (interleaved; replaced by a
-    // borrowed result view once the sdcpp results move to tensors); null audio
-    // on an invalid source
-    static KcppAudio from_sd_audio(const sd_audio_t&);
-
-    // old API boundary: borrows the samples; a null audio views as {0,0,0,nullptr}
-    sd_audio_t view() const;
-
-    /* future api
-    static KcppAudio from_tensor(const sd_audio_t*); // borrowed result view
-    */
 };
 
 // a list of KcppAudios (e.g. reference audios)
 struct KcppAudios {
-    KcppAudios() = default;
-    // copied views hold pointers into the source's sample storage: rebuild
-    KcppAudios(const KcppAudios& other) : items_(other.items_), views_stale_(true) {}
-    KcppAudios& operator=(const KcppAudios& other) {
-        items_ = other.items_;
-        views_stale_ = true;
-        return *this;
-    }
-
     bool empty() const { return items_.empty(); }
     size_t size() const { return items_.size(); }
     const KcppAudio& at(size_t i) const { return items_[i]; }
     const KcppAudio& operator[](size_t i) const { return items_[i]; }
-    void push_back(const KcppAudio& audio) { items_.push_back(audio); views_stale_ = true; }
-    void clear() { items_.clear(); views_stale_ = true; }
-
-    // old API boundary: views owned by *this, invalidated by push_back/clear
-    // (views are only needed while the sdcpp call is in flight)
-    sd_audio_t* views() const {
-        if (views_stale_) {
-            views_.resize(items_.size());
-            for (size_t i = 0; i < items_.size(); ++i) {
-                views_[i] = items_[i].view();
-            }
-            views_stale_ = false;
-        }
-        return views_.data();
-    }
+    void push_back(const KcppAudio& audio) { items_.push_back(audio); }
+    void clear() { items_.clear(); }
 
 private:
     std::vector<KcppAudio> items_;
-    mutable std::vector<sd_audio_t> views_;
-    mutable bool views_stale_ = true;
 };
 
 // owner for one sdcpp generation result. It keeps the result alive and frees it
-// with the matching API function; image()/audio() hand out borrowed views that
-// keep this owner alive through their shared_ptr. A copied KcppResult shares
-// the same result.
+// with sd_result_free(); image()/audio() hand out borrowed views that keep this
+// owner alive through their shared_ptr. A copied KcppResult shares the same
+// result.
 class KcppResult {
 public:
     KcppResult() = default;
 
-    // take ownership of a generation result (null resets to an empty result)
-    void adopt_image(sd_image_generation_result_t* result);
-    void adopt_video(sd_video_generation_result_t* result);
+    // take ownership of an image or video result (null resets to empty)
+    void adopt(sd_result_t* result);
     void reset() { state_.reset(); }
 
     bool valid() const { return state_ != nullptr; }
     size_t size() const { return state_ ? state_->count : 0; }
-    int fps() const { return state_ ? state_->fps : 0; }
+    int fps() const;
 
     // borrowed view of one frame; null when the index is out of range
     KcppImage image(size_t index) const;
     // borrowed view of the optional audio track; null audio when absent
     KcppAudio audio() const;
-    // the library's generation info for an image, or the shared video info
+    // the library's generation info for this frame
     const char* generation_info(size_t index) const;
 
 private:
     struct State {
-        sd_image_generation_result_t* image_result = nullptr;
-        sd_video_generation_result_t* video_result = nullptr;
+        sd_result_t* result = nullptr;
+        sd_result_kind_t kind = SD_RESULT_INVALID;
         size_t count = 0;
-        int fps = 0;
 
         ~State() {
-            if (image_result != nullptr) {
-                free_sd_image_generation_result(image_result);
-            }
-            if (video_result != nullptr) {
-                free_sd_video_generation_result(video_result);
-            }
-        }
-
-        const sd_image_t* frame(size_t index) const {
-            if (index >= count) {
-                return nullptr;
-            }
-            if (video_result != nullptr) {
-                return &video_result->frames[index];
-            }
-            if (image_result != nullptr) {
-                return &image_result->items[index].image;
-            }
-            return nullptr;
-        }
-
-        const sd_audio_t* audio() const {
-            return video_result != nullptr ? video_result->audio : nullptr;
-        }
-
-        const char* generation_info(size_t index) const {
-            if (video_result != nullptr) {
-                return video_result->generation_info;
-            }
-            if (image_result != nullptr && index < count) {
-                return image_result->items[index].generation_info;
-            }
-            return nullptr;
+            sd_result_free(result);
         }
     };
 

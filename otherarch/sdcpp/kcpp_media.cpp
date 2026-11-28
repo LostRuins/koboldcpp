@@ -210,14 +210,36 @@ KcppImage KcppImage::from_b64(const std::string& b64)
                      std::shared_ptr<const uint8_t>(storage, storage->data())};
 }
 
-KcppImage KcppImage::from_sd_image(const sd_image_t& image)
+KcppImage KcppImage::from_tensor(const sd_tensor_t* tensor, int frame)
 {
-    if (image.width == 0 || image.height == 0 || image.channel == 0 || image.data == nullptr) {
+    if (tensor == nullptr) {
         return KcppImage{};
     }
+    const size_t rank = sd_tensor_rank(tensor);
+    if (rank != 3 && rank != 4) {
+        return KcppImage{};
+    }
+    if (sd_tensor_type(tensor) != SD_TENSOR_U8) {
+        return KcppImage{};
+    }
+    const int64_t C = sd_tensor_dim(tensor, 0);
+    const int64_t W = sd_tensor_dim(tensor, 1);
+    const int64_t H = sd_tensor_dim(tensor, 2);
+    const int64_t T = (rank == 4) ? sd_tensor_dim(tensor, 3) : 1;
+    if (C <= 0 || W <= 0 || H <= 0 || T <= 0 || frame < 0 || frame >= (int)T) {
+        return KcppImage{};
+    }
+    const uint8_t* data = static_cast<const uint8_t*>(sd_tensor_data(tensor));
+    if (data == nullptr) {
+        return KcppImage{};
+    }
+    const uint32_t c = (uint32_t)C, w = (uint32_t)W, h = (uint32_t)H;
+    const size_t plane = (size_t)w * h;
+    const size_t frame_offset = (size_t)frame * plane * c;
+    // the tensor buffer is interleaved HWC, same as our storage
     auto storage = std::make_shared<std::vector<uint8_t>>(
-        image.data, image.data + (size_t)image.width * image.height * image.channel);
-    return KcppImage{image.width, image.height, image.channel,
+        data + frame_offset, data + frame_offset + plane * c);
+    return KcppImage{w, h, c,
                      std::shared_ptr<const uint8_t>(storage, storage->data())};
 }
 
@@ -361,14 +383,6 @@ std::string KcppImage::png_base64(const std::string& metadata) const
     return result;
 }
 
-sd_image_t KcppImage::view() const
-{
-    if (!valid()) {
-        return sd_image_t{0, 0, 0, nullptr};
-    }
-    return sd_image_t{w, h, c, const_cast<uint8_t*>(data())};
-}
-
 KcppAudio KcppAudio::from_b64(const std::string& b64audio)
 {
     if (b64audio.empty()) {
@@ -395,64 +409,46 @@ KcppAudio KcppAudio::from_b64(const std::string& b64audio)
                      std::shared_ptr<const float>(storage, storage->data())};
 }
 
-KcppAudio KcppAudio::from_sd_audio(const sd_audio_t& audio)
-{
-    if (audio.sample_rate == 0 || audio.channels == 0 || audio.sample_count == 0 || audio.data == nullptr) {
-        return KcppAudio{};
-    }
-    const size_t count = (size_t)audio.sample_count * audio.channels;
-    auto storage = std::make_shared<std::vector<float>>(audio.data, audio.data + count);
-    return KcppAudio{audio.sample_rate, audio.channels, (uint64_t)count,
-                     std::shared_ptr<const float>(storage, storage->data())};
-}
-
-sd_audio_t KcppAudio::view() const
-{
-    if (!valid()) {
-        return sd_audio_t{0, 0, 0, nullptr};
-    }
-    return sd_audio_t{sample_rate, channels,
-                      sample_count / channels,
-                      const_cast<float*>(data())};
-}
-
-KcppImages KcppImages::from_sd_images(const sd_image_t* frames, int count,
-                                      uint32_t max_dimension)
+KcppImages KcppImages::from_tensors(const sd_tensor_t* const* frames, int count,
+                                    uint32_t max_dimension)
 {
     KcppImages images;
     if (frames == nullptr || count <= 0) {
         return images;
     }
     for (int i = 0; i < count; ++i) {
-        const sd_image_t& source = frames[i];
+        const KcppImage source = KcppImage::from_tensor(frames[i]);
+        if (!source.valid()) {
+            fprintf(stderr, "KcppImages::from_tensors: failed to copy frame %d\n", i);
+            return KcppImages{};
+        }
         if (max_dimension == 0 ||
-            (source.width <= max_dimension && source.height <= max_dimension)) {
-            images.push_back(KcppImage::from_sd_image(source));
+            (source.w <= max_dimension && source.h <= max_dimension)) {
+            images.push_back(source);
             continue;
         }
 
         // scale down so the long edge fits, preserving the aspect ratio
         uint32_t target_w;
         uint32_t target_h;
-        if (source.width >= source.height) {
+        if (source.w >= source.h) {
             target_w = max_dimension;
             target_h = std::max(1u, static_cast<uint32_t>(
-                static_cast<uint64_t>(source.height) * max_dimension / source.width));
+                static_cast<uint64_t>(source.h) * max_dimension / source.w));
         } else {
             target_h = max_dimension;
             target_w = std::max(1u, static_cast<uint32_t>(
-                static_cast<uint64_t>(source.width) * max_dimension / source.height));
+                static_cast<uint64_t>(source.w) * max_dimension / source.h));
         }
 
-        std::vector<uint8_t> pixels((size_t)target_w * target_h * source.channel);
-        if (source.data == nullptr || source.channel == 0 ||
-            !stbir_resize_uint8(source.data, source.width, source.height, 0,
-                                pixels.data(), target_w, target_h, 0, source.channel)) {
-            fprintf(stderr, "KcppImages::from_sd_images: failed to resize frame %d\n", i);
+        std::vector<uint8_t> pixels((size_t)target_w * target_h * source.c);
+        if (!stbir_resize_uint8(source.data(), source.w, source.h, 0,
+                                pixels.data(), target_w, target_h, 0, source.c)) {
+            fprintf(stderr, "KcppImages::from_tensors: failed to resize frame %d\n", i);
             return KcppImages{};
         }
         auto storage = std::make_shared<std::vector<uint8_t>>(std::move(pixels));
-        images.push_back(KcppImage{target_w, target_h, source.channel,
+        images.push_back(KcppImage{target_w, target_h, source.c,
                                    std::shared_ptr<const uint8_t>(storage, storage->data())});
     }
     return images;
@@ -486,61 +482,82 @@ std::string KcppImages::mjpg_avi_base64(int fps, int quality, const KcppAudio* a
     return encode_to_base64(status, data, len);
 }
 
-void KcppResult::adopt_image(sd_image_generation_result_t* result)
+void KcppResult::adopt(sd_result_t* result)
 {
     if (result == nullptr) {
         reset();
         return;
     }
     auto state = std::make_shared<State>();
-    state->image_result = result;
-    state->count = result->count > 0 ? (size_t)result->count : 0;
+    state->result = result;
+    state->kind = sd_result_get_kind(result);
+    state->count = sd_result_get_image_count(result);
     state_ = std::move(state);
 }
 
-void KcppResult::adopt_video(sd_video_generation_result_t* result)
+int KcppResult::fps() const
 {
-    if (result == nullptr) {
-        reset();
-        return;
+    if (!state_ || state_->kind != SD_RESULT_VIDEO) {
+        return 0;
     }
-    auto state = std::make_shared<State>();
-    state->video_result = result;
-    state->count = result->frame_count > 0 ? (size_t)result->frame_count : 0;
-    state->fps = result->fps;
-    state_ = std::move(state);
+    return sd_result_get_fps(state_->result);
 }
 
+// Individual frame access is intentional: sd_result_get_video() assembles a
+// contiguous [C,W,H,T] tensor on first access (a full extra copy).
 KcppImage KcppResult::image(size_t index) const
 {
-    if (!state_) {
+    if (!state_ || index >= state_->count) {
         return KcppImage{};
     }
-    const sd_image_t* source = state_->frame(index);
-    if (source == nullptr || source->data == nullptr ||
-        source->width == 0 || source->height == 0 || source->channel == 0) {
+    const sd_tensor_t* tensor = sd_result_get_image(state_->result, index);
+    if (tensor == nullptr ||
+        sd_tensor_type(tensor) != SD_TENSOR_U8 ||
+        sd_tensor_rank(tensor) != 3) {
         return KcppImage{};
     }
-    return KcppImage{source->width, source->height, source->channel,
-                     std::shared_ptr<const uint8_t>(state_, source->data)};
+    const int64_t c = sd_tensor_dim(tensor, 0);
+    const int64_t w = sd_tensor_dim(tensor, 1);
+    const int64_t h = sd_tensor_dim(tensor, 2);
+    const auto* data = static_cast<const uint8_t*>(sd_tensor_data(tensor));
+    if (data == nullptr || c <= 0 || w <= 0 || h <= 0) {
+        return KcppImage{};
+    }
+    return KcppImage{(uint32_t)w, (uint32_t)h, (uint32_t)c,
+                     std::shared_ptr<const uint8_t>(state_, data)};
 }
 
 KcppAudio KcppResult::audio() const
 {
-    if (!state_) {
+    if (!state_ || state_->kind != SD_RESULT_VIDEO) {
         return KcppAudio{};
     }
-    const sd_audio_t* source = state_->audio();
-    if (source == nullptr || source->data == nullptr ||
-        source->sample_rate == 0 || source->channels == 0 || source->sample_count == 0) {
+    const sd_audio_t* source = sd_result_get_audio(state_->result);
+    if (source == nullptr || source->data == nullptr) {
         return KcppAudio{};
     }
-    return KcppAudio{source->sample_rate, source->channels,
-                     (uint64_t)source->sample_count * source->channels,
-                     std::shared_ptr<const float>(state_, source->data)};
+    const sd_tensor_t* samples = source->data;
+    if (sd_tensor_type(samples) != SD_TENSOR_F32 ||
+        sd_tensor_rank(samples) != 2) {
+        return KcppAudio{};
+    }
+    const int64_t channels = sd_tensor_dim(samples, 0);
+    const int64_t sample_count = sd_tensor_dim(samples, 1);
+    const auto* data = static_cast<const float*>(sd_tensor_data(samples));
+    if (data == nullptr || channels <= 0 || sample_count <= 0) {
+        return KcppAudio{};
+    }
+    // KcppAudio::sample_count counts all interleaved floats.
+    return KcppAudio{(uint32_t)source->sample_rate,
+                     (uint32_t)channels,
+                     (uint64_t)channels * (uint64_t)sample_count,
+                     std::shared_ptr<const float>(state_, data)};
 }
 
 const char* KcppResult::generation_info(size_t index) const
 {
-    return state_ ? state_->generation_info(index) : nullptr;
+    if (!state_ || index >= state_->count) {
+        return nullptr;
+    }
+    return sd_result_get_generation_info(state_->result, index);
 }
