@@ -12840,11 +12840,15 @@ class _BeaverNetLocalCall:
         completed = False
         connection_type = http.client.HTTPSConnection if self.local.scheme == "https" else http.client.HTTPConnection
         try:
+            if self.cancelled:
+                return
             self.connection = connection_type(self.local.hostname, self.local.port, timeout=10)
             try:
                 self.connection.connect()
             except OSError as error:
                 self._send_error("connect", f"Can't reach local KoboldCpp: {error}")
+                return
+            if self.cancelled:
                 return
             self.connection.sock.settimeout(None)
             request_headers = {key: value for key, value in self.headers.items() if key in ("content-type", "accept", "x-beavernet-hop")}
@@ -12879,7 +12883,7 @@ class _BeaverNetLocalCall:
                     self.connection.close()
                 except Exception:
                     pass
-            self.finished(self.request_id, self.method, self.path, completed)
+            self.finished(self, self.method, self.path, completed)
 
 
 def run_beavernet_worker(args, api_key, worker_slots=None):
@@ -12943,14 +12947,16 @@ def run_beavernet_worker(args, api_key, worker_slots=None):
         models_ready = threading.Event()
         session_closed = threading.Event()
 
-        def call_finished(request_id, method, path, completed):
+        def call_finished(call, method, path, completed, calls=calls, calls_lock=calls_lock,
+                          pending=pending, draining=draining, models_ready=models_ready):
             with calls_lock:
-                calls.pop(request_id, None)
+                if calls.get(call.request_id) is call:
+                    calls.pop(call.request_id)
                 idle = not calls and not pending
             if completed and method == "GET" and path == "/v1/models":
                 models_ready.set()
             if draining[0] and idle:
-                websocket.close(1001, "Drained")
+                call.websocket.close(1001, "Drained")
 
         try:
             # Keep the conservative legacy ceiling until the server advertises its
@@ -13002,8 +13008,8 @@ def run_beavernet_worker(args, api_key, worker_slots=None):
                     welcomed = True
                     retry_delay = 1
                     limits = message.get("limits") if isinstance(message.get("limits"), dict) else {}
-                    if isinstance(limits.get("max_in"), int) and limits["max_in"] > 0:
-                        max_body_size = min(local_size_limit, limits["max_in"])
+                    # max_in limits messages sent to BeaverNet, not incoming bodies.
+                    # Bodies may span many frames, up to our --maxrequestsize.
                     if isinstance(limits.get("max_frame"), int) and limits["max_frame"] > 0:
                         local_frame_limit = local_size_limit + _BEAVERNET_BODY_FRAME_OVERHEAD
                         websocket.max_frame_size = min(local_frame_limit, limits["max_frame"])
@@ -13062,9 +13068,13 @@ def run_beavernet_worker(args, api_key, worker_slots=None):
                     request_id = message.get("id")
                     pending.pop(request_id, None)
                     with calls_lock:
-                        call = calls.get(request_id)
+                        call = calls.pop(request_id, None)
+                        idle = not calls and not pending
                     if call:
                         call.cancel()
+                    if draining[0] and idle:
+                        websocket.close(1001, "Drained")
+                        break
                 elif message_type == "drain":
                     draining[0] = True
                     with calls_lock:
