@@ -38,6 +38,8 @@
 #include "src/core/option_types.h"
 #include "src/model.h"
 #include "src/model_definition.h"
+#include "src/api/generation.h"
+#include "src/model/vae/geometry.hpp"
 #include "src/model_loader.h"
 #include "src/model_io/gguf_io.h"
 #include "src/model_io/safetensors_io.h"
@@ -412,12 +414,12 @@ struct SDLoadParams {
     lora_apply_mode_t lora_apply_mode = LORA_APPLY_AT_RUNTIME;
 };
 
-struct model_info: public sd_model_info {
-    /* from base class:
-        int version;
-        int vae_scale_factor;
-        int spatial_multiple;
-    */
+struct model_info {
+    // from the former sdcpp kcpp_sd::sd_model_info (stable-diffusion.cpp, removed
+    // with the sdcpp API change); now computed in get_model_info below
+    int version         = 0;
+    int vae_scale_factor = 0;
+    int spatial_multiple = 0;
 
     bool is_flux1;
     bool is_flux2;
@@ -822,9 +824,26 @@ static void progress_callback(int step, int steps, float time, void* data)
 
 static model_info get_model_info(sd_ctx_t* ctx)
 {
-    auto base = sd_get_model_info(ctx);
     model_info res = {};
-    *static_cast<sd_model_info*>(&res) = base;
+    // replaces the old sdcpp-side kcpp_sd::sd_get_model_info (removed with
+    // stable-diffusion.cpp); the scale composition mirrors generation_program.cpp
+    try {
+        auto& engine           = *ctx->engine;
+        const auto& definition = engine.model_definition();
+        const auto& settings   = engine.config.context;
+        // a TAE replaces the VAE (and with it the format override), as in component_bindings
+        const bool mandatory_tae = definition.version == VERSION_SDXS_512_DS || definition.version == VERSION_SDXS_09;
+        const bool tae           = settings.taesd_path && *settings.taesd_path && (!settings.tae_preview_only || mandatory_tae);
+        const auto vae_version   = definition.traits.vae_format_override && !tae
+                                       ? sd::vae::version_for_format(settings.vae_format, definition.version)
+                                       : definition.version;
+        res.vae_scale_factor = sd_version_is_pid(definition.version) ? 1 : sd::vae::spatial_scale(vae_version);
+        res.version          = (int)definition.version;
+        res.spatial_multiple = res.vae_scale_factor * definition.geometry.diffusion_down_factor;
+    } catch (const std::exception& e) {
+        // leave the fields zeroed; the next generation will report the proper error
+        printf("KCPP SD: model info probe failed: %s\n", e.what());
+    }
 
     SDVersion loadedsdver = (SDVersion)res.version;
     res.is_wan = (loadedsdver == SDVersion::VERSION_WAN2 || loadedsdver == SDVersion::VERSION_WAN2_2_I2V || loadedsdver == SDVersion::VERSION_WAN2_2_TI2V);
@@ -848,11 +867,18 @@ static model_info get_model_info(sd_ctx_t* ctx)
         || model_def->traits.is_inpaint
         || model_def->traits.is_control)
         res.supports_ref_image = false;
-    else if (model_def->traits.is_unet_edit || loadedsdver == VERSION_PID)
-        res.supports_ref_image = true;
-    else
-        res.supports_ref_image = (std::string(model_def->ref_image_preset) != "default");
-
+    else {
+        res.supports_ref_image =
+            model_def->traits.is_unet_edit || loadedsdver == VERSION_PID ||
+            sd_version_is_flux(loadedsdver) || sd_version_is_flux2(loadedsdver) || sd_version_is_flux3(loadedsdver) ||
+            sd_version_is_qwen_image(loadedsdver) || sd_version_is_mage_flow(loadedsdver) || sd_version_is_longcat(loadedsdver) ||
+            //sd_version_is_z_image(loadedsdver) ||
+            sd_version_is_boogu_image(loadedsdver) ||
+            (loadedsdver == VERSION_MOSS_IMAGE) ||
+            sd_version_is_anima(loadedsdver) || loadedsdver == VERSION_FIBO2 ||
+            sd_version_is_llada_image(loadedsdver) || sd_version_is_krea2(loadedsdver) ||
+            sd_version_is_minimax_h3_image(loadedsdver);
+    }
     res.is_video_model = model_def && model_def->traits.supports_video_generation;
 
     return res;
@@ -2252,15 +2278,8 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
         printf("\nSetting to Video Generation Mode!\n");
     }
 
-    // preload the LoRAs with the initial multipliers
-    std::vector<sd_lora_t> lora_specs = klp.lora_map.get_lora_specs(klp.lora_dynamic && klp.lora_cache);
-    if(lora_specs.size()>0)
-    {
-        printf("  applying %zu LoRAs...\n", lora_specs.size());
-        set_lora_cache(new_params->sd_ctx, klp.lora_cache);
-        apply_loras(new_params->sd_ctx, lora_specs);
-        set_lora_cache(new_params->sd_ctx, false);
-    }
+    // load-time LoRAs stay in klp.lora_map and are merged (with their multipliers)
+    // into every generation's LoRA list in sdtype_generate (gp.lora_map = klp.lora_map)
 
     //load upscaler if provided
     if (klp.upscaler_filename!="") {

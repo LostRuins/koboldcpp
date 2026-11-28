@@ -364,7 +364,7 @@ namespace sd::dgl::models {
         split_mode_          = trim(params.split_mode);
         backend_spec_        = trim(params.backend);
         params_backend_spec_ = trim(params.params_backend);
-        ggml_log_set(sd_ggml_log_callback, nullptr);
+        kcpp_sd_ggml_log_set();
 
         sd::ParallelScope tensor_scope(model_.tensor_executor.get());
         ModelLoader loader;
