@@ -34,7 +34,7 @@ namespace sd::dgl::models {
 
     bool ImageUpscaler::init(ImageUpscalerParams params) {
         params_ = std::move(params);
-        ggml_log_set(sd_ggml_log_callback, nullptr);
+        kcpp_sd_ggml_log_set();
         ModelLoader loader;
         if (!loader.init_from_file_and_convert_name(params_.path, "", VERSION_ESRGAN)) {
             LOG_ERROR("init upscaler model loader failed: '%s'", params_.path.c_str());
