@@ -3686,7 +3686,9 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             if (!result_image.valid()) {
                 continue;
             }
-            std::string meta_image_info = get_image_info_text(jsonresults[i], i);
+            std::string meta_image_info = jsonresults[i]
+                ? get_image_info_text(jsonresults[i], 0)
+                : get_image_info_text(jsoninfo, i);
             if(upscaler_ctx != nullptr && gp.upscale)
             {
                 printf("Upscaling output image...\n");
@@ -3695,9 +3697,15 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 gen_data = raw_image_to_png_base64(result_image, meta_image_info);
             }
             jsoninfo["infotexts"][i] = meta_image_info;
-            jsoninfo["all_seeds"][i] = jsoninfo.value("seed", gp.seed) + i;
-            jsoninfo["all_prompts"][i] = jsoninfo["prompt"];
-            jsoninfo["all_negative_prompts"][i] = jsoninfo.value("negative_prompt", "");
+            if (jsonresults[i]) {
+                jsoninfo["all_seeds"][i] = info_int64(jsonresults[i], "seed").value_or(gp.seed + i);
+                jsoninfo["all_prompts"][i] = jsonresults[i].value("prompt", jsoninfo["prompt"]);
+                jsoninfo["all_negative_prompts"][i] = jsonresults[i].value("negative_prompt", jsoninfo.value("negative_prompt", ""));
+            } else {
+                jsoninfo["all_seeds"][i] = jsoninfo.value("seed", gp.seed) + i;
+                jsoninfo["all_prompts"][i] = jsoninfo["prompt"];
+                jsoninfo["all_negative_prompts"][i] = jsoninfo.value("negative_prompt", "");
+            }
         }
     }
 
