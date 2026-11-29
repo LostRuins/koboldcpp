@@ -216,7 +216,7 @@ static std::map<int,std::vector<int>> antislop_banned_token_ids; //first is the 
 static int savestate_limit = 0;
 static std::vector<savestate_data> savestates;
 static const int smartcache_rnn_lifeboat_min_prompt_tokens = 2048;
-static const int smartcache_rnn_lifeboat_percent = 65;
+static const int smartcache_rnn_lifeboat_percent = 70;
 static const int smartcache_rnn_lifeboat_extra_slot_min_user_slots = 4;
 
 extern bool kcpp_permit_any_repack;
