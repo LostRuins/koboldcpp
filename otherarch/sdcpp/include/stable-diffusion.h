@@ -210,11 +210,16 @@ SD_API sd_status_t sd_opt_unset(sd_opt_t* params, const char* key);
 // its own configuration; params may be freed immediately after the call returns.
 SD_API sd_status_t sd_ctx_create(const sd_ctx_opt_t* params, sd_ctx_t** ctx_out);
 SD_API void sd_ctx_free(sd_ctx_t* ctx);
+// Borrows the context used for generation, or returns NULL if ctx is NULL.
+// It shares component caches and can run scripts between generation calls.
+// Its lifetime is tied to ctx. Do not pass it to sd_dgl_ctx_free().
+SD_API sd_dgl_ctx_t* sd_ctx_get_dgl_ctx(sd_ctx_t* ctx);
+// Copies the new model configuration into an idle context. The execution
+// settings, callbacks, and DGL component cache belong to the existing context.
+// Returns SD_STATUS_BUSY during generation, DGL execution, or a model probe.
+SD_API sd_status_t sd_ctx_set_model_options(sd_ctx_t* ctx, const sd_ctx_opt_t* params);
 // Applies to generated programs and model probing. Register or clear while idle.
 SD_API sd_status_t sd_ctx_set_file_access_callback(sd_ctx_t* ctx, sd_dgl_file_access_cb_t callback, void* userdata);
-// Probe the model and prepare its configured components without generating.
-// Optional for lazy C API use; call after setting file permissions to validate loading.
-SD_API sd_status_t sd_ctx_prepare(sd_ctx_t* ctx);
 
 SD_API sd_status_t sd_generate_image(sd_ctx_t* ctx, const sd_img_gen_opt_t* params, sd_result_t** result_out);
 SD_API sd_status_t sd_generate_video(sd_ctx_t* ctx, const sd_vid_gen_opt_t* params, sd_result_t** result_out);
@@ -243,6 +248,10 @@ typedef enum {
     SD_RESULT_IMAGE   = 1,
     SD_RESULT_VIDEO   = 2,
 } sd_result_kind_t;
+
+// Probes the candidate model before replacing the current configuration.
+// Accepts SD_RESULT_IMAGE or SD_RESULT_VIDEO and preserves the current model on failure.
+SD_API sd_status_t sd_ctx_set_model_options_for_generation(sd_ctx_t* ctx, const sd_ctx_opt_t* params, sd_result_kind_t kind);
 
 // Results own all outputs independently of ctx and params. Views are read-only and
 // borrowed until sd_result_free(). Retain a tensor to keep its data independently.
@@ -351,9 +360,19 @@ SD_API sd_dgl_ctx_t* sd_dgl_ctx_create_once(void);
 SD_API void sd_dgl_ctx_free(sd_dgl_ctx_t* ctx);
 // Sets options on an idle context: max_vram, max_ram, conditioning_cache_size, batched_cfg,
 // n_threads, auto_fit, enable_mmap, eager_load, disable_prefetch, disable_segmented_compute,
-// embed_metadata (default on; controls generation metadata in DGL image/video saves).
+// embed_metadata (default on; controls generation metadata in DGL image/video saves),
+// console_progress (default off; keeps built-in progress output alongside callbacks).
 // Threading, placement and weight-loading options invalidate cached models when changed.
 SD_API bool sd_dgl_ctx_set(sd_dgl_ctx_t* ctx, const char* key, const char* value);
+
+// Releases idle GPU staging buffers that have RAM originals.
+// Clears idle buffer caches on supported backends.
+// Returns SD_STATUS_BUSY during DGL execution or generation.
+SD_API sd_status_t sd_dgl_ctx_release_staging(sd_dgl_ctx_t* ctx);
+// Unloads cached model components and clears idle buffer caches on supported backends.
+// The context keeps its settings and callbacks.
+// Subsequent requests reload components as needed. Returns SD_STATUS_BUSY during execution.
+SD_API sd_status_t sd_dgl_ctx_unload_models(sd_dgl_ctx_t* ctx);
 
 // Optional per-context callback. A null callback restores unrestricted file access.
 SD_API bool sd_dgl_ctx_set_file_access_callback(sd_dgl_ctx_t* ctx, sd_dgl_file_access_cb_t callback, void* userdata);
