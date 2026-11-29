@@ -1884,6 +1884,13 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
                                                                   tokenizer_error,
                                                                   profile)) {
                     printf("\nKCPP: using tokenizer metadata from %s\n", tokenizer_gguf.c_str());
+                    // keep the payload on the global in-memory file table, to prevent
+                    // sd.cpp debug paths from dumping it as if it were a file path
+                    if (!kcpp_tokenizer_path.empty()) {
+                        std::string standin = "kcpp-tokenizer:" + tokenizer_gguf;
+                        kcpp_sd::in_memory_file_set(standin, std::move(kcpp_tokenizer_path));
+                        kcpp_tokenizer_path = standin;
+                    }
                 } else {
                     printf("\nKCPP: could not use tokenizer metadata from %s: %s\n",
                            tokenizer_gguf.c_str(),

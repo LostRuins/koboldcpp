@@ -11,6 +11,9 @@
 #include <filesystem>
 #include <fstream>
 #include <locale>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -1077,6 +1080,29 @@ void kcpp_sd::set_sd_log_level(int log)
     sdloglevel = log;
 }
 
+namespace {
+    struct kcpp_in_memory_file_registry {
+        std::mutex mutex;
+        std::map<std::string, std::string> payloads;
+    };
+    kcpp_in_memory_file_registry kcpp_in_memory_file;
+}
+
+void kcpp_sd::in_memory_file_set(const std::string& standin, std::string payload)
+{
+    std::lock_guard<std::mutex> lock(kcpp_in_memory_file.mutex);
+    kcpp_in_memory_file.payloads[standin] = std::move(payload);
+}
+
+std::optional<std::string_view> kcpp_sd::in_memory_file_get(const std::string& value)
+{
+    std::lock_guard<std::mutex> lock(kcpp_in_memory_file.mutex);
+    const auto found = kcpp_in_memory_file.payloads.find(value);
+    if (found == kcpp_in_memory_file.payloads.end()) {
+        return std::nullopt;
+    }
+    return std::string_view{found->second};
+}
 
 static size_t get_utf8_char_len(char c) {
     unsigned char uc = static_cast<unsigned char>(c);
