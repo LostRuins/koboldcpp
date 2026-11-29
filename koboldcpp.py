@@ -7216,6 +7216,13 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                             else:
                                 delta['content'] = strip_address_headers(tokenStr)
 
+                            # Kobold Lite needs literal block markers removed after reasoning
+                            # parsing. Address-header regexes cannot safely match per chunk.
+                            if api_format == 2:
+                                for fmt in active_address_header_formats():
+                                    for marker in fmt.get("markers", []):
+                                        tokenStr = tokenStr.replace(marker, '')
+
                             if genparams.get("sync_toolcall_potential_triggered",False) and delta: # if sync_toolcall_potential_triggered, buffer up the impending content chunk for tools in fakestreaming, in case toolcalls fail
                                 ec = genparams.get("sync_toolcall_extra_content","")
                                 erc = genparams.get("sync_toolcall_extra_reasoning_content","")
