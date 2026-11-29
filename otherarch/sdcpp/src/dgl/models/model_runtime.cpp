@@ -409,45 +409,17 @@ namespace sd::dgl::models {
         model_.model_weights->prepare_file_io();
         if (!model_.has_loras())
             return;
-        const auto mode           = model_.lora_mode();
-        const auto& model_loader  = model_.model_weights->loader();
-        const auto wtype_stat     = model_loader.get_wtype_stat();
-        bool have_int8_tensorwise = false;
-        bool have_quant_type_rule = false;
-        for (const auto& [_, tensor_storage] : model_loader.get_tensor_storage_map()) {
-            if (tensor_storage.is_int8_tensorwise || tensor_storage.w4_convrot_kind) {
-                have_int8_tensorwise = true;
-            }
-            if (tensor_storage.expected_type < GGML_TYPE_COUNT && ggml_is_quantized(tensor_storage.expected_type)) {
-                have_quant_type_rule = true;
-            }
-            if (have_int8_tensorwise && have_quant_type_rule) {
-                break;
-            }
-        }
-
-        if (mode == LORA_APPLY_AUTO) {
-            bool have_quantized_weight = have_int8_tensorwise;
-            for (const auto& [type, _] : wtype_stat) {
-                if (ggml_is_quantized(type)) {
-                    have_quantized_weight = true;
-                    break;
-                }
-            }
-            // Avoid full-model LoRA merge buffers on constrained setups.
-            const bool params_offloaded      = params_backend_for() != backend_for();
-            const bool streaming_constrained = params_offloaded ||
-                                               backend_manager.params_backend_is_disk(module);
-
-            if (have_quant_type_rule || have_quantized_weight || streaming_constrained || split_active(SDSplitMode::ROW)) {
-                apply_lora_immediately_ = false;
-            } else {
-                apply_lora_immediately_ = true;
-            }
-        } else if (mode == LORA_APPLY_IMMEDIATELY) {
-            apply_lora_immediately_ = !have_int8_tensorwise && !split_active(SDSplitMode::ROW);
+        const auto mode      = model_.lora_mode();
+        const auto& loader   = model_.model_weights->loader();
+        const bool row_split = mode != LORA_APPLY_AT_RUNTIME && split_active(SDSplitMode::ROW);
+        if (mode == LORA_APPLY_IMMEDIATELY) {
+            const auto& tensors     = loader.get_tensor_storage_map();
+            apply_lora_immediately_ = !row_split &&
+                                      std::none_of(tensors.begin(), tensors.end(), [](const auto& entry) {
+                                          return entry.second.w4_convrot_kind != 0;
+                                      });
         } else {
-            apply_lora_immediately_ = false;
+            apply_lora_immediately_ = resolve_lora_mode(mode, loader, backend_manager, module, row_split) == LORA_APPLY_IMMEDIATELY;
         }
     }
 
