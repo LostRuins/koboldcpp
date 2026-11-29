@@ -485,7 +485,7 @@ ArgOptions SDContextParams::get_options() {
          &control_net_path},
         {"",
          "--embd-dir",
-         "embeddings directory",
+         "textual inversion embeddings directory (SD 1.x/2.x/SDXL only, see docs/embeddings.md)",
          0,
          &embedding_dir},
         {"",
@@ -539,7 +539,7 @@ ArgOptions SDContextParams::get_options() {
          &rpc_servers},
         {"",
          "--max-vram",
-         "optional per-device budget in GiB for managed weights and runner buffers during automatic graph-cut execution. Accepts a single value or assignments by backend/device, e.g. 6 or cuda0=6,vulkan0=4. 0 uses live free VRAM without an explicit budget; a negative value reserves that much free VRAM",
+         "optional per-device budget in GiB for managed weights, runner buffers, and idle backend buffers. Accepts a single value or assignments by backend/device, e.g. 6 or cuda0=6,vulkan0=4. 0 uses live free VRAM without an explicit budget; a negative value reserves that much free VRAM",
          0,
          &max_vram},
     };
@@ -685,6 +685,22 @@ ArgOptions SDContextParams::get_options() {
              LOG_WARN("--vae-conv-direct is deprecated; use --conv-direct auto,vae=on instead.");
              vae_conv_direct = true;
              return 0;
+         }},
+        {"",
+         "--linear-type",
+         "auto|i8|raw or module assignments, e.g. dit=i8 or i8,te=raw. Default: auto (currently equivalent to raw)",
+         [this](int argc, const char** argv, int index) {
+             if (++index >= argc || argv[index][0] == '\0') {
+                 LOG_ERROR("--linear-type requires auto, i8, raw, or module assignments");
+                 return -1;
+             }
+             SDOptPtr validation(sd_ctx_opt_create());
+             if (sd_opt_set_string(validation.get(), "linear_type", argv[index]) != SD_STATUS_OK) {
+                 LOG_ERROR("--linear-type: %s", sd_get_last_error());
+                 return -1;
+             }
+             linear_type = argv[index];
+             return 1;
          }},
         {"",
          "--conv-direct",
@@ -948,6 +964,7 @@ std::string SDContextParams::to_string() const {
         << "  flash_attn_mode: " << flash_attn_mode << ",\n"
         << "  conv_direct_mode: " << conv_direct_mode << ",\n"
         << "  sage_attn: " << sage_attn << ",\n"
+        << "  linear_type: " << linear_type.value_or("auto") << ",\n"
         << "  linear_scale: " << linear_scale << ",\n"
         << "  attn_scale: " << attn_scale << ",\n"
         << "  diffusion_conv_direct: " << diffusion_conv_direct << ",\n"
@@ -965,6 +982,7 @@ bool SDContextParams::configure_dgl(sd_dgl_ctx_t* ctx) const {
         return !option || sd_dgl_ctx_set(ctx, key, std::to_string(*option).c_str());
     };
     return (!max_vram || sd_dgl_ctx_set(ctx, "max_vram", max_vram->c_str())) &&
+           (!linear_type || sd_dgl_ctx_set(ctx, "linear_type", linear_type->c_str())) &&
            set("auto_fit", auto_fit) &&
            set("conditioning_cache_size", conditioning_cache_size) &&
            set("batched_cfg", batched_cfg) &&
@@ -1025,6 +1043,7 @@ SDOptPtr SDContextParams::to_context_opt() {
     opt.set_string("flash_attn_mode", flash_attn_mode);
     opt.set_string("conv_direct_mode", conv_direct_mode);
     opt.set_bool("sage_attn", sage_attn);
+    opt.set_string("linear_type", linear_type);
     opt.set_float("linear_scale", linear_scale);
     opt.set_float("attn_scale", attn_scale);
     opt.set_bool("tae_preview_only", taesd_preview_only);
@@ -2639,7 +2658,8 @@ SDOptPtr SDGenerationParams::to_video_opt() {
     opt.set_float("sample.flow_shift", high_noise_sample_params.flow_shift);
     opt.set_int("sample.shifted_timestep", high_noise_sample_params.shifted_timestep);
     set_sample_options(opt, "sample.", sample_params, skip_layers, custom_sigmas, extra_sample_args);
-    set_sample_options(opt, "high_noise_sample.", high_noise_sample_params, high_noise_skip_layers, {}, high_noise_extra_sample_args);
+    // Native video workflows share the sampler and guidance between stages.
+    opt.set_int("high_noise_sample.steps", high_noise_sample_params.sample_steps);
     set_cache_options(opt, cache_params);
     set_tiling_options(opt, vae_tiling_params);
     return opt.finish();
