@@ -9109,6 +9109,14 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media intro: %d\n",evr);
+                                    media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                    output.text = nullptr;
+                                    output.status = 0;
+                                    output.prompt_tokens = output.completion_tokens = 0;
+                                    last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                    output.stopreason = last_stop_reason;
+                                    generation_finished = true;
+                                    return output;
                                 }
                                 else
                                 {
@@ -9126,6 +9134,14 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media separator: %d\n",evr);
+                                    media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                    output.text = nullptr;
+                                    output.status = 0;
+                                    output.prompt_tokens = output.completion_tokens = 0;
+                                    last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                    output.stopreason = last_stop_reason;
+                                    generation_finished = true;
+                                    return output;
                                 }
                                 else
                                 {
@@ -9166,6 +9182,14 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media separator: %d\n",evr);
+                                    media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                    output.text = nullptr;
+                                    output.status = 0;
+                                    output.prompt_tokens = output.completion_tokens = 0;
+                                    last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                    output.stopreason = last_stop_reason;
+                                    generation_finished = true;
+                                    return output;
                                 }
                                 else
                                 {
@@ -9183,6 +9207,14 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                             if(evr!=0)
                             {
                                 printf("\nError when appending media outro: %d\n",evr);
+                                media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                output.text = nullptr;
+                                output.status = 0;
+                                output.prompt_tokens = output.completion_tokens = 0;
+                                last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                output.stopreason = last_stop_reason;
+                                generation_finished = true;
+                                return output;
                             }
                             else
                             {
