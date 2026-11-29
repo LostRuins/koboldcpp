@@ -7427,7 +7427,7 @@ static bool smartcache_prefix_compatible(const std::vector<gpt_vocab::id> & a, c
     return true;
 }
 
-static int get_nearby_compatible_smartcache_slot()
+static int get_nearby_compatible_smartcache_slot(bool earlier_only = false)
 {
     int best_slot = -1;
     size_t best_size = (size_t)-1;
@@ -7444,6 +7444,10 @@ static int get_nearby_compatible_smartcache_slot()
             continue;
         }
         const size_t slot_size = slot_tokens.size();
+        if(earlier_only && slot_size > currctxsize)
+        {
+            continue;
+        }
         const size_t distance = slot_size > currctxsize ? slot_size - currctxsize : currctxsize - slot_size;
         if(distance > smartcache_snapshot_min_spacing)
         {
@@ -7503,7 +7507,7 @@ int smartcache_quick_snapshot(int specific_slot = -1)
     }
 }
 
-static bool smartcache_switch_slot(int slot)
+static bool smartcache_switch_slot(int slot, bool is_recurrent = false)
 {
     if(!smartcache_slot_usable(slot))
     {
@@ -7511,7 +7515,12 @@ static bool smartcache_switch_slot(int slot)
     }
     if(current_context_tokens.size() > 32)
     {
-        const int identical_slot = get_identical_existing_slot();
+        int identical_slot = get_identical_existing_slot();
+        if(identical_slot < 0 && is_recurrent)
+        {
+            // A nearby earlier prefix already preserves this branch for replay.
+            identical_slot = get_nearby_compatible_smartcache_slot(true);
+        }
         if(identical_slot >= 0)
         {
             touch_slot(identical_slot);
@@ -8066,6 +8075,10 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                 int bestslot = -1;
                 int bestlen = 0;
                 int identical_slot = get_identical_existing_slot(); //see if the slot already exists
+                if(identical_slot < 0)
+                {
+                    identical_slot = get_nearby_compatible_smartcache_slot(true);
+                }
                 // printf("\n\nEMBD_INPUT: %d\n",embd_inp.size());
                 // for(int x=0;x<embd_inp.size();++x)
                 // {
@@ -8096,7 +8109,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                 }
                 if(bestslot!=-1) //found a good slot to load
                 {
-                    if(smartcache_switch_slot(bestslot) && !is_quiet)
+                    if(smartcache_switch_slot(bestslot, true) && !is_quiet)
                     {
                         printf("\n[SmartCache RNN Match of %d tokens restored from slot %d]\n",bestlen,bestslot);
                     }
@@ -8117,7 +8130,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         {
                             if(!is_quiet)
                             {
-                                printf("\n[SmartCache RNN No Match, Already saved in slot %d]\n",identical_slot);
+                                printf("\n[SmartCache RNN No Match, Context covered by slot %d]\n",identical_slot);
                             }
                             touch_slot(identical_slot);
                         }
