@@ -104,6 +104,8 @@ private:
         bool params_follow_compute_backend           = false;
         bool metadata_validated                      = false;
         enum ggml_op usage_op                        = GGML_OP_NONE;
+        TensorState* lora_int8_partner               = nullptr;
+        bool is_int8_weight                          = false;
 
         int pin_count = 0;
 
@@ -167,6 +169,7 @@ private:
     bool populate_prefetch_block(PrefetchBlock& block);
     void synchronize_prefetch_block(PrefetchBlock& block);
     void free_prefetch_block(PrefetchBlock& block);
+    void protect_prefetched_states(std::unordered_set<TensorState*>& states) const;
     void clear_all_prefetched_params();
     void release_prefetch();
 
@@ -181,6 +184,7 @@ private:
     bool load_tensors_to_params_backend(const std::vector<TensorState*>& states);
     void reuse_shared_weights(std::vector<TensorState*>& need_load);
     void detach_shared_weight(TensorState& state);
+    static bool has_lora_int8_pair(const TensorState& state);
     static bool needs_lora_staging(const TensorState& state);
     bool apply_loras_to_params(const std::vector<TensorState*>& states);
     bool mmap_params(const std::vector<TensorState*>& states,
@@ -250,6 +254,7 @@ public:
     bool remove_resource(ResourceId id);
     void set_retain_weights(bool retain) { retain_weights_ = retain; }
     bool retains_idle_weights() const override { return retain_weights_; }
+    void release_idle_gpu_staging();
     void set_max_vram(sd::ggml_graph_cut::MaxVramAssignment limit) { max_vram_ = std::move(limit); }
     bool set_max_ram(size_t bytes);
     const sd::ggml_graph_cut::MaxVramAssignment& max_vram() const { return max_vram_; }
@@ -376,7 +381,8 @@ public:
         const DeviceMemoryRequest& request,
         const std::vector<ggml_tensor*>& required_params,
         const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-        const std::vector<ggml_tensor*>& protected_params) override;
+        const std::vector<ggml_tensor*>& protected_params,
+        std::string* device_memory_error) override;
     DeviceMemoryCapacity inspect_compute_backend_capacity(
         const DeviceMemoryRequest& request,
         const std::vector<ggml_tensor*>& params,
@@ -499,8 +505,12 @@ public:
     bool ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit = 0) override {
         return manager_->ensure_host_memory(pending, protected_params, pending_device_commit);
     }
-    bool ensure_compute_backend_capacity(const DeviceMemoryRequest& request, const std::vector<ggml_tensor*>& required, const std::vector<std::vector<ggml_tensor*>>& preferred, const std::vector<ggml_tensor*>& protected_params) override {
-        return manager_->ensure_compute_backend_capacity(request, required, preferred, protected_params);
+    bool ensure_compute_backend_capacity(const DeviceMemoryRequest& request,
+                                         const std::vector<ggml_tensor*>& required,
+                                         const std::vector<std::vector<ggml_tensor*>>& preferred,
+                                         const std::vector<ggml_tensor*>& protected_params,
+                                         std::string* device_memory_error) override {
+        return manager_->ensure_compute_backend_capacity(request, required, preferred, protected_params, device_memory_error);
     }
     DeviceMemoryCapacity inspect_compute_backend_capacity(const DeviceMemoryRequest& request,
                                                           const std::vector<ggml_tensor*>& params,
