@@ -177,7 +177,7 @@ int create_mjpg_avi(const char* filename, const KcppImages& images, int fps, int
             img.w,
             img.h,
             channels,
-            img.px->data(),
+            img.data(),
             quality);
 
         // Write '00dc' chunk (video frame)
@@ -255,7 +255,7 @@ static uint8_t* kcpp_audio_to_pcm16_bytes(const KcppAudio* audio, size_t* out_si
         return nullptr;
     }
 
-    size_t pcm_samples = audio->samples->size();
+    size_t pcm_samples = audio->size();
     size_t pcm_size = pcm_samples * sizeof(int16_t);
     uint8_t* bytes = (uint8_t*)malloc(pcm_size);
     if (bytes == nullptr) {
@@ -264,7 +264,7 @@ static uint8_t* kcpp_audio_to_pcm16_bytes(const KcppAudio* audio, size_t* out_si
 
     int16_t* pcm = (int16_t*)bytes;
     for (size_t i = 0; i < pcm_samples; ++i) {
-        float sample = audio->samples->data()[i];
+        float sample = audio->data()[i];
         if (sample < -1.0f) sample = -1.0f;
         if (sample > 1.0f) sample = 1.0f;
         float scaled = sample * 32767.0f;
@@ -401,7 +401,7 @@ int create_mjpg_avi_membuf(const KcppImages& images, int fps, int quality,  uint
         mem_write_u32_le(&buf, audio_block_align);
         mem_write_u32_le(&buf, audio_byte_rate);
         mem_write_u32_le(&buf, 0);
-        mem_write_u32_le(&buf, (uint32_t)(audio->samples->size() / audio->channels));
+        mem_write_u32_le(&buf, (uint32_t)(audio->size() / audio->channels));
         mem_write_u32_le(&buf, audio_data_size);
         mem_write_u32_le(&buf, (uint32_t)-1);
         mem_write_u32_le(&buf, audio_block_align);
@@ -444,7 +444,7 @@ int create_mjpg_avi_membuf(const KcppImages& images, int fps, int quality,  uint
         stbi_write_jpg_to_func(
             write_to_buf, &jpeg_data,
             img.w, img.h,
-            channels, img.px->data(), mjpg_quality
+            channels, img.data(), mjpg_quality
         );
 
         mem_write(&buf, "00dc", 4);
@@ -543,13 +543,13 @@ int create_gif_buf_msf(const KcppImages& images, int fps,  uint8_t** out_data, s
         if (channels == 3) {
             frame_rgba = (uint8_t*)malloc(width * height * 4);
             for (int p = 0; p < width * height; p++) {
-                frame_rgba[p*4+0] = img.px->data()[p*3+0];
-                frame_rgba[p*4+1] = img.px->data()[p*3+1];
-                frame_rgba[p*4+2] = img.px->data()[p*3+2];
+                frame_rgba[p*4+0] = img.data()[p*3+0];
+                frame_rgba[p*4+1] = img.data()[p*3+1];
+                frame_rgba[p*4+2] = img.data()[p*3+2];
                 frame_rgba[p*4+3] = 255;
             }
         } else {
-            frame_rgba = const_cast<uint8_t*>(img.px->data()); // already RGBA
+            frame_rgba = const_cast<uint8_t*>(img.data()); // already RGBA
         }
 
         int res = msf_gif_frame(&gifState, frame_rgba, centisecondsPerFrame, quality, width * 4); //frame

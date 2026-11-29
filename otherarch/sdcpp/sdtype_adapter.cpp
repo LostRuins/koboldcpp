@@ -134,15 +134,15 @@ static int create_animated_webp_buf(const KcppImages& images,
             const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
             rgb_buffer.resize(pixel_count * 3);
             for (size_t p = 0; p < pixel_count; ++p) {
-                rgb_buffer[p * 3 + 0] = image.px->data()[p];
-                rgb_buffer[p * 3 + 1] = image.px->data()[p];
-                rgb_buffer[p * 3 + 2] = image.px->data()[p];
+                rgb_buffer[p * 3 + 0] = image.data()[p];
+                rgb_buffer[p * 3 + 1] = image.data()[p];
+                rgb_buffer[p * 3 + 2] = image.data()[p];
             }
             imported = WebPPictureImportRGB(&picture, rgb_buffer.data(), width * 3);
         } else if (image.c == 4) {
-            imported = WebPPictureImportRGBA(&picture, image.px->data(), width * 4);
+            imported = WebPPictureImportRGBA(&picture, image.data(), width * 4);
         } else {
-            imported = WebPPictureImportRGB(&picture, image.px->data(), width * 3);
+            imported = WebPPictureImportRGB(&picture, image.data(), width * 3);
         }
 
         if (!imported) {
@@ -2744,7 +2744,7 @@ static std::string raw_image_to_png_base64(const KcppImage& img, std::string par
         return result;
     }
     int out_data_len = 0;
-    unsigned char * png = stbi_write_png_to_mem(img.px->data(), 0, img.w, img.h, img.c, &out_data_len, parameters != "" ? parameters.c_str() : nullptr);
+    unsigned char * png = stbi_write_png_to_mem(img.data(), 0, img.w, img.h, img.c, &out_data_len, parameters != "" ? parameters.c_str() : nullptr);
     if (png != NULL) {
         result = kcpp_base64_encode(png,out_data_len);
         free(png);
@@ -2757,8 +2757,9 @@ static std::string upscale_image_to_png_base64(upscaler_ctx_t* upscaler_ctx, con
     std::string gen_data;
     sd_image_generation_result_t* upscaled = nullptr;
     if (upscale(upscaler_ctx, input_image.view(), upscale_factor, &upscaled)) {
-        gen_data = raw_image_to_png_base64(KcppImage::from_sd_image(upscaled->items[0].image), meta_image_info);
-        free_sd_image_generation_result(upscaled);
+        KcppResult result;
+        result.adopt_image(upscaled);
+        gen_data = raw_image_to_png_base64(result.image(0), meta_image_info);
     } else {
         printf("Upscaling failed!\n");
         gen_data = raw_image_to_png_base64(input_image, meta_image_info);
@@ -3334,6 +3335,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         }
     }
 
+    KcppResult result_owner;
     KcppAudio generated_audio;
     KcppImages result_images;
     int generated_num_results = -1; // -1 failure, 0 passthrough
@@ -3452,14 +3454,14 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         int output_fps = gp.vid_fps;
         sd_video_generation_result_t* vid_result = nullptr;
         if (generate_video(sd_ctx, &vid_gen_params, &vid_result)) {
-            generated_num_results = vid_result->frame_count;
-            jsonresults.push_back(parse_generation_info(vid_result->generation_info));
-            generated_audio = vid_result->audio ? KcppAudio::from_sd_audio(*vid_result->audio) : KcppAudio{};
-            output_fps = vid_result->fps;
+            result_owner.adopt_video(vid_result);
+            generated_num_results = (int)result_owner.size();
+            jsonresults.push_back(parse_generation_info(result_owner.generation_info(0)));
+            generated_audio = result_owner.audio();
+            output_fps = result_owner.fps();
             for (int i = 0; i < generated_num_results; ++i) {
-                result_images.push_back(KcppImage::from_sd_image(vid_result->frames[i]));
+                result_images.push_back(result_owner.image(i));
             }
-            free_sd_video_generation_result(vid_result);
             if(!sd_is_quiet && sddebugmode==1)
             {
                 printf("\nRequested Vid Frames: %d, Generated Vid Frames: %d\n",gp.vid_req_frames, generated_num_results);
@@ -3566,12 +3568,12 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
 
         sd_image_generation_result_t* img_result = nullptr;
         if (generate_image(sd_ctx, &params, &img_result)) {
-            generated_num_results = img_result->count;
+            result_owner.adopt_image(img_result);
+            generated_num_results = (int)result_owner.size();
             for (int i = 0; i < generated_num_results; ++i) {
-                result_images.push_back(KcppImage::from_sd_image(img_result->items[i].image));
-                jsonresults.push_back(parse_generation_info(img_result->items[i].generation_info));
+                result_images.push_back(result_owner.image(i));
+                jsonresults.push_back(parse_generation_info(result_owner.generation_info(i)));
             }
-            free_sd_image_generation_result(img_result);
         }
     }
 
@@ -3788,7 +3790,8 @@ static void step_callback(int step, int frame_count, sd_image_t* image, bool is_
                 break;
             }
             auto v = std::make_shared<std::vector<uint8_t>>(std::move(pixels));
-            preview_images.push_back(KcppImage{resized_width, resized_height, source.channel, std::move(v)});
+            preview_images.push_back(KcppImage{resized_width, resized_height, source.channel,
+                                               std::shared_ptr<const uint8_t>(v, v->data())});
         }
 
         if (resize_ok) {
