@@ -2465,7 +2465,7 @@ static std::string get_image_info_text(const nlohmann::json& info, int seed_offs
 
 // the A1111-style "info" object for the generation result, built from the
 // library's per-item generation info (in a batch, the first valid item wins)
-static nlohmann::json build_result_jsoninfo(const std::vector<nlohmann::json>& jsonresults) {
+static nlohmann::json build_result_jsoninfo(const nlohmann::json& jsonresults) {
     nlohmann::json jsoninfo = nlohmann::json::object();
     for (const auto& geninfo : jsonresults) {
         if (geninfo.is_null())
@@ -3337,7 +3337,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     KcppAudio generated_audio;
     KcppImages result_images;
     int generated_num_results = -1; // -1 failure, 0 passthrough
-    std::vector<nlohmann::json> jsonresults; // the library's per-result generation info
+    nlohmann::json jsonresults = nlohmann::json::array(); // the library's per-result generation info
 
     // the timestamped start line lives in each branch: it names what is about to
     // run, and passthrough gets one too, since the upscaler may still run
