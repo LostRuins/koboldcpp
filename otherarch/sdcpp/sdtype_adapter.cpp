@@ -3582,7 +3582,9 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         return sd_generation.error("KCPP SD generate failed!");
     }
 
-    bool isanim = (gp.vid_req_frames>1 && generated_num_results>1 && gp.is_vidgen);
+    // an animation is whatever was produced, not whatever was requested: a single-frame
+    // request can be aligned up to several frames by the model (e.g. minimax h3 aligns to 5)
+    bool isanim = (generated_num_results>1 && gp.is_vidgen);
     nlohmann::json jsoninfo = nlohmann::json::object();
     std::string gen_data;
     std::string gen_data2;
