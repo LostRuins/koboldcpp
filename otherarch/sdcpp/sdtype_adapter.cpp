@@ -2245,6 +2245,12 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
         klp = static_cast<KcppLoadParams&>(lptmp);
     }
 
+    if (!lp.photo_maker_path.empty()) {
+        printf("\nError: Photomaker is currently unsupported (file: %s)!\n", lp.photo_maker_path.c_str());
+        fflush(stdout);
+        return false;
+    }
+
     kcpp_resolve_load_parameters(lp, klp);
 
     {
