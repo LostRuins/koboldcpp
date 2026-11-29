@@ -974,8 +974,8 @@ static std::optional<model_info> get_model_info(sd_ctx_t* ctx)
     model_info res = {};
     try {
         auto& engine           = *ctx->engine;
-        const auto& definition = engine.model_definition();
-        const auto& settings   = engine.config.context;
+        const auto& definition = engine.model.definition(engine);
+        const auto& settings   = engine.model.config.context;
         // a TAE replaces the VAE (and with it the format override), as in component_bindings
         const bool mandatory_tae = definition.version == VERSION_SDXS_512_DS || definition.version == VERSION_SDXS_09;
         const bool tae           = settings.taesd_path && *settings.taesd_path && (!settings.tae_preview_only || mandatory_tae);
