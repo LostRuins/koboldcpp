@@ -1185,17 +1185,18 @@ static speculative_draft_result speculative_decoding_eval_chunk(llama_context * 
     dp.result = &drafted_ids;
 
     common_speculative_draft(draft_spec);
+
+    llama_tokens real_embd;
+    real_embd.reserve(drafted_ids.size() + 1);
+    real_embd.push_back(embd[0]);
     if(drafted_ids.empty())
     {
-        kcpp_flush_log_output();
-        printf("\nERROR: Draft model produced no draft tokens!\n");
-        fflush(stdout);
+        // Decode the anchor and update the draft state when the draft declines this round.
+        kcpp_embd_batch batch = kcpp_embd_batch(real_embd, n_past, use_mrope, draft_is_mtp);
+        results.draft_success = kcpp_decode_main_and_spec(main_ctx, batch.batch) == 0;
         return results;
     }
 
-    std::vector<llama_token> real_embd;
-    real_embd.reserve(drafted_ids.size() + 1);
-    real_embd.push_back(embd[0]);
     for(size_t i = 0; i < drafted_ids.size(); ++i)
     {
         real_embd.push_back(drafted_ids[i]);
@@ -8497,7 +8498,10 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                     }
                     guidance_n_past += 1;
                 }
-                if(embd.size()!=1 || draft_ctx==nullptr || draft_spec==nullptr || remaining_tokens<=1 || grammar!=nullptr || startedsampling==false) //for large batch, or if no draft model, PP/TG as usual
+                // An exact cache hit skips prefill, so DSpark needs a fresh anchor from a normal decode.
+                const bool dspark_needs_anchor = draft_spec_type_active == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && !firstdecodedone;
+                if(embd.size()!=1 || draft_ctx==nullptr || draft_spec==nullptr || remaining_tokens<=1 ||
+                    grammar!=nullptr || !startedsampling || dspark_needs_anchor)
                 {
                     draft_used = false;
                     kcpp_embd_batch batch = kcpp_embd_batch(embd, n_past, use_mrope, draft_is_mtp);
@@ -8572,9 +8576,9 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                     }
 
                 } else { //individual tokens AND speculative is used (generation)
-                    draft_used = true;
                     draft_results = speculative_decoding_eval_chunk(llama_ctx_v4, embd, n_past);
                     evalres = draft_results.draft_success;
+                    draft_used = evalres && draft_results.drafted_amount > 0;
                     if(debugmode==1 && !is_quiet)
                     {
                         if(!evalres)
