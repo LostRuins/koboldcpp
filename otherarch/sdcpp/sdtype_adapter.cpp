@@ -2356,10 +2356,16 @@ static inline double round_for_info(double v) {
 static nlohmann::json parse_generation_info(const char* data) {
     if (data == nullptr)
         return nullptr;
+    // since dgl, sdcpp returns the dgl script instead of json
+    data = sd_get_generation_metadata(data);
+    if (data == nullptr) {
+        printf("KCPP SD: invalid generation info from sdcpp\n");
+        return nullptr;
+    }
     try {
         return nlohmann::json::parse(data);
     } catch (const nlohmann::json::exception& e) {
-        printf("KCPP SD: invalid generation info from sdcpp: %s\n", e.what());
+        printf("KCPP SD: invalid json generation info from sdcpp: %s\n", e.what());
         return nullptr;
     }
 }
@@ -2418,18 +2424,18 @@ static std::optional<int64_t> info_int64(const nlohmann::json& info, const std::
     return std::nullopt;
 }
 
-// the loaded model filenames are reported under "models", keyed by role
-static std::string info_model_name(const nlohmann::json& info, const char* key) {
-    auto models = info.find("models");
-    if (models == info.end() || !models->is_object())
-        return "";
-    auto it = models->find(key);
-    if (it == models->end() || !it->is_string() || it->get_ref<const std::string&>().empty())
-        return "";
-    return it->get<std::string>();
+static std::string friendly_model_name(std::filesystem::path model_path) {
+    return model_path.filename().string();
 }
 
-// the <lora:name:multiplier> line, reconstructed from the resolved loras list
+// the loaded model filenames are reported under the flat *_path keys
+static std::string info_model_name(const nlohmann::json& info, const char* key) {
+    auto v = info_str(info, key);
+    return v.has_value() && !v->empty() ? friendly_model_name(*v) : "";
+}
+
+// the <lora:name:multiplier> line, reconstructed from the metadata's loras
+// list (path/weight pairs)
 static std::string get_lora_meta_from_info(const nlohmann::json& info) {
     std::stringstream lora_meta;
     lora_meta << std::setprecision(6);
@@ -2437,7 +2443,7 @@ static std::string get_lora_meta_from_info(const nlohmann::json& info) {
     if (loras != info.end() && loras->is_array()) {
         for (const auto& lora : *loras) {
             auto path = lora.find("path");
-            auto mult = lora.find("multiplier");
+            auto mult = lora.find("weight");
             if (path == lora.end() || !path->is_string() || mult == lora.end() || !mult->is_number())
                 continue;
             const float multiplier = mult->get<float>();
@@ -2456,11 +2462,11 @@ static std::string get_image_info_text(const nlohmann::json& info, int seed_offs
         << "Prompt: " << info_str(info, "prompt").value_or("") + get_lora_meta_from_info(info);
     if (auto v = info_str(info, "negative_prompt"); v.has_value())
         ss << " | NegativePrompt: " << *v;
-    if (auto v = info_int(info, "sample_params.sample_steps"); v.has_value())
+    if (auto v = info_int(info, "steps"); v.has_value())
         ss << " | Steps: " << *v;
-    if (auto v = info_double(info, "sample_params.guidance.txt_cfg"); v.has_value())
+    if (auto v = info_double(info, "cfg_scale"); v.has_value())
         ss << " | CFGScale: " << *v;
-    if (auto v = info_double(info, "sample_params.guidance.distilled_guidance"); v.has_value())
+    if (auto v = info_double(info, "distilled_guidance"); v.has_value())
         ss << " | Guidance: " << *v;
     if (auto v = info_int64(info, "seed"); v.has_value())
         ss << " | Seed: " << (*v + seed_offset);
@@ -2469,28 +2475,23 @@ static std::string get_image_info_text(const nlohmann::json& info, int seed_offs
             ss << " | Size: " << *w << "x" << *h;
         }
     }
-    if (auto sampler = info_str(info, "sample_params.sample_method"); sampler.has_value()) {
+    if (auto sampler = info_str(info, "method"); sampler.has_value()) {
         ss << " | Sampler: " << *sampler;
-        if (auto scheduler = info_str(info, "sample_params.scheduler"); scheduler.has_value())
+        if (auto scheduler = info_str(info, "scheduler"); scheduler.has_value())
             ss << " " << *scheduler;
     }
-    if (auto v = info_double(info, "sample_params.eta"); v.has_value())
+    if (auto v = info_double(info, "eta"); v.has_value())
         ss << " | Eta: " << *v;
-    if (auto v = info_int(info, "sample_params.shifted_timestep"); v.has_value())
+    if (auto v = info_int(info, "shifted_timestep"); v.has_value())
         ss << " | Timestep Shift: " << *v;
-    if (auto v = info_double(info, "sample_params.flow_shift"); v.has_value())
+    if (auto v = info_double(info, "flow_shift"); v.has_value())
         ss << " | Flow Shift: " << *v;
     if (auto v = info_int(info, "clip_skip"); v.has_value())
         ss << " | Clip skip: " << *v;
-    std::string model = info_model_name(info, "model");
-    if (model.empty())
-        model = info_model_name(info, "diffusion_model");
-    if (!model.empty())
+    if (auto model = info_model_name(info, "model_path"); !model.empty())
         ss << " | Model: " << model;
-    if (auto vae = info_model_name(info, "vae"); !vae.empty())
+    if (auto vae = info_model_name(info, "vae_path"); !vae.empty())
         ss << " | VAE: " << vae;
-    if (auto tae = info_model_name(info, "taesd"); !tae.empty())
-        ss << " | TAE: " << tae;
     ss << " | Version: KoboldCpp";
     return ss.str();
 }
@@ -2511,34 +2512,28 @@ static nlohmann::json build_result_jsoninfo(const nlohmann::json& jsonresults) {
             jsoninfo["width"] = *v;
         if (auto v = info_int(geninfo, "height"); v.has_value())
             jsoninfo["height"] = *v;
-        if (auto v = info_int(geninfo, "sample_params.sample_steps"); v.has_value())
+        if (auto v = info_int(geninfo, "steps"); v.has_value())
             jsoninfo["steps"] = *v;
-        if (auto v = info_double(geninfo, "sample_params.guidance.txt_cfg"); v.has_value())
+        if (auto v = info_double(geninfo, "cfg_scale"); v.has_value())
             jsoninfo["cfg_scale"] = *v;
-        if (auto v = info_double(geninfo, "sample_params.eta"); v.has_value())
+        if (auto v = info_double(geninfo, "eta"); v.has_value())
             jsoninfo["eta"] = *v;
         if (auto v = info_int(geninfo, "clip_skip"); v.has_value())
             jsoninfo["clip_skip"] = *v;
         if (auto v = info_double(geninfo, "strength"); v.has_value())
             jsoninfo["denoising_strength"] = *v;
-        if (auto v = info_str(geninfo, "sample_params.sample_method"); v.has_value())
+        if (auto v = info_str(geninfo, "method"); v.has_value())
             jsoninfo["sampler_name"] = *v;
         {
             nlohmann::json extra = nlohmann::json::object();
-            if (auto v = info_str(geninfo, "sample_params.scheduler"); v.has_value())
+            if (auto v = info_str(geninfo, "scheduler"); v.has_value())
                 extra["Schedule type"] = *v;
             if (!extra.empty())
                 jsoninfo["extra_generation_params"] = extra;
         }
-        std::string model = info_model_name(geninfo, "model");
-        if (model.empty())
-            model = info_model_name(geninfo, "diffusion_model");
-        if (!model.empty())
+        if (auto model = info_model_name(geninfo, "model_path"); !model.empty())
             jsoninfo["sd_model_name"] = model;
-        std::string vae = info_model_name(geninfo, "vae");
-        if (vae.empty())
-            vae = info_model_name(geninfo, "taesd");
-        if (!vae.empty())
+        if (auto vae = info_model_name(geninfo, "vae_path"); !vae.empty())
             jsoninfo["sd_vae_name"] = vae;
         jsoninfo["lora_meta"] = get_lora_meta_from_info(geninfo);
         jsoninfo["version"] = "KoboldCpp";
@@ -3604,6 +3599,19 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 jsonresults.push_back(parse_generation_info(result_owner.generation_info(i)));
             }
         }
+    }
+
+    // the dgl metadata extractor reports only a core parameter set: add the request-provided
+    // sampling parameters it leaves out, so they still reach the infotext
+    for (auto& info : jsonresults) {
+        if (info.is_null())
+            continue;
+        if (sd_check_key(present, "sample.guidance.distilled_guidance"))
+            info["distilled_guidance"] = round_for_info(gp.distilled_guidance);
+        if (sd_check_key(present, "sample.shifted_timestep"))
+            info["shifted_timestep"] = gp.shifted_timestep;
+        if (sd_check_key(present, "sample.flow_shift"))
+            info["flow_shift"] = round_for_info(gp.flow_shift);
     }
 
     if (generated_num_results < 0) {
