@@ -26,7 +26,6 @@
 #include <optional>
 
 #include "otherarch/utils.h"
-#include "otherarch/webp_image.h"
 #include "model_adapter.h"
 #include "model_file_probe.h"
 
@@ -44,171 +43,6 @@
 #include "ggml-backend.h"
 
 using namespace kcpp_sd;
-
-//#define STB_IMAGE_IMPLEMENTATION //already defined in llava
-#include "stb_image.h"
-
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#define STB_IMAGE_WRITE_STATIC
-#include "stb_image_write.h"
-
-// #define STB_IMAGE_RESIZE_IMPLEMENTATION //already defined in llava
-#include "stb_image_resize.h"
-
-#include "avi_writer.h"
-#include "webp/encode.h"
-#include "webp/mux.h"
-
-// Encodes an array of RGB, RGBA or grayscale frames into an animated WebP.
-// The returned buffer uses malloc so callers can continue to release it with
-// free(), matching the old GIF helper's ownership contract.
-static int create_animated_webp_buf(const KcppImages& images,
-                                     int fps,
-                                     uint8_t** out_data,
-                                     size_t* out_len) {
-    if (out_data == nullptr || out_len == nullptr) {
-        return -1;
-    }
-    *out_data = nullptr;
-    *out_len  = 0;
-
-    if (images.empty() || fps <= 0 ||
-        !images.at(0).valid() ||
-        images.at(0).w > WEBP_MAX_DIMENSION || images.at(0).h > WEBP_MAX_DIMENSION) {
-        fprintf(stderr, "Invalid animated WebP input.\n");
-        return -1;
-    }
-
-    const int width  = static_cast<int>(images.at(0).w);
-    const int height = static_cast<int>(images.at(0).h);
-
-    WebPAnimEncoderOptions anim_options;
-    WebPConfig config;
-    if (!WebPAnimEncoderOptionsInit(&anim_options) ||
-        !WebPConfigPreset(&config, WEBP_PRESET_PICTURE, 80.0f)) {
-        fprintf(stderr, "Failed to initialize the animated WebP encoder.\n");
-        return -1;
-    }
-
-    // Avoid exhaustively encoding every compression/disposal candidate. Mixed
-    // mode still uses heuristics to choose lossless coding when appropriate.
-    anim_options.minimize_size = 0;
-    anim_options.allow_mixed   = 1;
-    config.method              = 3;
-    config.thread_level        = 1;
-    if (!WebPValidateConfig(&config)) {
-        fprintf(stderr, "Invalid animated WebP encoder configuration.\n");
-        return -1;
-    }
-
-    WebPAnimEncoder* encoder = WebPAnimEncoderNew(width, height, &anim_options);
-    if (encoder == nullptr) {
-        fprintf(stderr, "Failed to create the animated WebP encoder.\n");
-        return -1;
-    }
-
-    int last_timestamp_ms = -1;
-    for (int i = 0; i < (int)images.size(); ++i) {
-        const KcppImage& image = images.at(i);
-        if (!image.valid() || static_cast<int>(image.w) != width ||
-            static_cast<int>(image.h) != height ||
-            (image.c != 1 && image.c != 3 && image.c != 4)) {
-            fprintf(stderr, "Animated WebP frame %d has invalid dimensions or channels.\n", i);
-            WebPAnimEncoderDelete(encoder);
-            return -1;
-        }
-
-        WebPPicture picture;
-        if (!WebPPictureInit(&picture)) {
-            fprintf(stderr, "Failed to initialize animated WebP frame %d.\n", i);
-            WebPAnimEncoderDelete(encoder);
-            return -1;
-        }
-        picture.use_argb = 1;
-        picture.width    = width;
-        picture.height   = height;
-
-        int imported = 0;
-        std::vector<uint8_t> rgb_buffer;
-        if (image.c == 1) {
-            const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
-            rgb_buffer.resize(pixel_count * 3);
-            for (size_t p = 0; p < pixel_count; ++p) {
-                rgb_buffer[p * 3 + 0] = image.data()[p];
-                rgb_buffer[p * 3 + 1] = image.data()[p];
-                rgb_buffer[p * 3 + 2] = image.data()[p];
-            }
-            imported = WebPPictureImportRGB(&picture, rgb_buffer.data(), width * 3);
-        } else if (image.c == 4) {
-            imported = WebPPictureImportRGBA(&picture, image.data(), width * 4);
-        } else {
-            imported = WebPPictureImportRGB(&picture, image.data(), width * 3);
-        }
-
-        if (!imported) {
-            fprintf(stderr, "Failed to import animated WebP frame %d.\n", i);
-            WebPPictureFree(&picture);
-            WebPAnimEncoderDelete(encoder);
-            return -1;
-        }
-
-        int timestamp_ms = static_cast<int>(
-            (static_cast<int64_t>(i) * 1000 + fps / 2) / fps);
-        if (timestamp_ms <= last_timestamp_ms) {
-            timestamp_ms = last_timestamp_ms + 1;
-        }
-        if (!WebPAnimEncoderAdd(encoder, &picture, timestamp_ms, &config)) {
-            const char* error = WebPAnimEncoderGetError(encoder);
-            fprintf(stderr, "Failed to encode animated WebP frame %d: %s\n",
-                    i, error != nullptr ? error : "unknown error");
-            WebPPictureFree(&picture);
-            WebPAnimEncoderDelete(encoder);
-            return -1;
-        }
-        WebPPictureFree(&picture);
-        last_timestamp_ms = timestamp_ms;
-    }
-
-    int final_timestamp_ms = static_cast<int>(
-        (static_cast<int64_t>(images.size()) * 1000 + fps / 2) / fps);
-    if (final_timestamp_ms <= last_timestamp_ms) {
-        final_timestamp_ms = last_timestamp_ms + 1;
-    }
-    if (!WebPAnimEncoderAdd(encoder, nullptr, final_timestamp_ms, nullptr)) {
-        const char* error = WebPAnimEncoderGetError(encoder);
-        fprintf(stderr, "Failed to finalize animated WebP frames: %s\n",
-                error != nullptr ? error : "unknown error");
-        WebPAnimEncoderDelete(encoder);
-        return -1;
-    }
-
-    WebPData webp_data;
-    WebPDataInit(&webp_data);
-    if (!WebPAnimEncoderAssemble(encoder, &webp_data) ||
-        webp_data.bytes == nullptr || webp_data.size == 0) {
-        const char* error = WebPAnimEncoderGetError(encoder);
-        fprintf(stderr, "Failed to assemble animated WebP: %s\n",
-                error != nullptr ? error : "unknown error");
-        WebPDataClear(&webp_data);
-        WebPAnimEncoderDelete(encoder);
-        return -1;
-    }
-
-    uint8_t* owned_data = static_cast<uint8_t*>(malloc(webp_data.size));
-    if (owned_data == nullptr) {
-        fprintf(stderr, "Failed to allocate animated WebP output buffer.\n");
-        WebPDataClear(&webp_data);
-        WebPAnimEncoderDelete(encoder);
-        return -1;
-    }
-    memcpy(owned_data, webp_data.bytes, webp_data.size);
-    *out_data = owned_data;
-    *out_len  = webp_data.size;
-
-    WebPDataClear(&webp_data);
-    WebPAnimEncoderDelete(encoder);
-    return 0;
-}
 
 // early callback log initialization
 namespace {
@@ -2738,20 +2572,6 @@ static void parse_cache_options(sd_cache_params_t & params, const std::string& c
     }
 }
 
-static std::string raw_image_to_png_base64(const KcppImage& img, std::string parameters = "") {
-    std::string result;
-    if (!img.valid()) {
-        return result;
-    }
-    int out_data_len = 0;
-    unsigned char * png = stbi_write_png_to_mem(img.data(), 0, img.w, img.h, img.c, &out_data_len, parameters != "" ? parameters.c_str() : nullptr);
-    if (png != NULL) {
-        result = kcpp_base64_encode(png,out_data_len);
-        free(png);
-    }
-    return result;
-}
-
 static std::string upscale_image_to_png_base64(upscaler_ctx_t* upscaler_ctx, const KcppImage& input_image, int upscale_factor = 2, const std::string& meta_image_info = "")
 {
     std::string gen_data;
@@ -2759,10 +2579,10 @@ static std::string upscale_image_to_png_base64(upscaler_ctx_t* upscaler_ctx, con
     if (upscale(upscaler_ctx, input_image.view(), upscale_factor, &upscaled)) {
         KcppResult result;
         result.adopt_image(upscaled);
-        gen_data = raw_image_to_png_base64(result.image(0), meta_image_info);
+        gen_data = result.image(0).png_base64(meta_image_info);
     } else {
         printf("Upscaling failed!\n");
-        gen_data = raw_image_to_png_base64(input_image, meta_image_info);
+        gen_data = input_image.png_base64(meta_image_info);
     }
     return gen_data;
 }
@@ -3609,7 +3429,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             gen_data = upscale_image_to_png_base64(upscaler_ctx, pimg, 2);
         }
         else {
-            gen_data = raw_image_to_png_base64(pimg);
+            gen_data = pimg.png_base64();
         }
     }
     else if (isanim)
@@ -3622,60 +3442,60 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             {
                 printf("\nSaving video buffer, VIDEO_OUTPUT_TYPE=%d...",gp.vid_output_type);
             }
-            uint8_t * out_data = nullptr;
-            uint8_t * out_data2 = nullptr;
-            size_t out_len = 0;
-            size_t out_len2 = 0;
-            int status = 0;
-            int status2 = 0;
-
             const bool output_gif  = gp.vid_output_type == 0 || gp.vid_output_type == 2;
             const bool output_webp = gp.vid_output_type == 3 || gp.vid_output_type == 4;
             const bool output_avi  = gp.vid_output_type == 1 || gp.vid_output_type == 2 || gp.vid_output_type == 4;
 
+            // the encoders hand out base64 of the encoded file (empty on failure)
+            std::string video;
             if(output_gif)
             {
-                status = create_gif_buf_msf(result_images, gp.vid_fps, &out_data,&out_len);
+                video = result_images.gif_base64(gp.vid_fps);
             }
             else if(output_webp)
             {
-                status = create_animated_webp_buf(result_images, gp.vid_fps, &out_data,&out_len);
+                video = result_images.webp_base64(gp.vid_fps);
             }
+            std::string video_avi;
             if(output_avi)
             {
-                status2 = create_mjpg_avi_membuf(result_images, gp.vid_fps, 40, &out_data2,&out_len2, &generated_audio);
+                video_avi = result_images.mjpg_avi_base64(gp.vid_fps, 40, &generated_audio);
             }
 
             if(generated_num_results>1)
             {
-                final_frame_data = raw_image_to_png_base64(result_images.at(generated_num_results-1));
+                final_frame_data = result_images.at(generated_num_results-1).png_base64();
             }
 
             if(!sd_is_quiet && sddebugmode==1)
             {
-                printf("Video Output Sizes: GIF=%zu WEBP=%zu AVI=%zu\n",
-                       output_gif ? out_len : 0,
-                       output_webp ? out_len : 0,
-                       out_len2);
-                if(status==0 && status2==0)
+                printf("Video Output Sizes (base64): GIF=%zu WEBP=%zu AVI=%zu\n",
+                       output_gif ? video.size() : 0,
+                       output_webp ? video.size() : 0,
+                       video_avi.size());
+                const bool encoded_ok = (!(output_gif || output_webp) || !video.empty()) &&
+                                        (!output_avi || !video_avi.empty());
+                if(encoded_ok)
                 {
-                    printf("Video(s) Saved (Len %zu)!\n",out_len);
+                    printf("Video(s) Saved (Len %zu)!\n",video.size());
                 } else {
                     printf("Save Failed!\n");
                 }
             }
-            if(status==0 && out_len>0)
+            if(!video.empty())
             {
-                gen_data = kcpp_base64_encode(out_data, out_len);
-                free(out_data);
+                gen_data = std::move(video);
             }
-            if (status2 == 0 && out_len2 > 0) {
-                if (gen_data == "") {
-                    gen_data = kcpp_base64_encode(out_data2, out_len2);
-                } else {
-                    gen_data2 = kcpp_base64_encode(out_data2, out_len2);
+            if(!video_avi.empty())
+            {
+                if(gen_data.empty())
+                {
+                    gen_data = std::move(video_avi);
                 }
-                free(out_data2);
+                else
+                {
+                    gen_data2 = std::move(video_avi);
+                }
             }
         }
     }
@@ -3696,7 +3516,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 printf("Upscaling output image...\n");
                 gen_data = upscale_image_to_png_base64(upscaler_ctx, result_image, 2, meta_image_info);
             } else {
-                gen_data = raw_image_to_png_base64(result_image, meta_image_info);
+                gen_data = result_image.png_base64(meta_image_info);
             }
             jsoninfo["infotexts"][i] = meta_image_info;
             if (jsonresults[i]) {
@@ -3758,54 +3578,13 @@ static void step_callback(int step, int frame_count, sd_image_t* image, bool is_
     std::string preview;
     if (image != nullptr && frame_count > 0) {
         constexpr uint32_t preview_max_dimension = 128;
-        KcppImages preview_images;
-        std::vector<std::vector<uint8_t>> resized_image_data(static_cast<size_t>(frame_count));
-        bool resize_ok = true;
-
-        for (int i = 0; i < frame_count; ++i) {
-            const sd_image_t& source = image[i];
-            if (source.width <= preview_max_dimension && source.height <= preview_max_dimension) {
-                preview_images.push_back(KcppImage::from_sd_image(source));
-                continue;
-            }
-
-            uint32_t resized_width;
-            uint32_t resized_height;
-            if (source.width >= source.height) {
-                resized_width = preview_max_dimension;
-                resized_height = std::max(1u, static_cast<uint32_t>(
-                    static_cast<uint64_t>(source.height) * preview_max_dimension / source.width));
-            } else {
-                resized_height = preview_max_dimension;
-                resized_width = std::max(1u, static_cast<uint32_t>(
-                    static_cast<uint64_t>(source.width) * preview_max_dimension / source.height));
-            }
-
-            auto& pixels = resized_image_data[static_cast<size_t>(i)];
-            pixels.resize(static_cast<size_t>(resized_width) * resized_height * source.channel);
-            if (source.data == nullptr || source.channel == 0 ||
-                !stbir_resize_uint8(source.data, source.width, source.height, 0,
-                                    pixels.data(), resized_width, resized_height, 0, source.channel)) {
-                resize_ok = false;
-                break;
-            }
-            auto v = std::make_shared<std::vector<uint8_t>>(std::move(pixels));
-            preview_images.push_back(KcppImage{resized_width, resized_height, source.channel,
-                                               std::shared_ptr<const uint8_t>(v, v->data())});
-        }
-
-        if (resize_ok) {
+        const KcppImages preview_images =
+            KcppImages::from_sd_images(image, frame_count, preview_max_dimension);
+        if (!preview_images.empty()) {
             if (frame_count == 1) {
-                preview = raw_image_to_png_base64(preview_images.at(0));
+                preview = preview_images.at(0).png_base64();
             } else {
-                uint8_t * out_data = nullptr;
-                size_t out_len = 0;
-                if (create_gif_buf_msf(preview_images, 16, &out_data,&out_len) == 0 && out_data && out_len > 0) {
-                    preview = kcpp_base64_encode(out_data, out_len);
-                }
-                if (out_data) {
-                    free(out_data);
-                }
+                preview = preview_images.gif_base64(16);
             }
         }
     }

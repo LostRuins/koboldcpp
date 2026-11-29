@@ -860,11 +860,13 @@ otherarch/sdcpp/examples/%.o: otherarch/sdcpp/examples/%.cpp
 	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/examples -I./vendor/nlohmann $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 # header fallback for sdtype_adapter.o when no .d file exists
-SDCPP_ADAPTER_HEADERS := otherarch/sdcpp/include/stable-diffusion.h otherarch/sdcpp/src/kcpp_sd_extensions.h otherarch/sdcpp/src/conditioning/prompt_input.h kcpp_src/model_adapter.h kcpp_src/model_file_probe.h otherarch/utils.h otherarch/webp_image.h vendor/tinylibwebp/src/webp/decode.h vendor/tinylibwebp/src/webp/encode.h vendor/tinylibwebp/src/webp/mux.h
+SDCPP_ADAPTER_HEADERS := otherarch/sdcpp/include/stable-diffusion.h otherarch/sdcpp/src/kcpp_sd_extensions.h otherarch/sdcpp/src/conditioning/prompt_input.h kcpp_src/model_adapter.h kcpp_src/model_file_probe.h otherarch/sdcpp/kcpp_media.h otherarch/utils.h
 otherarch/sdcpp/sdtype_adapter.o: otherarch/sdcpp/sdtype_adapter.cpp $(if $(wildcard otherarch/sdcpp/sdtype_adapter.d),,$(SDCPP_ADAPTER_HEADERS))
 	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/src -I./vendor/tinylibwebp/src $(CXXFLAGS) -MMD -MP -c $< -o $@
 
-otherarch/sdcpp/kcpp_media.o: otherarch/sdcpp/kcpp_media.cpp $(if $(wildcard otherarch/sdcpp/kcpp_media.d),,otherarch/sdcpp/kcpp_media.h)
+# header fallback for kcpp_media.o when no .d file exists
+SDCPP_MEDIA_HEADERS := otherarch/sdcpp/kcpp_media.h otherarch/sdcpp/include/stable-diffusion.h otherarch/sdcpp/avi_writer.h otherarch/sdcpp/msf_gif.h otherarch/sdcpp/thirdparty/stb_image_write.h otherarch/sdcpp/thirdparty/stb_image_resize.h otherarch/utils.h otherarch/webp_image.h vendor/tinylibwebp/src/webp/decode.h vendor/tinylibwebp/src/webp/encode.h vendor/tinylibwebp/src/webp/mux.h
+otherarch/sdcpp/kcpp_media.o: otherarch/sdcpp/kcpp_media.cpp $(if $(wildcard otherarch/sdcpp/kcpp_media.d),,$(SDCPP_MEDIA_HEADERS))
 	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/src -I./vendor/tinylibwebp/src $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 kcpp_sdcpp_tokenizer.o: kcpp_src/sdcpp_gguf_tokenizer.cpp kcpp_src/sdcpp_gguf_tokenizer.h

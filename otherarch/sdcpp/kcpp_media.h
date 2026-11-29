@@ -9,6 +9,9 @@
 // owner alive through the shared_ptr, so they remain valid as long as the
 // media object itself.
 //
+// The media encoders live here too (PNG base64, animated GIF/WebP, MJPG AVI),
+// so the rest of the sdcpp boundary only deals with encoded strings.
+//
 // An image is either null (w/h/c == 0, px == nullptr — the default state and
 // the result of a failed decode) or valid (w,h,c > 0, px non-null with
 // size() == w*h*c). An audio is null the same way (sample_rate/channels == 0,
@@ -58,6 +61,10 @@ struct KcppImage {
     // true when dimensions and pixel content match (two null images match)
     bool same_as(const KcppImage& other) const;
 
+    // base64 of the PNG encoding of the pixels; `metadata` is stored as the
+    // PNG's text chunk (empty: none); empty string on failure
+    std::string png_base64(const std::string& metadata = "") const;
+
     // old API boundary: borrows the pixels; a null image views as {0,0,0,nullptr}
     sd_image_t view() const;
 
@@ -72,7 +79,9 @@ struct KcppImage {
     */
 };
 
-// a list of KcppImages (e.g. reference images)
+struct KcppAudio;
+
+// a list of KcppImages (e.g. reference images, preview frames)
 struct KcppImages {
     KcppImages() = default;
     // copied views hold pointers into the source's pixel storage: rebuild
@@ -83,12 +92,25 @@ struct KcppImages {
         return *this;
     }
 
+    // build a list by copying a source frame array; with max_dimension > 0,
+    // frames longer than it are scaled down to fit it, preserving the aspect
+    // ratio. Empty on a null/count <= 0 source or a failed frame resize.
+    static KcppImages from_sd_images(const sd_image_t* frames, int count,
+                                     uint32_t max_dimension = 0);
+
     bool empty() const { return items_.empty(); }
     size_t size() const { return items_.size(); }
     const KcppImage& at(size_t i) const { return items_[i]; }
     const KcppImage& operator[](size_t i) const { return items_[i]; }
     void push_back(const KcppImage& img) { items_.push_back(img); views_stale_ = true; }
     void clear() { items_.clear(); views_stale_ = true; }
+
+    // animated encoders: base64 of the encoded file; empty on failure (the
+    // frames must be non-empty, valid and of the same size)
+    std::string gif_base64(int fps) const;
+    std::string webp_base64(int fps) const;
+    std::string mjpg_avi_base64(int fps, int quality,
+                                const KcppAudio* audio = nullptr) const;
 
     // old API boundary: views owned by *this, invalidated by push_back/clear
     // (views are only needed while the sdcpp call is in flight)
