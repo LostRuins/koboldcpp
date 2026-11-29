@@ -3904,12 +3904,12 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
         rnn_lifeboat_slot_idx = -1;
         rnn_lifeboat_hard_reserved = false;
 
-        //if RNN model AND shifting and fastforward is on, enable smartcache
-        if((llama_model_is_recurrent(llamamodel) || llama_model_is_hybrid(llamamodel)) && kcpp_data->use_fastforward && kcpp_data->use_contextshift)
+        // Honor the requested shifting flag for automatic checkpoints even when SWA disables runtime shifting.
+        if((llama_model_is_recurrent(llamamodel) || llama_model_is_hybrid(llamamodel)) && kcpp_data->use_fastforward && inputs.use_contextshift)
         {
             if(savestate_limit>0)
             {
-                printf("RNN or Hybrid model with FF and shifting flags enabled - SmartCache will be enabled with extra slots. Disable CtxShift if you do not want this.\n",savestate_limit);
+                printf("RNN or Hybrid model with Fast Forwarding and Context Shifting requested. SmartCache will be enabled with extra slots. Disable CtxShift to opt out of automatic SmartCache.\n");
                 kcpp_data->smartcache = true;
                 savestate_limit += 1;
                 rnn_reusable_slot_idx = savestate_limit - 1;
