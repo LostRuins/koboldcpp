@@ -2658,6 +2658,103 @@ static void load_grammar(const std::string & gammarstr)
     }
 }
 
+static bool kcpp_sync_draft_ctx_media(const media_chunk & chunk, llama_pos n_past, int n_batch)
+{
+    if (!draft_spec || !draft_ctx || !mtmd_ctx || !chunk.mtmd_chunk) {
+        return true;
+    }
+    // MTP shares the main context's memory; the main media path already advanced it.
+    if (draft_spec_type_active == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+        return true;
+    }
+
+    const mtmd_input_chunk * mtmd_chunk = static_cast<const mtmd_input_chunk *>(chunk.mtmd_chunk);
+    const auto chunk_type = mtmd_input_chunk_get_type(mtmd_chunk);
+    if (chunk_type != MTMD_INPUT_CHUNK_TYPE_IMAGE && chunk_type != MTMD_INPUT_CHUNK_TYPE_AUDIO) {
+        return true;
+    }
+
+    const llama_pos n_pos = mtmd_input_chunk_get_n_pos(mtmd_chunk);
+    if (n_pos <= 0) {
+        return true;
+    }
+
+    // Re-encode the chunk to get the embedding vectors (same as mtmd_helper_eval_chunk_single)
+    int32_t ret = mtmd_encode_chunk(mtmd_ctx, mtmd_chunk);
+    if (ret != 0) {
+        fprintf(stderr, "\n%s : failed to encode media chunk for draft sync, status %d\n", __func__, ret);
+        return false;
+    }
+    float * embd = mtmd_get_output_embd(mtmd_ctx);
+    if (!embd) {
+        return false;
+    }
+
+    const int32_t n_tokens = mtmd_input_chunk_get_n_tokens(mtmd_chunk);
+    const int32_t n_embd = llama_model_n_embd_inp(llama_get_model(llama_ctx_v4));
+    const int32_t batch_cap = std::max(1, n_batch);
+
+    // Bridge any position gap between the draft memory and n_past. Media header
+    // tokens (intro/separators/outro) may have been decoded into the main context
+    // only, leaving the draft memory behind.
+    llama_memory_t mem = llama_get_memory(draft_ctx);
+    const llama_pos draft_max = llama_memory_seq_pos_max(mem, 0);
+    if (draft_max < n_past - 1) {
+        common_batch gap_batch(draft_ctx);
+        for (llama_pos p = draft_max + 1; p <= n_past - 1; ++p) {
+            llama_pos pos_arr[4] = { p, p, p, 0 };
+            gap_batch.add_embd({ embd, 1, (size_t) n_embd }, pos_arr, 0, false);
+        }
+        if (!common_speculative_process(draft_spec, gap_batch)) {
+            fprintf(stderr, "\n%s : failed to bridge draft context position gap\n", __func__);
+            return false;
+        }
+    }
+
+    // One draft entry per KV position, not per embedding token. For M-RoPE images
+    // n_tokens = nx*ny while n_pos = max(nx, ny); using n_tokens entries would
+    // overshoot the position the main context advanced to. Using n_pos entries at
+    // consecutive positions makes the draft memory end exactly at n_past + n_pos - 1,
+    // which is what the next text batch (starting at n_past + n_pos) requires.
+    const int32_t n_rows = std::min((int32_t) n_pos, n_tokens);
+
+    // Process in sub-batches matching the target's n_batch, so the DSpark target
+    // feature device buffer row indices stay valid (0 .. n_batch-1 per batch).
+    for (int32_t offset = 0; offset < n_rows; offset += batch_cap) {
+        const int32_t count = std::min(batch_cap, n_rows - offset);
+        common_batch spec_batch(draft_ctx);
+        for (int32_t i = 0; i < count; ++i) {
+            llama_pos p = n_past + offset + i;
+            llama_pos pos_arr[4] = { p, p, p, 0 };
+            const float * row = embd + (size_t) (offset + i) * n_embd;
+            spec_batch.add_embd({ row, 1, (size_t) n_embd }, pos_arr, 0, false);
+        }
+        if (!common_speculative_process(draft_spec, spec_batch)) {
+            fprintf(stderr, "\n%s : speculative state update failed for media tokens\n", __func__);
+            return false;
+        }
+    }
+
+    // Safety net: if the active speculative implementation skipped the batch,
+    // force-advance the draft memory by processing the embeddings directly.
+    mem = llama_get_memory(draft_ctx);
+    if (llama_memory_seq_pos_max(mem, 0) < n_past + n_pos - 1) {
+        common_batch spec_batch(draft_ctx);
+        for (int32_t i = 0; i < n_rows; ++i) {
+            llama_pos p = n_past + i;
+            llama_pos pos_arr[4] = { p, p, p, 0 };
+            const float * row = embd + (size_t) i * n_embd;
+            spec_batch.add_embd({ row, 1, (size_t) n_embd }, pos_arr, 0, false);
+        }
+        int32_t rc = llama_process(draft_ctx, LLAMA_PROCESS_TYPE_DECODE, spec_batch.get());
+        if (rc != 0) {
+            fprintf(stderr, "\n%s : failed to process media tokens through draft context, rc=%d\n", __func__, rc);
+            return false;
+        }
+    }
+
+    return true;
+}
 static bool kcpp_eval_media(llama_context * ctx_llama, const media_chunk & mediachunk, int n_batch, int * n_past) {
     if (mtmd_ctx && mediachunk.mtmd_chunk) {
         llama_pos new_n_past = *n_past;
@@ -2666,6 +2763,11 @@ static bool kcpp_eval_media(llama_context * ctx_llama, const media_chunk & media
                                                              *n_past, 0, n_batch, false, &new_n_past);
         if (result != 0) {
             fprintf(stderr, "\n%s : failed to eval mtmd media chunk, status %d\n", __func__, result);
+            return false;
+        }
+        // NEW: sync the draft context with the image tokens
+        if (!kcpp_sync_draft_ctx_media(mediachunk, *n_past, n_batch)) {
+            fprintf(stderr, "\n%s : failed to sync draft context for media chunk\n", __func__);
             return false;
         }
         *n_past = new_n_past;
@@ -7207,6 +7309,20 @@ static bool batch_decode_media_tokens(BatchGenerateRequest & req, const std::vec
         {
             return false;
         }
+        // NEW: sync these media header/separator tokens with the draft context
+        if(draft_spec && draft_ctx && draft_spec_type_active != COMMON_SPECULATIVE_TYPE_DRAFT_MTP)
+        {
+            common_batch spec_batch(draft_ctx);
+            for(int i = 0; i < count; ++i)
+            {
+                spec_batch.add(tokens[offset + i], req.n_past + i, req.slot, false);
+            }
+            if(!common_speculative_process(draft_spec, spec_batch))
+            {
+                fprintf(stderr, "\nFailed to sync draft context for media header tokens (batch request %d).\n", req.id);
+                return false;
+            }
+        }
         req.n_past += count;
         offset += count;
     }
@@ -7299,6 +7415,11 @@ static bool batch_process_media(BatchGenerateRequest & req, bool & final_logits)
             if(result != 0)
             {
                 fprintf(stderr, "\nFailed to evaluate media for batch request %d (status %d).\n", req.id, result);
+                return false;
+            }
+            // NEW: sync the draft context with the image tokens
+            if (!kcpp_sync_draft_ctx_media(chunk, req.n_past, std::max(1, kcpp_data->n_batch))) {
+                fprintf(stderr, "\nFailed to sync draft context for media chunk (batch request %d).\n", req.id);
                 return false;
             }
             req.n_past = new_n_past;
@@ -9105,7 +9226,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                             {
                                 //added at the start of everything
                                 kcpp_embd_batch batch = kcpp_embd_batch(media_intro, n_past, use_mrope, false);
-                                auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                                auto evr = kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch);
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media intro: %d\n",evr);
@@ -9122,7 +9243,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                             if (start_size > 0) {
                                 //add a separator between each image
                                 kcpp_embd_batch batch = kcpp_embd_batch(media_objects[curr_media_index].chunk_start_seq, n_past, use_mrope, false);
-                                auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                                auto evr = kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch);
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media separator: %d\n",evr);
@@ -9162,7 +9283,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                             if (end_size > 0) {
                                 //add a separator between each image
                                 kcpp_embd_batch batch = kcpp_embd_batch(media_objects[curr_media_index].chunk_end_seq, n_past, use_mrope, false);
-                                auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                                auto evr = kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch);
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media separator: %d\n",evr);
@@ -9179,7 +9300,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         {
                             //added after all media but before prompt
                             kcpp_embd_batch batch = kcpp_embd_batch(media_outro, n_past, use_mrope, false);
-                            auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                            auto evr = kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch);
                             if(evr!=0)
                             {
                                 printf("\nError when appending media outro: %d\n",evr);
