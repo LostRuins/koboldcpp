@@ -1,7 +1,7 @@
 #ifndef __SD_DGL_MODELS_PHOTOMAKER_PROMPT_H__
 #define __SD_DGL_MODELS_PHOTOMAKER_PROMPT_H__
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
 
 namespace sd::dgl::models {
     struct PhotoMakerPrompt {

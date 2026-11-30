@@ -116,6 +116,12 @@ to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
 
+To continue a clip from existing frames and sound in a custom script, pack the
+video and audio masks in the same layout as the latents. Give all features of
+each audio token the same mask value. Pass the clean reference as `base` and
+use `denoise_mask` with `mask_input = true` in one `sample` call. Use `0` for
+the region to preserve and `1` for the region to generate.
+
 #### Latent upscaling
 
 `load_latent_upscaler` loads the spatial or temporal checkpoint as an

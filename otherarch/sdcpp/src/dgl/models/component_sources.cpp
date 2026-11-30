@@ -234,6 +234,10 @@ namespace sd::dgl::models {
             LOG_ERROR("cannot identify component family for '%s'; specify family", path.c_str());
             return false;
         }
+        if (!params.weights_override.empty() &&
+            !loader.add_file(params.weights_override, "model.diffusion_model.", nullptr, false, ModelLoader::FileScope::Overlay)) {
+            return false;
+        }
         loader.set_wtype_override(sd_type_to_ggml_type(params.wtype), params.tensor_type_rules.c_str());
         return true;
     }

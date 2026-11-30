@@ -105,8 +105,10 @@ namespace sd::dgl {
             read_model_params(args),
         };
         PreparedResource prepared;
-        prepared.key  = normalized_model_params(params.model, prepared);
-        prepared.load = [params = std::move(params)](ResourceLoadRequest& request) mutable {
+        prepared.key                     = normalized_model_params(params.model, prepared);
+        params.model.weights_override    = file_key(get_string(args, "weights_override"), prepared.revision);
+        prepared.key["weights_override"] = params.model.weights_override;
+        prepared.load                    = [params = std::move(params)](ResourceLoadRequest& request) mutable {
             const auto path = params.model.path;
             auto model      = load_model<models::DiT>(request, std::move(params), path);
             return Value::object(std::make_shared<models::DiffusionModel>(models::DiffusionModel{std::move(model)}));

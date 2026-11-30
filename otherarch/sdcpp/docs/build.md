@@ -1,5 +1,7 @@
 # Build from scratch
 
+CMake 3.16 or later is required.
+
 ## Get the Code
 
 ```shell
@@ -416,6 +418,24 @@ ccache --show-stats
 
 Look for cache hits in the statistics. A normal incremental build with no
 changed files skips compilation and does not produce new cache hits.
+
+If ccache reports `Could not use precompiled header` for C++ compilations,
+add `-DSD_BUILD_PCH=OFF` to your configure command and check the cache again.
+
+### Precompiled header
+
+By default, the stable-diffusion C++ library precompiles the JSON header
+and the project `.hpp` headers in the library source list to speed up
+clean builds. Editing a header used by the PCH rebuilds the PCH and the
+C++ files that use it. To disable it, add `-DSD_BUILD_PCH=OFF` to your
+configure command. SYCL builds skip the PCH because oneAPI 2025.x cannot
+bundle it with `-fsycl`.
+
+To compare uncached clean builds, pass `-DGGML_CCACHE=OFF`,
+`-DCMAKE_C_COMPILER_LAUNCHER=`, and `-DCMAKE_CXX_COMPILER_LAUNCHER=` in both
+configure commands. For CUDA builds, also pass `-DCMAKE_CUDA_COMPILER_LAUNCHER=`.
+The empty values override any compiler launchers saved in a reused build
+directory.
 
 ### MSVC compilation parallelism
 

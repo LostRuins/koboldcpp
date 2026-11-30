@@ -9,8 +9,9 @@ DGL versions of the generation examples are linked below. Edit each script's
 - `--backend` selects the runtime backend used to execute model graphs.
 - `--params-backend` selects where model parameters are kept.
 
-If `--params-backend` is not set, auto-fit chooses parameter placement. With
-`--auto-fit off`, parameters use the same backend as their module runtime backend.
+If `--params-backend` is not set, parameters are kept on their module runtime
+backend and move to RAM or disk when it runs out of memory. Auto-fit can move
+components to another GPU.
 
 ## Syntax
 
@@ -91,11 +92,10 @@ applies to the dominant text encoder (`t5xxl` or the LLM); other modules accept
 only a single device. If the module has no recognizable transformer blocks, the
 assignment falls back to the first listed device.
 
-`--params-backend` accepts no device lists. If the module has no explicit
-params assignment, each block range's parameters are loaded directly to (and,
-with `--params-backend diffusion=disk`, released directly from) its own device;
-an explicit assignment such as `te=cpu` keeps the parameters on that backend
-and stages each range to its device on demand.
+`--params-backend` accepts no device lists. Each block range's parameters load
+directly to its own device. A params assignment such as `te=cpu` or
+`diffusion=disk` sets where the ranges move when device memory is needed, as
+described in [weight residency](#weight-residency).
 
 Layer split uses the fixed graph-cut plan to assign blocks across devices, but
 single-device segmented execution and next-segment prefetch are disabled for
@@ -153,9 +153,8 @@ the discrete GPU with the largest positive memory budget (the first device on a
 tie), falling back to integrated GPUs when no discrete GPU has a positive budget.
 An integrated GPU's shared system memory does not give it priority over a discrete
 GPU. Explicit assignments such as `--backend Vulkan1` still select that device.
-It then derives parameter placements from the model metadata, each module's
-compute devices, and the remaining memory budgets. The chosen backend
-specifications are printed.
+It then checks whether the weights fit the remaining memory budgets and moves
+components to other GPUs when they do not. The plan is printed with `-v`.
 
 ```shell
 sd-cli -m model.safetensors -p "a cat" --auto-fit on
@@ -185,62 +184,37 @@ With `--mmap`, device-backed mappings count toward these budgets at their full
 mapped-file size, once per device buffer even when multiple parameter blocks
 share it. Mappings retained in the loader cache continue to count.
 
-Components are considered in `diffusion`, `te`, `vae` order so that repeatedly
-used diffusion weights have priority. Each component's weights use the first
-storage location with enough remaining budget:
+Auto-fit plans with whole-component weight sizes and a compute reserve of
+2 GiB for `diffusion` and `te` and 1 GiB for other components. Components keep
+their runtime backend as their params backend; weights that do not fit move to
+RAM, then disk, as described in [weight residency](#weight-residency). When the
+main GPU and the RAM available for weights cannot hold all weights, components
+other than `diffusion` move to another GPU, starting from the lowest priority in
+`diffusion`, `te`, `vae` order. A component moves only to a GPU whose remaining
+budget holds all of its weights and compute reserve, and it then runs there and
+keeps its weights there. Components with an explicit `--backend` assignment are
+not moved. A GPU exposed by several backends, such as CUDA and Vulkan, counts
+once.
 
-1. The component's compute GPU, leaving estimated space for computation and weight staging.
-2. CPU RAM, reserving the larger of 2 GiB or 10% of available RAM for other work.
-3. Another GPU, choosing the one with the largest remaining budget that fits.
-4. Disk, reloading weights on demand.
-
-GPU cache space follows the same component priority. Before a lower-priority
-component can become permanently resident, the planner leaves room for the full
-weights and estimated compute space of higher-priority offloaded components.
-If offloaded diffusion already needs the entire main GPU budget, TE and VAE also
-use offloaded parameters. GPU copies remain cached across sampling steps while
-a component's execution is active and are released under memory pressure.
-Ending a component's execution releases its staged GPU copies, disk-backed
-weight buffers, temporary compute buffers and execution caches. Parameters
-assigned permanently to a backend remain resident. Hires model upscaling shares
-the runtime budget and can
-reclaim idle weight copies from other components.
-Reclamation releases idle compute buffers first, then cached weight allocations
-until the current work fits. Weights used by active computation or pending
+Hires model upscaling shares the runtime budget and can reclaim idle weight
+copies from other components. Weights used by active computation or pending
 transfers stay protected.
-For CPU computation with disk-backed parameters, cached weights are released
-when execution ends so they do not accumulate in RAM across components.
-CPU parameter residency allows GPU weight caching; it does not force every
-weight to be copied again at every step.
-
-RAM and GPU budgets are shared across components. Each component uses a single
-parameter backend; several other GPUs' capacities are not combined to store
-one component. If available RAM cannot be queried, RAM residency is skipped.
-Weights stored on another GPU are copied to the component's compute devices for
-execution. CPU modules use RAM or disk. Compute reserves and cache priority are
-accounted for separately on each device, so a CPU module does not reserve GPU
-space. Storage on another module's GPU also leaves room for that module's work.
 
 Auto-fit does not select multi-GPU layer/row computation itself. Explicit device
 lists and `--split-mode` still control that computation. Before the runners have
 built their split plans, auto-fit conservatively counts the full component size
-on each listed GPU when checking residency and cache space. This can offload
-parameters even when a split layout would fit; use `--auto-fit off` to keep the
-default split-device parameter placement.
+on each listed GPU when checking whether weights fit. This can move other
+components to another GPU even when a split layout would fit; use
+`--auto-fit off` to keep every component on its selected backend.
 
 For example, a diffusion model whose full weights exceed the main GPU's budget
-can use `--backend diffusion=cuda0 --params-backend diffusion=cpu` when RAM is
-sufficient. Automatic graph segmentation can then load the required weights
-for each segment and reclaim idle GPU copies. `--disable-segmented-compute`
-still disables segmentation.
-
-Initial compute reserves are estimates (2 GiB for diffusion and text encoders,
-1 GiB for VAE); higher-priority placements also leave staging space for the
-largest weight tensor of each lower-priority offloaded component. Actual segment
-weights, compute buffers and caches must
-still fit the runner's capacity checks. Offloading weights does not guarantee
-that every resolution or frame count will fit, and auto-fit does not change a
-component to CPU computation solely because its full weights exceed VRAM.
+keeps the weights that fit on the GPU and stores the rest in RAM. Automatic graph
+segmentation then loads the required weights for each segment.
+`--disable-segmented-compute` still disables segmentation. Compute reserves are
+estimates. Actual segment weights, compute buffers and caches must still fit the
+runner's capacity checks, so not every resolution or frame count is guaranteed to
+fit, and auto-fit does not change a component to CPU computation solely because
+its full weights exceed VRAM.
 If a VAE decode fails, decoding retries with spatial tiling even when `--auto-fit`
 is off; supported video decoders try temporal tiling first and can then add
 spatial tiling. Spatial retries use half-size tiles along each latent dimension.
@@ -410,7 +384,7 @@ sd-cli -m model.safetensors -p "a cat" --backend cuda0 --params-backend cpu
 ```
 
 
-This runs all modules on `cuda0`, but stores parameters in CPU RAM. During execution, parameters are moved to the runtime backend as needed.
+This runs all modules on `cuda0` and keeps parameters in CPU RAM. Each module copies the parameters it needs to `cuda0` while it runs.
 
 For example:
 
@@ -419,9 +393,64 @@ sd-cli -m model.safetensors -p "a cat" --backend cuda0 --params-backend disk
 ```
 
 
-This runs all modules on `cuda0`, reloads parameters from the model file as needed, and releases those parameter buffers after use.
+This runs all modules on `cuda0` and reloads parameters from the model file instead of keeping them in RAM.
 
-Outside `--auto-fit`, `disk` is never selected implicitly. If `--params-backend` is not set, parameters use the runtime backend.
+`disk` is never selected implicitly. If `--params-backend` is not set, parameters are kept on the runtime backend.
+
+## Weight residency
+
+Weights load into their params backend on first use. When a location runs out
+of memory, weights move down a residency chain:
+
+| `--params-backend` | Residency chain |
+| --- | --- |
+| Not set, or the runtime backend | runtime device, RAM, disk |
+| Another GPU | that GPU, RAM, disk |
+| `cpu` | RAM, disk |
+| `disk` | disk |
+
+With `--mmap`, weights read from the mapped model file skip RAM because
+reloads come from the page cache. Weights used by an operation that the compute
+device cannot run, such as INT8 tensorwise embeddings, are stored in RAM.
+
+A first load does not displace weights already resident in the params backend
+unless they belong to another component that is needed no sooner. Otherwise the
+new weights start at the next location on the chain. With CPU params and GPU
+compute, weights that do not fit in RAM can load directly from the model file
+into their compute buffers. Weights that need host storage still require RAM.
+
+When a weight leaves a location, it is released if the next location already
+holds a copy, and copied there otherwise. If the next location lacks capacity,
+weights there with a lower priority are released to make room; they are not
+copied further. If room still cannot be made, the weight moves on to the
+following location. Reaching disk releases the weight without writing to the
+model file. Weights needed sooner by the current plan, then more recently used
+weights, have priority.
+
+Weights stored away from the compute device are copied to it while a component
+runs. These copies are released when the component finishes, so `cpu`,
+another GPU, or `disk` keeps device memory free between components. Copies of
+weights whose params backend is the compute device, made after those weights
+moved to RAM or disk, stay until device memory is needed. When device memory is
+needed, GPU originals of weights with a separate merged LoRA copy move first,
+then copies that can be dropped, then resident weights that must be copied to
+the next location, then idle compute buffers. The capacity check that decides
+whether a graph needs segmentation counts the same actions.
+
+`--eager-load` reads weights when a model loads instead of on first use. Each
+weight takes the highest location on its chain with free capacity, leaving a
+2 GiB compute reserve on GPUs, without releasing resident weights. Weights that
+do not fit load on first use.
+
+Weights with an immediately applied LoRA follow the same chain. Releasing a
+merged weight to disk discards the merge, and the next use merges again. When
+immediate LoRA application stages a separate compute copy of shared weights,
+the unmerged originals also follow the chain; if no location can hold them,
+compute copies load from the model file. Later LoRA variants reuse cached
+originals when available. When merged copies are released from the GPU,
+available RAM can cache them for later use unless the weights prefer disk.
+During a batched immediate merge, disk-resident weights can use temporary RAM
+to retain their merged values until the graph's weights are ready.
 
 Per-module assignments can be mixed:
 
@@ -448,7 +477,7 @@ uses one shared CPU backend for both `te` and `vae` runtime execution.
 
 Runtime and parameter assignments also share the same backend cache. If `--backend diffusion=cuda0` and `--params-backend diffusion=cuda0` resolve to the same device, both use the same backend instance.
 
-`--params-backend disk` does not create a separate backend instance. Parameters are loaded lazily using the module runtime backend.
+`--params-backend disk` does not create a separate backend instance. Parameters are loaded on use with the module runtime backend.
 
 `SDBackendManager` owns the backend instances and frees them when the context or upscaler is destroyed. Model runners receive non-owning runtime and parameter backend pointers and do not free them.
 
@@ -469,7 +498,7 @@ The example CLI/server still accepts these older CPU placement flags as compatib
 --params-backend '*=cpu'
 ```
 
-Because this default is inserted first, later explicit `--params-backend` entries can still override it, for example `--offload-to-cpu --params-backend te=disk` keeps non-TE parameters on CPU and reloads TE parameters from disk.
+Because this default is inserted first, later explicit `--params-backend` entries can still override it, for example `--offload-to-cpu --params-backend te=disk` makes non-TE parameters prefer CPU RAM and TE parameters prefer disk.
 
 Library callers should set `backend` and `params_backend` directly. `sd_ctx_params_init()`
 enables `auto_fit` by default; a nonempty `params_backend` assignment disables it.
