@@ -415,27 +415,44 @@ struct SDLoadParams {
 };
 
 struct model_info {
-    // from the former sdcpp kcpp_sd::sd_model_info (stable-diffusion.cpp, removed
-    // with the sdcpp API change); now computed in get_model_info below
-    int version         = 0;
+
+    SDVersion version    = VERSION_COUNT;
     int vae_scale_factor = 0;
     int spatial_multiple = 0;
 
+    // model family flags; only models checked explicitly are kept
     bool is_flux1;
-    bool is_flux2;
+    bool is_ideogram;
     bool is_kontext;
-    bool is_qwenimg;
-    bool is_sd1;
-    bool is_sd2;
-    bool is_sdxs;
-    bool is_sdxl;
-    bool is_wan;
-    bool is_zimage;
     bool is_ltx;
     bool is_minimaxh3;
-    bool is_boogu;
-    bool supports_ref_image;
-    bool is_video_model;
+    bool is_moss;
+    bool is_qwenimg;
+    bool is_sd3;
+    bool is_sdxl;
+    bool is_sdxs;
+    bool is_wan;
+    bool is_zimage;
+
+    // conditioner / tokenizer / capabilities flags
+    bool supports_ref_image;      // can receive a ref images array
+    bool is_video_model;          // generates video
+    bool conditioner_is_llm;      // the text conditioner is an LLM rather than CLIP/T5
+    bool has_llm_vision;          // the LLM conditioner has a vision tower (Qwen-VL family): accepts an mmproj
+    bool has_clip_vision;         // the conditioner has a vision component loaded through clip_vision_path
+    bool needs_tokenizer;         // no built-in tokenizer asset: extract it from the conditioner's GGUF metadata
+    bool uses_baked_qwen;         // ships a built-in Qwen2 tokenizer asset
+    bool uses_baked_mistral;      // ships a built-in Mistral2 tokenizer asset
+    bool legacy_clip2_llm_vision; // the clip_2 slot historically held the LLM vision encoder
+
+    // VAE type flags
+    bool uses_sd1_vae;
+    bool uses_sdxl_vae;
+    bool uses_flux_vae;
+    bool uses_flux2_vae;
+    bool uses_wan_vae;
+
+    void set_model_bits(SDVersion loadedsdver);
 };
 
 struct KcppLoadParams {
@@ -456,7 +473,6 @@ struct KcppLoadParams {
     std::string upscaler_filename;
     int img_hard_limit = 0;
     int img_soft_limit = 0;
-    bool has_llm_vision = false;
     bool photomaker_enabled = false;
 };
 
@@ -820,11 +836,94 @@ static void progress_callback(int step, int steps, float time, void* data)
     fflush(stdout);
 }
 
+// fills the model flags from the model version. The per-family is_* flags are
+// kept only when they drive behavior outside this function
+void model_info::set_model_bits(SDVersion loadedsdver)
+{
+    version = loadedsdver;
+    const auto* model_def = find_model_definition(version);
+
+    is_flux1 = (version == SDVersion::VERSION_FLUX);
+    is_kontext = is_flux1;
+    is_qwenimg = sd_version_is_qwen_image(version);
+    is_sd3 = sd_version_is_sd3(version);
+    is_sdxs = (version == SDVersion::VERSION_SDXS_512_DS || version == SDVersion::VERSION_SDXS_09);
+    is_sdxl = sd_version_is_sdxl(version);
+    is_wan = sd_version_is_wan(version);
+    is_zimage = (version == SDVersion::VERSION_Z_IMAGE);
+    is_ltx = sd_version_is_ltxav(version);
+    is_minimaxh3 = sd_version_is_minimax_h3(version);
+    is_ideogram = sd_version_is_ideogram4(version);
+    is_moss = (version == SDVersion::VERSION_MOSS_IMAGE);
+    is_video_model = model_def && model_def->traits.supports_video_generation;
+
+    // VAE type
+    uses_sd1_vae = sd_version_is_sd1(version) || sd_version_is_sd2(version);
+    uses_flux_vae  = sd_version_uses_flux_vae(version);
+    uses_flux2_vae = sd_version_uses_flux2_vae(version);
+    uses_wan_vae   = sd_version_uses_wan_vae(version);
+
+    // the text conditioner is an LLM (Qwen / Gemma / Mistral / ...) rather than CLIP/T5
+    conditioner_is_llm = (is_qwenimg
+        || sd_version_is_z_image(version) || sd_version_is_z_image_l2p(version)
+        || sd_version_is_flux2(version) || sd_version_is_flux3(version)
+        || is_moss || version == SDVersion::VERSION_OVIS_IMAGE
+        || sd_version_is_anima(version) || sd_version_is_ernie_image(version)
+        || sd_version_is_longcat(version) || sd_version_is_lens(version)
+        || sd_version_is_llada_image(version) || is_ltx
+        || is_ideogram || sd_version_is_boogu_image(version)
+        || sd_version_is_krea2(version) || sd_version_is_sefi_image(version)
+        || sd_version_is_mage_flow(version) || is_minimaxh3
+        || sd_version_is_pid(version) || version == SDVersion::VERSION_MING_IMAGE
+        || version == SDVersion::VERSION_IRIS || version == SDVersion::VERSION_FIBO2
+        || sd_version_is_lingbot_video(version) || sd_version_is_hunyuan_video(version));
+
+    // LLM text encoders with a vision tower (Qwen-VL family); these models
+    // can take a mmproj file (see the llm.visual handling in src/name_conversion.cpp)
+    has_llm_vision = (
+        // Qwen 2.5-VL
+        is_qwenimg ||  // Qwen Image 1.0/2.0 (2.1 uses Qwen 3-VL)
+        sd_version_is_longcat(version) ||
+        // Qwen 3-VL
+        version == SDVersion::VERSION_FIBO2 || sd_version_is_flux3(version)
+            || sd_version_is_lingbot_video(version) || is_ideogram
+            || sd_version_is_boogu_image(version)
+        || sd_version_is_sefi_image(version) || sd_version_is_krea2(version)
+            || is_minimaxh3 || sd_version_is_mage_flow(version)
+            || version == SDVersion::VERSION_IRIS
+        // Qwen 3.5
+        || is_moss);
+
+    has_clip_vision = is_wan || is_ltx;
+
+    needs_tokenizer = (sd_version_is_lens(version) || sd_version_is_pid(version)
+        || version == SDVersion::VERSION_MING_IMAGE || is_moss
+        || sd_version_is_llada_image(version));
+
+    legacy_clip2_llm_vision = is_qwenimg || sd_version_is_longcat(version)
+        || sd_version_is_boogu_image(version) || version == SDVersion::VERSION_FIBO2;
+
+    uses_baked_mistral = sd_version_is_flux2(version) || sd_version_is_ernie_image(version);
+    uses_baked_qwen = conditioner_is_llm && !needs_tokenizer && !uses_baked_mistral && !is_ltx;
+
+    supports_ref_image = (
+        version != SDVersion::VERSION_CHROMA_RADIANCE
+        && !sd_version_is_inpaint(version) && !sd_version_is_control(version)
+        && (sd_version_is_unet_edit(version) || sd_version_is_pid(version)
+            || is_flux1 || sd_version_is_flux2(version) || sd_version_is_flux3(version)
+            || is_qwenimg || sd_version_is_mage_flow(version) || sd_version_is_longcat(version)
+            //|| is_zimage
+            || sd_version_is_boogu_image(version) || is_moss
+            || sd_version_is_anima(version) || version == SDVersion::VERSION_FIBO2
+            || sd_version_is_llada_image(version) || sd_version_is_krea2(version)
+            // sd_version_is_minimax_h3 is broader (includes the video version),
+            // so use the image helper
+            || sd_version_is_minimax_h3_image(version)));
+}
+
 static model_info get_model_info(sd_ctx_t* ctx)
 {
     model_info res = {};
-    // replaces the old sdcpp-side kcpp_sd::sd_get_model_info (removed with
-    // stable-diffusion.cpp); the scale composition mirrors generation_program.cpp
     try {
         auto& engine           = *ctx->engine;
         const auto& definition = engine.model_definition();
@@ -836,48 +935,14 @@ static model_info get_model_info(sd_ctx_t* ctx)
                                        ? sd::vae::version_for_format(settings.vae_format, definition.version)
                                        : definition.version;
         res.vae_scale_factor = sd_version_is_pid(definition.version) ? 1 : sd::vae::spatial_scale(vae_version);
-        res.version          = (int)definition.version;
+        res.version          = definition.version;
         res.spatial_multiple = res.vae_scale_factor * definition.geometry.diffusion_down_factor;
     } catch (const std::exception& e) {
-        // leave the fields zeroed; the next generation will report the proper error
         printf("KCPP SD: model info probe failed: %s\n", e.what());
     }
 
     SDVersion loadedsdver = (SDVersion)res.version;
-    res.is_wan = (loadedsdver == SDVersion::VERSION_WAN2 || loadedsdver == SDVersion::VERSION_WAN2_2_I2V || loadedsdver == SDVersion::VERSION_WAN2_2_TI2V);
-    res.is_qwenimg = sd_version_is_qwen_image(loadedsdver);
-    res.is_kontext = (loadedsdver == SDVersion::VERSION_FLUX);
-    res.is_flux2 = (loadedsdver == SDVersion::VERSION_FLUX2 || loadedsdver == SDVersion::VERSION_FLUX2_KLEIN);
-    res.is_flux1 = (loadedsdver == SDVersion::VERSION_FLUX);
-    res.is_zimage = (loadedsdver == SDVersion::VERSION_Z_IMAGE);
-    res.is_sdxs = (loadedsdver == SDVersion::VERSION_SDXS_512_DS || loadedsdver == SDVersion::VERSION_SDXS_09);
-    res.is_sd1 = (loadedsdver == SDVersion::VERSION_SD1);
-    res.is_sd2 = (loadedsdver == SDVersion::VERSION_SD2);
-    res.is_sdxl = sd_version_is_sdxl(loadedsdver);
-    res.is_ltx = sd_version_is_ltxav(loadedsdver);
-    res.is_minimaxh3 = sd_version_is_minimax_h3(loadedsdver);
-    res.is_boogu = sd_version_is_boogu_image(loadedsdver);
-
-    const auto* model_def = find_model_definition(loadedsdver);
-
-    if (!model_def
-        || loadedsdver == VERSION_CHROMA_RADIANCE
-        || model_def->traits.is_inpaint
-        || model_def->traits.is_control)
-        res.supports_ref_image = false;
-    else {
-        res.supports_ref_image =
-            model_def->traits.is_unet_edit || loadedsdver == VERSION_PID ||
-            sd_version_is_flux(loadedsdver) || sd_version_is_flux2(loadedsdver) || sd_version_is_flux3(loadedsdver) ||
-            sd_version_is_qwen_image(loadedsdver) || sd_version_is_mage_flow(loadedsdver) || sd_version_is_longcat(loadedsdver) ||
-            //sd_version_is_z_image(loadedsdver) ||
-            sd_version_is_boogu_image(loadedsdver) ||
-            (loadedsdver == VERSION_MOSS_IMAGE) ||
-            sd_version_is_anima(loadedsdver) || loadedsdver == VERSION_FIBO2 ||
-            sd_version_is_llada_image(loadedsdver) || sd_version_is_krea2(loadedsdver) ||
-            sd_version_is_minimax_h3_image(loadedsdver);
-    }
-    res.is_video_model = model_def && model_def->traits.supports_video_generation;
+    res.set_model_bits(loadedsdver);
 
     return res;
 }
@@ -1493,50 +1558,10 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         return {};
     };
 
-    bool iswan = sd_version_is_wan(tempver);
-    bool is_wan21 = sd_version_is_wan(tempver) && tempver != VERSION_WAN2_2_TI2V;
-    bool is_qwenimg = sd_version_is_qwen_image(tempver);
-    bool is_zimg = sd_version_is_z_image(tempver);
-    bool is_zimg_l2p = sd_version_is_z_image_l2p(tempver);
-    bool is_iris = (tempver == VERSION_IRIS);
-    bool is_flux2 = sd_version_is_flux2(tempver);
-    bool is_flux3 = sd_version_is_flux3(tempver);
-    bool is_mosi = (tempver == VERSION_MOSS_IMAGE);
-    bool is_ovis =  (tempver==VERSION_OVIS_IMAGE);
-    bool is_anima = sd_version_is_anima(tempver);
-    bool is_ernie = sd_version_is_ernie_image(tempver);
-    bool is_longcat = sd_version_is_longcat(tempver);
-    bool is_lens = sd_version_is_lens(tempver);
-    bool is_ming = (tempver == VERSION_MING_IMAGE);
-    bool is_pid = sd_version_is_pid(tempver);
-    bool is_llada = sd_version_is_llada_image(tempver);
-    bool is_ltx = sd_version_is_ltxav(tempver);
-    bool is_ideogram = sd_version_is_ideogram4(tempver);
-    bool is_boogu = sd_version_is_boogu_image(tempver);
-    bool is_krea2 = sd_version_is_krea2(tempver);
-    bool is_sefi = sd_version_is_sefi_image(tempver);
-    bool is_mageflow = sd_version_is_mage_flow(tempver);
-    bool is_minimaxh3 = sd_version_is_minimax_h3(tempver);
-    bool is_fibo2 = (tempver == VERSION_FIBO2);
-    bool is_lingbot = sd_version_is_lingbot_video(tempver);
-    bool conditioner_is_llm = (is_qwenimg || is_zimg || is_flux2 || is_flux3 || is_mosi || is_ovis || is_anima || is_ernie || is_longcat || is_lens || is_llada || is_ltx || is_ideogram || is_boogu || is_krea2 || is_sefi || is_mageflow || is_minimaxh3 || is_pid || is_ming || is_zimg_l2p || is_iris || is_fibo2);
-    const bool legacy_clip2_llm_vision = is_qwenimg || is_longcat || is_boogu || is_fibo2;
-    // LLM text encoders with a vision tower (Qwen-VL family); these models
-    // can take a mmproj file (see the llm.visual handling in src/name_conversion.cpp)
-    bool has_llm_vision = (
-        // Qwen 2.5-VL
-        is_qwenimg ||  // Qwen Image 1.0/2.0 (2.1 uses Qwen 3-VL)
-        is_longcat ||
-        // Qwen 3-VL
-        is_fibo2 || is_flux3 || is_lingbot || is_ideogram || is_boogu ||
-        is_sefi || is_krea2 || is_minimaxh3 || is_mageflow || is_iris ||
-        // Qwen 3.5
-        is_mosi
-    );
-    klp.has_llm_vision = has_llm_vision;
-    std::string* vision_path = has_llm_vision ? &lp.llm_vision_path
-                            : (iswan || is_ltx) ? &lp.clip_vision_path : nullptr;
-    bool has_tokenizer = (is_lens || is_pid || is_ming || is_mosi || is_llada);
+    model_info bits = {};
+    bits.set_model_bits(tempver);
+    std::string* vision_path = bits.has_llm_vision ? &lp.llm_vision_path
+                            : bits.has_clip_vision ? &lp.clip_vision_path : nullptr;
 
     std::string kcpp_main_tokenizer;
 
@@ -1559,7 +1584,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
             {
                 if (slot->empty()) continue;
                 const kcpp_path_class c = kcpp_classify_path(*slot);
-                if (kcpp_is_confirmed_vision_encoder(c, has_llm_vision))
+                if (kcpp_is_confirmed_vision_encoder(c, bits.has_llm_vision))
                 {
                     vision_source = slot;
                     break;
@@ -1587,7 +1612,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
             {
                 // a second tokenizer is an error: the first one wins
                 if (!kcpp_main_tokenizer.empty() || !kcpp_tokenizer_resources.explicit_umt5_json.empty()) continue;
-                if (iswan)
+                if (bits.is_wan)
                 {
                     try
                     {
@@ -1630,7 +1655,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     }
 
     //kcpp qol fallback: if a llm was loaded as t5 by mistake
-    if(conditioner_is_llm && !lp.t5xxl_path.empty())
+    if(bits.conditioner_is_llm && !lp.t5xxl_path.empty())
     {
         if(lp.clip_l_path.empty())
         {
@@ -1639,7 +1664,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         else if(lp.clip_g_path.empty())
         {
             //very tricky case. see if we can tell if clipl is an mmproj, if so move to right place
-            if(kcpp_is_vision_encoder(kcpp_classify_path(lp.clip_l_path), has_llm_vision) || is_ltx)
+            if(kcpp_is_vision_encoder(kcpp_classify_path(lp.clip_l_path), bits.has_llm_vision) || bits.is_ltx)
             {
                 // g = l, l = t, t = ""
                 std::swap(lp.clip_g_path, lp.clip_l_path);
@@ -1651,13 +1676,13 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     //settle clip-l replacements
     if (!lp.clip_l_path.empty())
     {
-        if(conditioner_is_llm && lp.llm_path.empty())
+        if(bits.conditioner_is_llm && lp.llm_path.empty())
         {
-            if (kcpp_is_vision_encoder(kcpp_classify_path(lp.clip_l_path), has_llm_vision))
+            if (kcpp_is_vision_encoder(kcpp_classify_path(lp.clip_l_path), bits.has_llm_vision))
             {
                 // an mmproj in a text-encoder field: route it to the vision
                 // field when the model has one and it is free
-                if (has_llm_vision && lp.llm_vision_path.empty())
+                if (bits.has_llm_vision && lp.llm_vision_path.empty())
                 {
                     std::swap(lp.clip_l_path, lp.llm_vision_path);
                 }
@@ -1671,7 +1696,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
                 std::swap(lp.llm_path, lp.clip_l_path);
             }
         }
-        else if(iswan)
+        else if(bits.is_wan)
         {
             if(lp.t5xxl_path.empty())
             {
@@ -1688,27 +1713,27 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     if (!lp.clip_g_path.empty())
     {
         const kcpp_path_class c = kcpp_classify_path(lp.clip_g_path);
-        if (kcpp_is_vision_encoder(c, has_llm_vision))
+        if (kcpp_is_vision_encoder(c, bits.has_llm_vision))
         {
             if (vision_path != nullptr && vision_path->empty())
             {
                 std::swap(*vision_path, lp.clip_g_path);
             }
-        } else if (iswan && lp.clip_vision_path.empty()) {
+        } else if (bits.is_wan && lp.clip_vision_path.empty()) {
             // Older Wan CLIP vision checkpoints do not carry mmproj metadata.
             std::swap(lp.clip_vision_path, lp.clip_g_path);
-        } else if (conditioner_is_llm && lp.llm_path.empty()) {
+        } else if (bits.conditioner_is_llm && lp.llm_path.empty()) {
             // The slot can hold a text encoder whose format the probe cannot classify.
             std::swap(lp.llm_path, lp.clip_g_path);
-        } else if (legacy_clip2_llm_vision && lp.llm_vision_path.empty() &&
+        } else if (bits.legacy_clip2_llm_vision && lp.llm_vision_path.empty() &&
                    !c.is_text_encoder && !c.st.is_vision_only()) {
             std::swap(lp.llm_vision_path, lp.clip_g_path);
         } else {
-            if(is_ltx)
+            if(bits.is_ltx)
             {
                 std::swap(lp.embeddings_connectors_path, lp.clip_g_path);
             }
-            else if(is_ideogram)
+            else if(bits.is_ideogram)
             {
                 std::swap(lp.uncond_diffusion_model_path, lp.clip_g_path);
             }
@@ -1736,7 +1761,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     auto is_safetensors_source = [](const std::string& path) {
         return !path.empty() && kcpp_classify_path(path).is_safetensors;
     };
-    if (iswan && kcpp_tokenizer_resources.explicit_umt5_json.empty()) {
+    if (bits.is_wan && kcpp_tokenizer_resources.explicit_umt5_json.empty()) {
         const std::string tokenizer_source = !lp.t5xxl_path.empty() ? lp.t5xxl_path : lp.model_path;
         const std::string tokenizer_path =
             is_safetensors_source(tokenizer_source)
@@ -1753,7 +1778,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
             }
         }
     }
-    if (is_ltx && kcpp_main_tokenizer.empty()) {
+    if (bits.is_ltx && kcpp_main_tokenizer.empty()) {
         const std::string tokenizer_source = !lp.llm_path.empty() ? lp.llm_path : lp.model_path;
         if (is_safetensors_source(tokenizer_source)) {
             kcpp_main_tokenizer = sibling_tokenizer_json(tokenizer_source);
@@ -1767,23 +1792,23 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     if(klp.taesd)
     {
         const char* tae_name = nullptr;
-        if(sd_version_is_sd1(tempver) || sd_version_is_sd2(tempver))
+        if(bits.uses_sd1_vae)
         {
             tae_name = "taesd.embd";
         }
-        else if(sd_version_is_sdxl(tempver))
+        else if(bits.is_sdxl)
         {
             tae_name = "taesd_xl.embd";
         }
-        else if(sd_version_uses_flux_vae(tempver))
+        else if(bits.uses_flux_vae)
         {
             tae_name = "taesd_f.embd";
         }
-        else if(sd_version_is_sd3(tempver))
+        else if(bits.is_sd3)
         {
             tae_name = "taesd_3.embd";
         }
-        else if(sd_version_uses_flux2_vae(tempver))
+        else if(bits.uses_flux2_vae)
         {
             tae_name = "taesd_f2.embd";
         }
@@ -1791,7 +1816,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         {
             tae_name = "taesd_qi21.embd";
         }
-        else if(sd_version_uses_wan_vae(tempver))
+        else if(bits.uses_wan_vae)
         {
             tae_name = "taesd_w21.embd";
         }
@@ -1814,7 +1839,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
             printf("With TAE SD VAE: %s\n", kcpp_taesd_path.c_str());
         }
     }
-    if (!lp.photo_maker_path.empty() && tempver != VERSION_SDXL) {
+    if (!lp.photo_maker_path.empty() && !bits.is_sdxl) {
         printf("\nWARNING: PhotoMaker is only compatible with SDXL models. PhotoMaker will be disabled!\n");
         lp.photo_maker_path = "";
         klp.photomaker_enabled = false;
@@ -1844,7 +1869,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
 
     // Reconstruct exactly what the existing tokenizer classes need from the
     // selected text encoder's GGUF metadata, entirely in memory.
-    if (iswan && kcpp_tokenizer_resources.explicit_umt5_json.empty()) {
+    if (bits.is_wan && kcpp_tokenizer_resources.explicit_umt5_json.empty()) {
         const std::string tokenizer_gguf = !lp.t5xxl_path.empty() ? lp.t5xxl_path : lp.model_path;
         if (!tokenizer_gguf.empty() && is_gguf_file(tokenizer_gguf)) {
             std::string tokenizer_error;
@@ -1861,7 +1886,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         }
     }
 
-    if (is_ltx && kcpp_main_tokenizer.empty()) {
+    if (bits.is_ltx && kcpp_main_tokenizer.empty()) {
         const std::string tokenizer_gguf = !lp.llm_path.empty() ? lp.llm_path : lp.model_path;
         if (!tokenizer_gguf.empty() && is_gguf_file(tokenizer_gguf)) {
             std::string tokenizer_error;
@@ -1892,18 +1917,16 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
     } else if (kcpp_tokenizer_path.empty()) {
         // Explicit tokenizer JSON wins. Models with built-in tokenizer assets
         // keep using them; GGUF metadata is only the final in-memory fallback.
-        const bool uses_baked_qwen = conditioner_is_llm && !has_tokenizer && !is_flux2 && !is_ernie && !is_ltx;
-        const bool uses_baked_mistral = is_flux2 || is_ernie;
         const bool baked_missing =
-            (uses_baked_qwen && resource_missing("qwen2_merges_utf8_c_str.embd")) ||
-            (uses_baked_mistral &&
+            (bits.uses_baked_qwen && resource_missing("qwen2_merges_utf8_c_str.embd")) ||
+            (bits.uses_baked_mistral &&
              (resource_missing("mistral2_merges_utf8_c_str.embd") || resource_missing("mistral2_vocab_json.embd")));
 
-        if (has_tokenizer || baked_missing) {
+        if (bits.needs_tokenizer || baked_missing) {
             const std::string tokenizer_gguf = !lp.llm_path.empty() ? lp.llm_path : lp.model_path;
             if (!tokenizer_gguf.empty() && is_gguf_file(tokenizer_gguf)) {
                 std::string tokenizer_error;
-                const auto profile = is_mosi ? kcpp_sd::tokenizer_profile::MOSS_IMAGE
+                const auto profile = bits.is_moss ? kcpp_sd::tokenizer_profile::MOSS_IMAGE
                                              : kcpp_sd::tokenizer_profile::DEFAULT;
                 if (kcpp_sd::gguf_tokenizer_extractor::to_hf_json(tokenizer_gguf,
                                                                   kcpp_tokenizer_path,
@@ -1935,7 +1958,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
 
     lp.flash_attn_mode = "off";
     if(klp.flash_attention) {
-        if(sd_version_is_qwen_image(tempver)) {
+        if(bits.is_qwenimg) {
             // edit 14feb, breaks qwen image edit (moved from diffusion_engine)
             lp.flash_attn_mode = "on,te=off";
         } else {
@@ -2943,7 +2966,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         }
         prompt_image_ref.zero_based = image_tags.zero_based;
         if (image_tags.has_tags) {
-            if (klp.has_llm_vision) {
+            if (info.has_llm_vision) {
                 vision_tags_active = true;
             } else {
                 // the conditioner can't see images: replace the tags with plain
@@ -3044,7 +3067,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     int hard_megapixel_res_limit = 2048; // hard area limit, no matter the config
     if (klp.img_soft_limit <= 0) {
         // default limit is model dependent: ~0.66 megapixel for SD1.5/SD2, 1 megapixel for most models
-        img_soft_limit = (info.is_sd1 || info.is_sd2)?832:1024;
+        img_soft_limit = info.uses_sd1_vae?832:1024;
     } else {
         // force img_side_min <= limit <= hard_megapixel_res_limit
         img_soft_limit = std::max(std::min(klp.img_soft_limit, hard_megapixel_res_limit), img_side_min);
