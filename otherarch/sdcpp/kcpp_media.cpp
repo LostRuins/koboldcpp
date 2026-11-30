@@ -462,14 +462,16 @@ std::string KcppImages::gif_base64(int fps) const
 {
     uint8_t* data = nullptr;
     size_t len = 0;
-    return encode_to_base64(create_gif_buf_msf(*this, fps, &data, &len), data, len);
+    const int status = create_gif_buf_msf(*this, fps, &data, &len);
+    return encode_to_base64(status, data, len);
 }
 
 std::string KcppImages::webp_base64(int fps) const
 {
     uint8_t* data = nullptr;
     size_t len = 0;
-    return encode_to_base64(create_animated_webp_buf(*this, fps, &data, &len), data, len);
+    const int status = create_animated_webp_buf(*this, fps, &data, &len);
+    return encode_to_base64(status, data, len);
 }
 
 std::string KcppImages::mjpg_avi_base64(int fps, int quality, const KcppAudio* audio) const
@@ -480,8 +482,8 @@ std::string KcppImages::mjpg_avi_base64(int fps, int quality, const KcppAudio* a
     }
     uint8_t* data = nullptr;
     size_t len = 0;
-    return encode_to_base64(create_mjpg_avi_membuf(*this, fps, quality, &data, &len, audio),
-                            data, len);
+    const int status = create_mjpg_avi_membuf(*this, fps, quality, &data, &len, audio);
+    return encode_to_base64(status, data, len);
 }
 
 void KcppResult::adopt_image(sd_image_generation_result_t* result)

@@ -570,6 +570,7 @@ set(SDCPP_THIRDPARTY_SOURCES
 add_library(sdtype_adapter
             kcpp_src/model_file_probe.cpp
             kcpp_src/sdcpp_gguf_tokenizer.cpp
+            otherarch/sdcpp/kcpp_media.cpp
             otherarch/sdcpp/sdtype_adapter.cpp
             ${SDCPP_SOURCES}
             ${SDCPP_THIRDPARTY_SOURCES})

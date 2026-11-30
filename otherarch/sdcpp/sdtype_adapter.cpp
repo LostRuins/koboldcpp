@@ -3508,7 +3508,8 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             if (!result_image.valid()) {
                 continue;
             }
-            std::string meta_image_info = jsonresults[i]
+            const bool has_result_info = jsonresults[i].is_object();
+            std::string meta_image_info = has_result_info
                 ? get_image_info_text(jsonresults[i], 0)
                 : get_image_info_text(jsoninfo, i);
             if(upscaler_ctx != nullptr && gp.upscale)
@@ -3519,7 +3520,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 gen_data = result_image.png_base64(meta_image_info);
             }
             jsoninfo["infotexts"][i] = meta_image_info;
-            if (jsonresults[i]) {
+            if (has_result_info) {
                 jsoninfo["all_seeds"][i] = info_int64(jsonresults[i], "seed").value_or(gp.seed + i);
                 jsoninfo["all_prompts"][i] = jsonresults[i].value("prompt", jsoninfo["prompt"]);
                 jsoninfo["all_negative_prompts"][i] = jsonresults[i].value("negative_prompt", jsoninfo.value("negative_prompt", ""));
