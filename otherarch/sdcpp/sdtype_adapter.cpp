@@ -435,6 +435,8 @@ struct model_info {
     bool is_zimage;
 
     // conditioner / tokenizer / capabilities flags
+    bool is_dit;                  // DiT model
+    bool has_clip_skip;           // the text conditioner honors clip_skip (CLIP-based)
     bool supports_ref_image;      // can receive a ref images array
     bool is_video_model;          // generates video
     bool conditioner_is_llm;      // the text conditioner is an LLM rather than CLIP/T5
@@ -484,20 +486,25 @@ struct SDGenParams {
     std::string prompt;
     std::string negative_prompt;
 
+    // note sentinel values do not necessarily matter, since values are
+    // tracked by the present set
+
     // sampling
     float cfg_scale          = 7.0f;
-    float distilled_guidance = -1.0f;
     int sample_steps         = 20;
     int shifted_timestep     = 0;
-    float flow_shift         = -1.0f;
     float eta                = -1.0f;
     int64_t seed             = 42;
-    int clip_skip            = -1;  // <= 0 represents unspecified
     sample_method_t sample_method = sample_method_t::SAMPLE_METHOD_COUNT;
     scheduler_t scheduler         = scheduler_t::SCHEDULER_COUNT;
     std::vector<float> custom_sigmas;
     std::string extra_sample_args;
     std::string ref_image_args;
+
+    // model family-specific sampling parameters
+    float distilled_guidance; // hard to infer which models actually use this
+    float flow_shift;
+    int clip_skip;
 
     // size / img2img
     int width  = 512;
@@ -895,6 +902,17 @@ void model_info::set_model_bits(SDVersion loadedsdver)
         || is_moss);
 
     has_clip_vision = is_wan || is_ltx;
+
+    is_dit = sd_version_is_dit(version);
+
+    // clip_skip is honored only by CLIP text encoders (clip_l/clip_g)
+    // (they override Conditioner::resolve_clip_skip)
+    has_clip_skip = sd_version_is_unet(version) || sd_version_is_sd3(version)
+        || version == SDVersion::VERSION_SVD
+        || (sd_version_is_flux(version)
+            && version != SDVersion::VERSION_CHROMA
+            && version != SDVersion::VERSION_CHROMA_RADIANCE
+            && version != SDVersion::VERSION_OVIS_IMAGE);
 
     needs_tokenizer = (sd_version_is_lens(version) || sd_version_is_pid(version)
         || version == SDVersion::VERSION_MING_IMAGE || is_moss
@@ -1983,6 +2001,13 @@ static void sd_track_key(std::set<std::string>& present, const char* key)
     }
 }
 
+static void sd_drop_key(std::set<std::string>& present, const char* key)
+{
+    if (key != nullptr) {
+        present.erase(key);
+    }
+}
+
 static bool sd_check_key(const std::set<std::string>& present, const char* key)
 {
     return key != nullptr && present.count(key) != 0;
@@ -3029,6 +3054,18 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         }
     }
 
+    // drop parameters that are known to have no effect on this model
+    if (!info.is_dit) {
+        sd_drop_key(present, "sample.flow_shift");
+    }
+    if (!info.has_clip_skip) {
+        sd_drop_key(present, "clip_skip");
+    }
+    if (!info.is_sdxl) {
+        // note this is currently broken anyway :-(
+        sd_drop_key(present, "sample.shifted_timestep");
+    }
+
     bool redirect_single_reference_to_img2img = (
             // we are not doing img2img already
             !gp.is_img2img
@@ -3398,8 +3435,9 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     }
     // strength applies to image-to-image and to every video request; a txt2img
     // request leaves it at the library default (as the per-kind settle gates did)
-    if (!gp.is_img2img && !gp.is_vidgen)
-        present.erase("strength");
+    if (!gp.is_img2img && !gp.is_vidgen) {
+        sd_drop_key(present, "strength");
+    }
 
     struct CleanupImageCallbackOnExit {
         sd_ctx_t* sd_ctx;
@@ -3501,7 +3539,6 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             std::stringstream ss;
             ss  << "\nVID PROMPT:" << gp.prompt
                 << "\nNPROMPT:"   << gp.negative_prompt
-                << "\nCLPSKP:"   << gp.clip_skip
                 << "\nSIZE:"     << gp.width << "x" << gp.height
                 << "\nSTEP:"     << gp.sample_steps
                 << "\nSEED:"     << gp.seed
