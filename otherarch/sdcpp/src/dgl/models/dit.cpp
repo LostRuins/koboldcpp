@@ -2,7 +2,7 @@
 
 #include <utility>
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
 #include "core/ggml_tensor_utils.h"
 #include "core/util.h"
 #include "dgl/diagnostic.h"
@@ -396,7 +396,8 @@ namespace sd::dgl::models {
                                                    present(condition.c_ref_audios), present(condition.c_reference_blocks),
                                                    options.audio_length, options.video_sigma_shift, options.audio_sigma_shift, step.target_sigma};
         } else if (sd_version_is_ltxav(version())) {
-            params.extra = LTXAVDiffusionExtra{nullptr, present(audio_time), options.audio_length, options.fps, present(options.video_positions), first(condition.extra_c_crossattns)};
+            params.extra = LTXAVDiffusionExtra{nullptr, present(audio_time), options.audio_length, options.fps,
+                                               present(options.video_positions), first(condition.extra_c_crossattns), present(step.mask)};
         } else if (sd_version_is_minit2i(version())) {
             params.extra = MiniT2IDiffusionExtra{params.y};
         } else if (sd_version_is_sensenova_u1(version())) {

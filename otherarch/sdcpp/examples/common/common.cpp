@@ -571,7 +571,7 @@ ArgOptions SDContextParams::get_options() {
          true, &disable_segmented_compute},
         {"",
          "--eager-load",
-         "load all params into the params backend at model-load time instead of lazily on first use (defaults to false)",
+         "read params at model-load time into the highest residency location with free capacity instead of on first use (defaults to false)",
          true, &eager_load},
         {"",
          "--force-sdxl-vae-conv-scale",
@@ -747,8 +747,8 @@ ArgOptions SDContextParams::get_options() {
          }},
         {"",
          "--auto-fit",
-         "on|off (default: on). Preserve --backend (otherwise select one GPU) and place weights on the compute GPU, "
-         "RAM, another GPU, or disk in that order, according to available memory (--max-vram limits GPU budgets). "
+         "on|off (default: on). Preserve --backend (otherwise select one GPU) and move components to another GPU "
+         "when the weights do not fit the main GPU and RAM (--max-vram limits GPU budgets). "
          "Disabled by explicit --params-backend; uses automatic graph segmentation when needed",
          [this](int argc, const char** argv, int index) {
              return parse_on_off_arg(argc, argv, index, "--auto-fit", auto_fit);
@@ -1056,6 +1056,7 @@ SDOptPtr SDContextParams::to_context_opt() {
     opt.set_bool("disable_segmented_compute", disable_segmented_compute);
     opt.set_bool("batched_cfg", batched_cfg);
     opt.set_bool("eager_load", eager_load);
+    opt.set_bool("run_once", run_once);
     if (backend || !effective_backend.empty())
         opt.set_string("backend", effective_backend);
     if (params_backend || !effective_params_backend.empty())
