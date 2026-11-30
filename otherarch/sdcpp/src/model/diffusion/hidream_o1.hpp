@@ -10,11 +10,13 @@
 #include <utility>
 #include <vector>
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
+#include "conditioning/prompt_templates.h"
 #include "core/util.h"
 #include "model/diffusion/dit.hpp"
 #include "model/diffusion/model.hpp"
 #include "model/te/llm.hpp"
+#include "tokenizers/tokenizer_config.h"
 
 namespace HiDreamO1 {
     constexpr int HIDREAM_O1_GRAPH_SIZE = 32768;

@@ -8,6 +8,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -15,15 +16,28 @@
 #include "device_residency_manager.h"
 #include "model_component.h"
 #include "model_loader.h"
+#include "weights/reclaim_planner.h"
+#include "weights/store.h"
+#include "weights/weight_reader.h"
+#include "weights/weight_transfer.h"
 
 struct LoraModel;
+namespace sd::lora {
+    struct MergeCandidate;
+    struct MergeContext;
+}
+
+// Limits which resident weights a reclaim may copy away. Declared outside ModelManager: clang
+// rejects `= {}` default arguments of a nested type with default member initializers.
+struct ReclaimScope {
+    // A first load keeps resident weights of these resources and those needed sooner.
+    const std::unordered_set<sd::weights::ResourceId>* keep_resources = nullptr;
+    size_t keep_next_use                                              = 0;
+};
 
 class ModelManager : public DeviceResidencyManager {
 public:
-    enum class ResidencyMode {
-        Disk,
-        ParamBackend,
-    };
+    using ResidencyMode = sd::weights::ResidencyMode;
 
     using ResourceId = uint64_t;
 
@@ -75,6 +89,8 @@ private:
         bool segmented_compute_disabled_ = false;
         bool prefetch_disabled_          = false;
         bool layer_split_                = false;
+        // Devices a layer split spans; tensors move to them only when the first graph is built.
+        std::vector<ggml_backend_t> layer_split_backends_;
     };
 
     Resource default_resource_;
@@ -82,60 +98,32 @@ private:
     std::map<ResourceId, Resource> resources_;
     ResourceId next_resource_id_ = 1;
     std::map<std::string, size_t> planned_next_use_;
-    bool retain_weights_ = false;
     mutable sd::ggml_graph_cut::MaxVramAssignment max_vram_;
     size_t max_ram_bytes_ = 0;
     std::string host_memory_error_;
     std::function<bool()> evict_idle_resource_;
 
-    struct TensorState {
-        Resource* resource = nullptr;
-        std::string name;
-        ggml_tensor* tensor      = nullptr;
-        ModelComponent component = ModelComponent::Count;
-        std::vector<TensorStorage> sources;
-        ModelLoader::FileId source_file = 0;
-        SDVersion source_version        = VERSION_COUNT;
+    using ParamSource         = sd::weights::ParamSource;
+    using CachedLoraWeight    = sd::weights::CachedLoraWeight;
+    using TensorState         = sd::weights::TensorState;
+    using ParamsStorageBlock  = sd::weights::ParamsStorageBlock;
+    using ComputeStagingBlock = sd::weights::ComputeStagingBlock;
+    using WeightStore         = sd::weights::WeightStore;
 
-        ResidencyMode residency_mode                 = ResidencyMode::ParamBackend;
-        ggml_backend_t compute_backend               = nullptr;
-        ggml_backend_t params_backend                = nullptr;
-        ggml_backend_buffer_type_t split_buffer_type = nullptr;
-        bool params_follow_compute_backend           = false;
-        bool metadata_validated                      = false;
-        enum ggml_op usage_op                        = GGML_OP_NONE;
-        TensorState* lora_int8_partner               = nullptr;
-        bool is_int8_weight                          = false;
-
-        int pin_count = 0;
-
-        bool loaded_to_params_backend  = false;
-        bool staged_to_compute_backend = false;
-        uint64_t applied_lora_epoch    = UINT64_MAX;
-        uint64_t last_use_epoch        = 0;
-    };
-
-    struct ParamsStorageBlock {
-        ggml_backend_buffer_t buffer = nullptr;
-        std::vector<MmapTensorStore> mmap_tensor_stores;
-        std::vector<TensorState*> states;
-        bool shared = false;
-    };
-
-    struct ComputeStagingBlock {
-        ggml_backend_t compute_backend = nullptr;
-        ggml_backend_buffer_t buffer   = nullptr;
-        ggml_context* staging_ctx      = nullptr;
-        std::vector<std::pair<TensorState*, ggml_tensor*>> staged_tensors;
-    };
+    // Weight states keep their resource as an opaque identifier.
+    static Resource& resource_of(const TensorState& state) { return *static_cast<Resource*>(state.resource); }
+    static Resource* resource_ptr(const TensorState& state) { return static_cast<Resource*>(state.resource); }
 
     struct PrefetchBlock {
         std::vector<TensorState*> states;
-        ggml_backend_t compute_backend  = nullptr;
-        ggml_backend_t transfer_backend = nullptr;
-        ggml_backend_event_t event      = nullptr;
-        bool submitted                  = false;
+        ggml_backend_t compute_backend = nullptr;
+        sd::weights::PendingTransfer transfer;
         std::vector<std::unique_ptr<ComputeStagingBlock>> staging_blocks;
+        // Merged weights upload from their RAM cache; holding it keeps the source alive.
+        std::map<const TensorState*, std::shared_ptr<const CachedLoraWeight>> merged;
+        // The storage epoch of each original when its upload was queued. A merge in place
+        // afterwards leaves the uploaded bytes stale.
+        std::map<const TensorState*, uint64_t> source_epochs;
     };
 
     struct RuntimeResidency {
@@ -149,25 +137,24 @@ private:
     };
 
     // Auxiliary models retain their own catalogs and conversion settings.
-    std::vector<std::unique_ptr<TensorState>> tensor_states_;
-    std::map<const ggml_tensor*, TensorState*> tensor_states_by_tensor_;
+    WeightStore store_{&ModelManager::needs_lora_staging};
     mutable std::list<ResolvedTensorStates> resolved_tensor_states_;
-    std::vector<std::unique_ptr<ParamsStorageBlock>> params_storage_blocks_;
-    std::vector<std::unique_ptr<ComputeStagingBlock>> compute_staging_blocks_;
     std::map<ggml_backend_buffer_type_t, std::vector<std::pair<ggml_backend_t, size_t>>> split_buffer_devices_;
     std::map<uintptr_t, std::unique_ptr<PrefetchBlock>> prefetch_blocks_;
-    std::map<ggml_backend_t, ggml_backend_t> prefetch_backends_;
+    // A batched merge needs its completed copies until the full request is ready again.
+    const std::unordered_set<TensorState*>* lora_batch_spills_ = nullptr;
+    sd::weights::WeightTransfer transfer_;
     std::map<std::pair<uintptr_t, ggml_backend_t>, RuntimeResidency> runtime_residencies_;
     std::unordered_set<uintptr_t> runtime_owners_;
     uint64_t residency_epoch_ = 0;
+    mutable std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> host_backend_{nullptr, ggml_backend_free};
 
     void finish_compute_backend_usage(const std::vector<TensorState*>& states);
     void release_all();
     void invalidate_sources(const std::unordered_set<TensorState*>& states);
 
-    ggml_backend_t prefetch_backend_for(ggml_backend_t compute_backend);
+    static const ggml_tensor* prefetch_source(const PrefetchBlock& block, const TensorState& state);
     bool populate_prefetch_block(PrefetchBlock& block, PrefetchBuffer* prefetch_buffer);
-    void synchronize_prefetch_block(PrefetchBlock& block);
     void free_prefetch_block(PrefetchBlock& block);
     void protect_prefetched_states(std::unordered_set<TensorState*>& states) const;
     void clear_all_prefetched_params();
@@ -181,25 +168,98 @@ private:
     bool is_optional_missing_tensor(const std::string& name) const;
     bool validate_tensor(const TensorState& state) const;
 
-    bool load_tensors_to_params_backend(const std::vector<TensorState*>& states);
+    // capacity_failure reports that device memory ran out; the caller then retries with less.
+    bool load_tensors_to_params_backend(const std::vector<TensorState*>& states, bool* capacity_failure = nullptr);
     void reuse_shared_weights(std::vector<TensorState*>& need_load);
-    void detach_shared_weight(TensorState& state);
     static bool has_lora_int8_pair(const TensorState& state);
     static bool needs_lora_staging(const TensorState& state);
-    bool apply_loras_to_params(const std::vector<TensorState*>& states);
+    static bool compute_params_resident(const TensorState& state);
+    static const CachedLoraWeight* reusable_lora_weight(const TensorState& state);
+    bool cache_merged_lora_weights(const ComputeStagingBlock& block);
+    bool preserves_batch_merge(TensorState& state) const;
+    size_t cached_lora_bytes() const;
+    // Disk residency keeps no copy above the model file, so its weights load on the compute device.
+    static ggml_backend_t home_backend(const TensorState& state) { return sd::weights::home_backend(state); }
+    void place_first_loads(const DeviceMemoryRequest& request, const std::vector<TensorState*>& states);
+    // Reclaim actions on one device. Required weights may be reclaimed when they must load again
+    // afterwards; other protected weights stay, except LoRA originals that only feed merges.
+    static sd::weights::Request make_reclaim_request(ggml_backend_t backend,
+                                                     bool allow_moves,
+                                                     const std::vector<TensorState*>& required         = {},
+                                                     const std::vector<TensorState*>& protected_states = {},
+                                                     const ReclaimScope& scope                         = {});
+    std::vector<WeightResidencyBlock> reclaim_candidates(ggml_backend_t backend, const sd::weights::Request& plan) const;
+    // Net bytes the same actions free, for capacity checks that do not execute them.
+    size_t reclaimable_bytes(const DeviceMemoryRequest& request,
+                             ggml_backend_t backend,
+                             const std::vector<TensorState*>& required,
+                             const std::vector<TensorState*>& protected_states,
+                             const ReclaimScope& scope = {}) const;
+    static WeightResidencyBlock reclaim_block(const sd::weights::Action& action, ggml_backend_t backend);
+    ggml_backend_t host_backend_for(const TensorState& state) const;
+    // The storage copy of a loaded weight; views and untracked data share view_storage_.
+    // The block holds copies below their params location, e.g. after leaving the device.
+    static bool below_home(const ParamsStorageBlock& block) { return sd::weights::below_home(block); }
+    ggml_backend_t next_residency_backend(const TensorState& state, ggml_backend_t from) const;
+    bool prefers_compute_residency(const TensorState& state) const;
+    bool demote_params_storage_block(ParamsStorageBlock* block, const std::vector<TensorState*>& protected_states);
+    bool copy_params_storage_block(ParamsStorageBlock& block, ggml_backend_t target, const std::vector<TensorState*>& protected_states);
+    bool ensure_device_capacity(const DeviceMemoryRequest& request,
+                                const std::vector<ggml_tensor*>& required_params,
+                                const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                                const std::vector<ggml_tensor*>& protected_params,
+                                std::string* device_memory_error = nullptr);
+    // Steps of prepare_params().
+    bool ready_for_compute(const TensorState& state) const;
+    // Loads and stages the weights so the compute device can read them.
+    // capacity_failure reports that staging ran out of device memory.
+    bool ensure_copies(const std::vector<TensorState*>& states, bool* capacity_failure = nullptr);
+    void release_unprepared(const std::vector<TensorState*>& states);
+    // Returns the use epoch; 0 starts a new one.
+    uint64_t lease_states(const std::vector<TensorState*>& states, uint64_t use_epoch = 0);
+    // A merge target and its optional INT8 scale. A scale requested on its own is the target.
+    struct MergeUnit {
+        TensorState* target;
+        TensorState* scale = nullptr;
+    };
+    // Whether a resource's LoRA version merges into this weight; the one place that selects targets.
+    bool lora_merge_target(const TensorState& state) const;
+    bool merge_pending(const TensorState& state) const;
+    std::vector<MergeUnit> pending_merges(const std::vector<TensorState*>& states) const;
+    // The units as copies for the LoRA layer to write; fails when a copy is not ready.
+    bool merge_candidates(Resource& resource,
+                          const std::vector<MergeUnit>& units,
+                          std::vector<sd::lora::MergeCandidate>& candidates,
+                          std::vector<TensorState*>& owners);
+    sd::lora::MergeContext merge_context(Resource& resource, const std::set<std::string>& model_tensor_names);
+    void commit_merged(const std::vector<TensorState*>& states, uint64_t epoch);
+    // Drops copies a failed merge may have partly written.
+    void abandon_merge(const std::vector<TensorState*>& states);
+    // Merges the pending LoRA versions of a request's weights; reports whether device memory stopped it, and why.
+    using MergeFn = std::function<bool(const std::vector<TensorState*>&, bool& capacity_failure, std::string& capacity_error)>;
+    // Merges the request's pending LoRA versions a batch of targets at a time, then loads every copy.
+    bool merge_in_batches(const std::vector<TensorState*>& states, const MergeFn& merge);
+    // A weight that should hold the current LoRA version but does not.
+    const TensorState* unmerged_weight(const std::vector<TensorState*>& states) const;
     bool mmap_params(const std::vector<TensorState*>& states,
                      std::vector<ParamsStorageBlock*>& created_storage_blocks);
     static std::vector<TensorStorage> find_tensor_sources(const TensorState& state, const String2TensorStorage& sources);
-    bool load_tensor_parts(TensorState& state);
+    // Where a weight's data comes from in its model file, delivered into destination.
+    static sd::weights::ReadTarget read_target(const TensorState& state, ggml_tensor* destination);
     bool can_mmap_storage(const TensorState& state) const;
     size_t host_weight_bytes() const;
-    bool evict_host_weight_block(const std::unordered_set<TensorState*>& protected_states);
-    bool ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation = true, size_t pending_device_commit = 0);
+    // Executes the first RAM reclaim action the planner allows.
+    bool evict_host_weight_block(const std::unordered_set<TensorState*>& protected_states, const sd::weights::PriorityLimit* limit);
+    // reload: weights whose device reload size the plan needs, i.e. the request's weights.
+    sd::weights::Snapshot residency_snapshot(const sd::weights::Request& plan, ggml_backend_t backend) const;
+    bool fits_host_capacity(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) const;
+    bool ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation = true, size_t pending_device_commit = 0, bool optional = false, const sd::weights::PriorityLimit* limit = nullptr);
     bool alloc_params_buffers(const std::vector<TensorState*>& states,
                               const std::vector<TensorState*>& required_states,
-                              std::vector<ParamsStorageBlock*>& created_storage_blocks);
+                              std::vector<ParamsStorageBlock*>& created_storage_blocks,
+                              bool* capacity_failure = nullptr);
     bool load_tensors(const std::vector<TensorState*>& states);
-    bool stage_tensors_to_compute_backend(const std::vector<TensorState*>& states);
+    bool stage_tensors_to_compute_backend(const std::vector<TensorState*>& states, bool& capacity_failure);
     size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,
                                       bool missing_only) const;
     size_t compute_backend_resident_bytes(ggml_backend_t compute_backend) const;
@@ -208,18 +268,12 @@ private:
     CapacityCheck check_capacity(const DeviceMemoryRequest& request,
                                  const std::vector<TensorState*>& states,
                                  DeviceMemoryCheck check,
-                                 bool log_details = false) const;
+                                 bool log_details          = false,
+                                 const ReclaimScope& scope = {}) const;
 
     ggml_backend_buffer_type_t params_buffer_type_for(const TensorState& state) const;
+    ggml_backend_buffer_type_t params_buffer_type_for(const TensorState& state, ggml_backend_t params_backend) const;
     ggml_backend_buffer_type_t split_buffer_type_for(const TensorState& state) const;
-    void release_compute_staging_blocks(bool force                                            = false,
-                                        const std::unordered_set<TensorState*>* target_states = nullptr);
-    void release_params_storage_blocks(bool force                                            = false,
-                                       const std::unordered_set<TensorState*>* target_states = nullptr);
-    void free_compute_staging_block(ComputeStagingBlock& block);
-    void free_params_storage_block(ParamsStorageBlock& block);
-    void erase_params_storage_block(ParamsStorageBlock* block);
-    bool apply_resource_loras(Resource& resource, const std::vector<TensorState*>& states);
     void reset_lora_applied_params(Resource& resource);
     bool unregister_tensor_states(const std::unordered_set<TensorState*>& states, size_t* size, bool keep_registration = false);
     size_t other_runtime_resident_bytes(uintptr_t owner_id,
@@ -248,13 +302,12 @@ private:
 public:
     ~ModelManager() override;
 
+    void check_residency() const { store_.check_residency(); }
+
     class ResourceHandle;
 
     ResourceId create_resource();
     bool remove_resource(ResourceId id);
-    void set_retain_weights(bool retain) { retain_weights_ = retain; }
-    bool retains_idle_weights() const override { return retain_weights_; }
-    void release_idle_gpu_staging();
     void set_max_vram(sd::ggml_graph_cut::MaxVramAssignment limit) { max_vram_ = std::move(limit); }
     bool set_max_ram(size_t bytes);
     const sd::ggml_graph_cut::MaxVramAssignment& max_vram() const { return max_vram_; }
@@ -390,8 +443,12 @@ public:
         bool log_details        = false) const override;
     std::vector<WeightResidencyBlock> evictable_compute_backend_blocks(
         ggml_backend_t backend,
-        const std::vector<ggml_tensor*>& protected_params) const override;
-    bool evict_compute_backend_block(const WeightResidencyBlock& block, PrefetchBuffer* prefetch_buffer = nullptr) override;
+        const std::vector<ggml_tensor*>& protected_params) const;
+    bool evict_compute_backend_block(const WeightResidencyBlock& block, PrefetchBuffer* prefetch_buffer = nullptr, const std::vector<ggml_tensor*>* protected_params = nullptr) override;
+    std::vector<WeightResidencyBlock> plan_reclaim(const DeviceMemoryRequest& request,
+                                                   const std::vector<ggml_tensor*>& required_params,
+                                                   const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                                                   const std::vector<ggml_tensor*>& protected_params) const override;
     WeightPrefetchResult prefetch_params(
         uintptr_t owner_id,
         const std::vector<ggml_tensor*>& tensors) override;
@@ -421,7 +478,10 @@ public:
 
     bool remove() { return manager_->remove_resource(id_); }
     ResourceMemory memory() const { return manager_->resource_memory(resource()); }
-    void set_layer_split(bool enabled) { resource().layer_split_ = enabled; }
+    void set_layer_split(bool enabled, std::vector<ggml_backend_t> backends = {}) {
+        resource().layer_split_          = enabled;
+        resource().layer_split_backends_ = enabled ? std::move(backends) : std::vector<ggml_backend_t>{};
+    }
     bool place_params(ggml_backend_t backend, ResidencyMode mode) { return manager_->place_resource_params(resource(), backend, mode); }
     const ModelLoader& loader() const { return resource().model_loader_; }
     ModelLoader base_loader() const;
@@ -480,7 +540,6 @@ public:
     std::shared_ptr<sd::ExecutionEngine> execution_engine() override { return manager_->execution_engine(); }
     bool segmented_compute_enabled() const override { return !resource().segmented_compute_disabled_; }
     bool prefetch_enabled() const override { return !resource().prefetch_disabled_; }
-    bool retains_idle_weights() const override { return manager_->retains_idle_weights(); }
     size_t context_vram_limit(ggml_backend_t backend) const override { return manager_->max_vram_bytes(backend); }
     void register_runtime_owner(uintptr_t owner) override { manager_->register_runtime_owner(owner); }
     void remove_runtime_owner(uintptr_t owner) override { manager_->remove_runtime_owner(owner); }
@@ -520,14 +579,16 @@ public:
                                                           bool log_details) const override {
         return manager_->inspect_compute_backend_capacity(request, params, check, log_details);
     }
-    std::vector<WeightResidencyBlock> evictable_compute_backend_blocks(
-        ggml_backend_t backend,
-        const std::vector<ggml_tensor*>& protected_params) const override {
-        return manager_->evictable_compute_backend_blocks(backend, protected_params);
+    bool evict_compute_backend_block(const WeightResidencyBlock& block, PrefetchBuffer* prefetch_buffer, const std::vector<ggml_tensor*>* protected_params) override {
+        return manager_->evict_compute_backend_block(block, prefetch_buffer, protected_params);
     }
-    bool evict_compute_backend_block(const WeightResidencyBlock& block, PrefetchBuffer* prefetch_buffer) override {
-        return manager_->evict_compute_backend_block(block, prefetch_buffer);
+    std::vector<WeightResidencyBlock> plan_reclaim(const DeviceMemoryRequest& request,
+                                                   const std::vector<ggml_tensor*>& required_params,
+                                                   const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                                                   const std::vector<ggml_tensor*>& protected_params) const override {
+        return manager_->plan_reclaim(request, required_params, preferred_eviction_order, protected_params);
     }
+
     WeightPrefetchResult prefetch_params(uintptr_t owner, const std::vector<ggml_tensor*>& tensors) override {
         return manager_->prefetch_params(owner, tensors);
     }

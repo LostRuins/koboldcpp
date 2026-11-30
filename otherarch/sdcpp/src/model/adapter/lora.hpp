@@ -1094,9 +1094,14 @@ struct LoraModel : public GGMLRunner {
         };
         const bool success = GGMLRunner::compute(get_graph, n_threads, false, true, read_outputs).has_value();
         if (!success) {
-            LOG_ERROR("LoRA graph execution failed");
+            const bool capacity = !device_memory_error().empty() || last_compute_status() == GGML_STATUS_ALLOC_FAILED;
+            if (capacity && capacity_failure_recoverable)
+                LOG_DEBUG("LoRA graph did not fit in device memory");
+            else
+                LOG_ERROR("LoRA graph execution failed");
+        } else {
+            stat(!warn_unused);
         }
-        stat(!warn_unused);
         int8_merged_weights.clear();
         int8_merge_status.clear();
         original_tensor_to_final_tensor.clear();

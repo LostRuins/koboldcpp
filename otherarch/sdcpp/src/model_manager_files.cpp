@@ -4,21 +4,7 @@
 #include <string_view>
 
 #include "core/util.h"
-
-static bool same_tensor_encoding(const TensorStorage& a, const TensorStorage& b) {
-    return a.offset == b.offset && a.index_in_zip == b.index_in_zip &&
-           a.storage_key == b.storage_key && a.type == b.type && a.expected_type == b.expected_type &&
-           a.n_dims == b.n_dims && std::equal(a.ne, a.ne + SD_MAX_DIMS, b.ne) &&
-           a.is_f8_e4m3 == b.is_f8_e4m3 && a.is_f8_e5m2 == b.is_f8_e5m2 &&
-           a.is_f64 == b.is_f64 && a.is_i64 == b.is_i64 &&
-           a.is_int8_tensorwise == b.is_int8_tensorwise && a.w4_convrot_kind == b.w4_convrot_kind && a.int8_convrot == b.int8_convrot &&
-           a.int8_convrot_group_size == b.int8_convrot_group_size;
-}
-
-static bool same_tensor_source(const TensorStorage& a, const TensorStorage& b) {
-    return a.file_id == b.file_id && a.file_revision == b.file_revision &&
-           a.file_index == b.file_index && same_tensor_encoding(a, b);
-}
+#include "weights/sources.h"
 
 ModelLoader ModelManager::ResourceHandle::base_loader() const {
     const auto& source = resource();
@@ -40,26 +26,26 @@ ModelLoader::Dependencies ModelManager::ResourceHandle::dependencies() const {
 
 void ModelManager::reuse_shared_weights(std::vector<TensorState*>& need_load) {
     if (std::none_of(need_load.begin(), need_load.end(), [](const auto* state) {
-            return !state->resource->shared_weights_key_.empty();
+            return !resource_of(*state).shared_weights_key_.empty();
         }))
         return;
     std::map<std::pair<std::string_view, std::string_view>, std::vector<std::pair<TensorState*, ParamsStorageBlock*>>> resident;
     auto group = [](const TensorState& state) -> std::string_view {
-        return state.component == ModelComponent::LoRA ? std::string_view{} : state.resource->shared_weights_key_;
+        return state.component == ModelComponent::LoRA ? std::string_view{} : resource_of(state).shared_weights_key_;
     };
     std::map<TensorState*, ggml_tensor*> original_params;
-    for (const auto& block : compute_staging_blocks_)
+    for (const auto& block : store_.compute_blocks())
         for (const auto& [state, original] : block->staged_tensors)
             original_params.emplace(state, original);
-    for (const auto& block : params_storage_blocks_) {
+    for (const auto& block : store_.storage_blocks()) {
         for (auto* state : block->states) {
-            if (!state->resource->shared_weights_key_.empty() && !state->sources.empty())
+            if (!resource_of(*state).shared_weights_key_.empty() && !state->sources.empty())
                 resident[{group(*state), state->name}].emplace_back(state, block.get());
         }
     }
     size_t reused = 0;
     need_load.erase(std::remove_if(need_load.begin(), need_load.end(), [&](auto* state) {
-                        if (state->resource->shared_weights_key_.empty() || state->sources.empty() ||
+                        if (resource_of(*state).shared_weights_key_.empty() || state->sources.empty() ||
                             state->tensor->view_src || split_buffer_type_for(*state))
                             return false;
                         const auto found = resident.find({group(*state), state->name});
@@ -74,24 +60,21 @@ void ModelManager::reuse_shared_weights(std::vector<TensorState*>& need_load) {
                             auto* tensor = candidate->tensor;
                             if (auto original = original_params.find(candidate); original != original_params.end())
                                 tensor = original->second;
-                            if (!tensor->buffer || !tensor->data ||
-                                ggml_backend_buffer_get_type(tensor->buffer) != params_buffer_type_for(*state))
+                            if (!tensor->buffer || !tensor->data)
                                 continue;
-                            const auto& loader = source_loader(*state->resource, state->source_file);
-                            const auto& other  = source_loader(*candidate->resource, candidate->source_file);
-                            if (!std::equal(state->sources.begin(), state->sources.end(),
-                                            candidate->sources.begin(), candidate->sources.end(),
-                                            [&](const TensorStorage& a, const TensorStorage& b) {
-                                                return same_tensor_encoding(a, b) &&
-                                                       loader.same_weight_file(a.file_id, a.file_index, other, b.file_id, b.file_index);
-                                            }))
+                            // A copy anywhere on the sibling's residency chain serves it, as does a demoted
+                            // copy that shares its compute backend.
+                            const auto buft = ggml_backend_buffer_get_type(tensor->buffer);
+                            bool usable     = below_home(*block) && candidate->compute_backend == state->compute_backend;
+                            for (auto backend = home_backend(*state); !usable && backend; backend = next_residency_backend(*state, backend))
+                                usable = buft == params_buffer_type_for(*state, backend);
+                            if (!usable)
                                 continue;
-                            block->states.push_back(state);
-                            block->shared                   = true;
-                            state->tensor->buffer           = tensor->buffer;
-                            state->tensor->data             = tensor->data;
-                            state->tensor->extra            = tensor->extra;
-                            state->loaded_to_params_backend = true;
+                            const auto& loader = source_loader(resource_of(*state), state->source_file);
+                            const auto& other  = source_loader(resource_of(*candidate), candidate->source_file);
+                            if (!sd::weights::same_weight(loader, state->sources, other, candidate->sources))
+                                continue;
+                            store_.share(*state, *block, *tensor, candidate->params_backend());
                             ++reused;
                             return true;
                         }
@@ -102,49 +85,13 @@ void ModelManager::reuse_shared_weights(std::vector<TensorState*>& need_load) {
         LOG_VERBOSE("model manager reused %zu resident weight tensors", reused);
 }
 
-void ModelManager::detach_shared_weight(TensorState& state) {
-    if (state.resource->shared_weights_key_.empty() || !state.loaded_to_params_backend ||
-        state.staged_to_compute_backend || state.pin_count != 0)
-        return;
-    for (auto& block : params_storage_blocks_) {
-        if (!block->shared || block->states.size() < 2)
-            continue;
-        auto found = std::find(block->states.begin(), block->states.end(), &state);
-        if (found == block->states.end())
-            continue;
-        block->states.erase(found);
-        state.tensor->buffer           = nullptr;
-        state.tensor->data             = nullptr;
-        state.tensor->extra            = nullptr;
-        state.loaded_to_params_backend = false;
-        state.applied_lora_epoch       = UINT64_MAX;
-        return;
-    }
-}
-
 std::vector<TensorStorage> ModelManager::find_tensor_sources(const TensorState& state, const String2TensorStorage& sources) {
-    auto first = sources.find(state.name);
-    if (first == sources.end()) {
-        return {};
-    }
-    std::vector<TensorStorage> result{first->second};
-    if (state.component == ModelComponent::LoRA ||
-        std::equal(first->second.ne, first->second.ne + GGML_MAX_DIMS, state.tensor->ne)) {
-        return result;
-    }
-    for (size_t i = 1;; ++i) {
-        auto part = sources.find(state.name + "." + std::to_string(i));
-        if (part == sources.end()) {
-            break;
-        }
-        result.push_back(part->second);
-    }
-    return result;
+    return sd::weights::find_sources(state.name, state.tensor->ne, state.component == ModelComponent::LoRA, sources);
 }
 
 void ModelManager::invalidate_sources(const std::unordered_set<TensorState*>& states) {
     auto affected = states;
-    for (const auto& block : params_storage_blocks_) {
+    for (const auto& block : store_.storage_blocks()) {
         if (std::any_of(block->states.begin(), block->states.end(), [&](TensorState* state) { return states.count(state) != 0; })) {
             affected.insert(block->states.begin(), block->states.end());
         }
@@ -157,26 +104,26 @@ void ModelManager::invalidate_sources(const std::unordered_set<TensorState*>& st
             ++it;
         }
     }
-    for (auto it = compute_staging_blocks_.begin(); it != compute_staging_blocks_.end();) {
-        if (std::any_of((*it)->staged_tensors.begin(), (*it)->staged_tensors.end(), [&](const auto& entry) { return affected.count(entry.first) != 0; })) {
-            ggml_backend_synchronize((*it)->compute_backend);
-            free_compute_staging_block(**it);
-            it = compute_staging_blocks_.erase(it);
-        } else {
-            ++it;
-        }
+    std::vector<ComputeStagingBlock*> stale_compute;
+    for (const auto& block : store_.compute_blocks()) {
+        if (std::any_of(block->staged_tensors.begin(), block->staged_tensors.end(), [&](const auto& entry) { return affected.count(entry.first) != 0; }))
+            stale_compute.push_back(block.get());
     }
-    for (auto it = params_storage_blocks_.begin(); it != params_storage_blocks_.end();) {
-        if (std::any_of((*it)->states.begin(), (*it)->states.end(), [&](TensorState* state) { return affected.count(state) != 0; })) {
-            free_params_storage_block(**it);
-            it = params_storage_blocks_.erase(it);
-        } else {
-            ++it;
-        }
+    for (auto* block : stale_compute) {
+        ggml_backend_synchronize(block->compute_backend);
+        store_.release_compute(block);
     }
+    std::vector<ParamsStorageBlock*> stale_storage;
+    for (const auto& block : store_.storage_blocks()) {
+        if (std::any_of(block->states.begin(), block->states.end(), [&](TensorState* state) { return affected.count(state) != 0; }))
+            stale_storage.push_back(block.get());
+    }
+    for (auto* block : stale_storage)
+        store_.release_storage(block, false);
     for (auto* state : affected) {
         state->metadata_validated = false;
-        state->applied_lora_epoch = UINT64_MAX;
+        store_.reset_merges(*state);
+        store_.drop_merged_cache(*state);
     }
 }
 
@@ -201,8 +148,8 @@ size_t ModelManager::registered_params_size(const std::set<ModelComponent>& comp
 }
 
 bool ModelManager::set_loader(Resource& resource, ModelLoader loader) {
-    if (!runtime_owners_.empty() || std::any_of(tensor_states_.begin(), tensor_states_.end(), [&](const auto& state) {
-            return state->resource == &resource && state->pin_count != 0;
+    if (!runtime_owners_.empty() || std::any_of(store_.tensor_states().begin(), store_.tensor_states().end(), [&](const auto& state) {
+            return state->resource == &resource && state->pin_count() != 0;
         })) {
         LOG_ERROR("cannot update model sources during execution");
         return false;
@@ -225,13 +172,12 @@ bool ModelManager::set_loader(Resource& resource, ModelLoader loader) {
         lora_changed |= loader.file_revision(spec.file_id) != spec.file_revision;
     }
     std::unordered_set<TensorState*> changed;
-    for (const auto& state : tensor_states_) {
+    for (const auto& state : store_.tensor_states()) {
         if (state->resource != &resource)
             continue;
         const auto sources = find_tensor_sources(*state, sources_for(*state));
-        if (sources.size() != state->sources.size() ||
-            !std::equal(sources.begin(), sources.end(), state->sources.begin(), same_tensor_source) ||
-            (lora_changed && state->component != ModelComponent::LoRA && state->applied_lora_epoch != UINT64_MAX)) {
+        if (!sd::weights::same_sources(sources, state->sources) ||
+            (lora_changed && state->component != ModelComponent::LoRA && state->applied_epoch() != UINT64_MAX)) {
             changed.insert(state.get());
         }
     }
@@ -241,6 +187,11 @@ bool ModelManager::set_loader(Resource& resource, ModelLoader loader) {
     }
     if (lora_changed) {
         ++resource.current_lora_epoch_;
+        for (auto& state : store_.tensor_states()) {
+            if (state->resource == &resource) {
+                store_.drop_merged_cache(*state);
+            }
+        }
         for (auto& spec : resource.loras_)
             spec.file_revision = loader.file_revision(spec.file_id);
     }
@@ -277,7 +228,7 @@ ModelLoader::FileVersions ModelManager::source_versions(const std::set<ModelComp
     const auto& resource = default_resource_;
     ModelLoader::FileVersions versions;
     const auto& sources = loader.get_tensor_storage_map();
-    for (const auto& state : tensor_states_) {
+    for (const auto& state : store_.tensor_states()) {
         if (state->resource != &resource || components.count(state->component) == 0) {
             continue;
         }
@@ -297,7 +248,7 @@ ModelLoader::FileVersions ModelManager::source_versions(const std::set<ModelComp
 size_t ModelManager::registered_params_size(const Resource& resource, const std::set<ModelComponent>& components) const {
     size_t bytes = 0;
     std::unordered_set<const ggml_tensor*> seen;
-    for (const auto& state : tensor_states_) {
+    for (const auto& state : store_.tensor_states()) {
         if (state->resource == &resource && components.count(state->component) != 0 && state->tensor != nullptr && seen.insert(state->tensor).second) {
             bytes += ggml_nbytes(state->tensor);
         }
@@ -327,7 +278,7 @@ ModelLoader::FileId ModelManager::register_model_source(Resource& resource, Mode
 }
 
 bool ModelManager::unregister_model_source(Resource& resource, ModelLoader::FileId file) {
-    if (std::any_of(tensor_states_.begin(), tensor_states_.end(), [&](const auto& state) {
+    if (std::any_of(store_.tensor_states().begin(), store_.tensor_states().end(), [&](const auto& state) {
             return state->resource == &resource && state->source_file == file;
         })) {
         LOG_ERROR("cannot unregister a model source while its weights are registered");

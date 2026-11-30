@@ -43,6 +43,7 @@ For the project overview and supported models, see the [project README](../READM
 
 - [C API internals](development/c_api.md)
 - [DGL architecture](development/dgl.md)
+- [Weight residency internals](development/weights.md)
 - [Model configuration and integration conventions](development/model_config.md)
 - [ggml operator extensions](development/ggml_extensions.md)
 - [Backend performance probes](development/backend_probe.md)

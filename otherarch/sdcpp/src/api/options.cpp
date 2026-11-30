@@ -321,6 +321,7 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.choice("prediction", &sd::ContextConfig::prediction, str_to_prediction, PREDICTION_COUNT, true);
     ctx.choice("rng_type", &sd::ContextConfig::rng_type, str_to_rng_type, RNG_TYPE_COUNT, true);
     ctx.string("rpc_servers", &sd::ContextConfig::rpc_servers);
+    ctx.boolean("run_once", &sd::ContextConfig::run_once);
     ctx.boolean("sage_attn", &sd::ContextConfig::sage_attn);
     ctx.choice("sampler_rng_type", &sd::ContextConfig::sampler_rng_type, str_to_rng_type, RNG_TYPE_COUNT, true);
     ctx.string("split_mode", &sd::ContextConfig::split_mode);
