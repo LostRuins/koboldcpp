@@ -1,6 +1,5 @@
 #include "model/diffusion/fibo2.hpp"
-#include "conditioning/conditioner.hpp"
-#include "conditioning/fibo2.hpp"
+#include "conditioning/llm_conditioner.h"
 #include "model_build_context.h"
 #include "model_definition.h"
 
@@ -10,8 +9,8 @@ static bool build_fibo2(const sd::model_builders::Context& ctx, const TokenizerC
     const auto version             = ctx.version;
     const auto& weight_manager     = ctx.weight_manager;
     if (ctx.build_conditioner) {
-        result.conditioner = std::make_shared<Fibo2Conditioner>(ctx.backends.runtime_backend(SDBackendModule::TE),
-                                                                tensor_storage_map, weight_manager, tokenizers);
+        result.conditioner = sd::make_fibo2_conditioner(ctx.backends.runtime_backend(SDBackendModule::TE),
+                                                        tensor_storage_map, weight_manager, tokenizers);
     }
     if (ctx.build_diffusion) {
         result.diffusion = std::make_shared<Fibo2::Fibo2Runner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),

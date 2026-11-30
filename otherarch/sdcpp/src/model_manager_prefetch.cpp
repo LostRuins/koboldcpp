@@ -1,47 +1,16 @@
 #include "model_manager.h"
 
 #include <algorithm>
+#include <map>
+#include <unordered_set>
 #include <utility>
 
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "ggml-alloc.h"
 
-ggml_backend_t ModelManager::prefetch_backend_for(ggml_backend_t compute_backend) {
-    auto existing = prefetch_backends_.find(compute_backend);
-    if (existing != prefetch_backends_.end()) {
-        return existing->second;
-    }
-    if (compute_backend == nullptr) {
-        return nullptr;
-    }
-
-    ggml_backend_dev_t device = ggml_backend_get_device(compute_backend);
-    if (device == nullptr || ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-        return nullptr;
-    }
-    ggml_backend_t transfer_backend = ggml_backend_dev_init(device, nullptr);
-    if (transfer_backend == nullptr) {
-        LOG_WARN("model manager failed to create a prefetch backend for %s",
-                 ggml_backend_name(compute_backend));
-    }
-    prefetch_backends_[compute_backend] = transfer_backend;
-    return transfer_backend;
-}
-
-void ModelManager::synchronize_prefetch_block(PrefetchBlock& block) {
-    if (block.event != nullptr) {
-        ggml_backend_event_synchronize(block.event);
-        ggml_backend_event_free(block.event);
-        block.event = nullptr;
-    } else if (block.submitted && block.transfer_backend != nullptr) {
-        ggml_backend_synchronize(block.transfer_backend);
-    }
-    block.transfer_backend = nullptr;
-}
-
 void ModelManager::free_prefetch_block(PrefetchBlock& block) {
-    synchronize_prefetch_block(block);
+    sd::weights::WeightTransfer::wait(block.transfer);
     for (auto& staging_block : block.staging_blocks) {
         if (staging_block == nullptr) {
             continue;
@@ -59,21 +28,27 @@ void ModelManager::free_prefetch_block(PrefetchBlock& block) {
     block.staging_blocks.clear();
 }
 
+const ggml_tensor* ModelManager::prefetch_source(const PrefetchBlock& block, const TensorState& state) {
+    const auto merged = block.merged.find(&state);
+    return merged != block.merged.end() ? &merged->second->tensor : state.tensor;
+}
+
 bool ModelManager::populate_prefetch_block(PrefetchBlock& block, PrefetchBuffer* prefetch_buffer) {
     if (block.states.empty() || block.compute_backend == nullptr) {
         return false;
     }
 
-    block.transfer_backend = prefetch_backend_for(block.compute_backend);
-    if (block.transfer_backend == nullptr) {
+    block.transfer.queue = transfer_.queue_for(block.compute_backend);
+    if (block.transfer.queue == nullptr) {
         return false;
     }
 
     for (TensorState* state : block.states) {
-        if (state == nullptr || state->tensor == nullptr ||
-            state->tensor->buffer == nullptr || state->tensor->data == nullptr ||
-            state->params_backend == nullptr || state->staged_to_compute_backend ||
-            state->pin_count > 0) {
+        if (state == nullptr || state->tensor == nullptr || state->staged() || state->pin_count() > 0)
+            return false;
+        const auto* source = prefetch_source(block, *state);
+        if (source->buffer == nullptr || source->data == nullptr ||
+            (source == state->tensor && state->params_backend() == nullptr)) {
             return false;
         }
     }
@@ -95,7 +70,7 @@ bool ModelManager::populate_prefetch_block(PrefetchBlock& block, PrefetchBuffer*
         backend_limit = MAX_RESIDENCY_BLOCK_BYTES;
     }
     const bool reuse_buffer = prefetch_buffer != nullptr && prefetch_buffer->buffer;
-    if (reuse_buffer || (retain_weights_ && host_capacity)) {
+    if (reuse_buffer || host_capacity) {
         size_t bytes = 0;
         for (const auto* state : block.states) {
             const auto padded = GGML_PAD(ggml_backend_buft_get_alloc_size(buffer_type, state->tensor), alignment);
@@ -104,7 +79,7 @@ bool ModelManager::populate_prefetch_block(PrefetchBlock& block, PrefetchBuffer*
         if (reuse_buffer && (prefetch_buffer->type != buffer_type || prefetch_buffer->bytes != bytes || bytes > backend_limit)) {
             return false;
         }
-        if (retain_weights_ && host_capacity &&
+        if (host_capacity &&
             !ensure_host_capacity(host_buffer ? bytes : 0, block.states, host_buffer, host_buffer || reuse_buffer ? 0 : bytes)) {
             return false;
         }
@@ -130,9 +105,10 @@ bool ModelManager::populate_prefetch_block(PrefetchBlock& block, PrefetchBuffer*
         for (TensorState* state : chunk) {
             ggml_tensor* staging_tensor = ggml_dup_tensor(staging_ctx, state->tensor);
             ggml_set_name(staging_tensor, state->tensor->name);
-            if (ggml_backend_buffer_is_host(state->tensor->buffer) &&
-                (!ggml_is_contiguous(state->tensor) || !ggml_is_contiguous(staging_tensor) ||
-                 ggml_nbytes(state->tensor) != ggml_nbytes(staging_tensor))) {
+            const auto* source = prefetch_source(block, *state);
+            if (ggml_backend_buffer_is_host(source->buffer) &&
+                (!ggml_is_contiguous(source) || !ggml_is_contiguous(staging_tensor) ||
+                 ggml_nbytes(source) != ggml_nbytes(staging_tensor))) {
                 ggml_free(staging_ctx);
                 staging_block->staging_ctx = nullptr;
                 return false;
@@ -190,35 +166,19 @@ bool ModelManager::populate_prefetch_block(PrefetchBlock& block, PrefetchBuffer*
 
 void ModelManager::submit_prefetched_params(uintptr_t owner_id) {
     auto existing = prefetch_blocks_.find(owner_id);
-    if (existing == prefetch_blocks_.end() || existing->second->submitted) {
+    if (existing == prefetch_blocks_.end() || existing->second->transfer.submitted) {
         return;
     }
-    auto& block     = *existing->second;
-    block.submitted = true;
+    auto& block = *existing->second;
+    std::vector<sd::weights::WeightTransfer::Copy> copies;
     for (const auto& staging_block : block.staging_blocks) {
-        for (const auto& pair : staging_block->staged_tensors) {
-            TensorState* state          = pair.first;
-            ggml_tensor* staging_tensor = pair.second;
-            if (ggml_backend_buffer_is_host(state->tensor->buffer)) {
-                ggml_backend_tensor_set_async(block.transfer_backend,
-                                              staging_tensor,
-                                              state->tensor->data,
-                                              0,
-                                              ggml_nbytes(state->tensor));
-            } else {
-                ggml_backend_tensor_copy_async(state->params_backend,
-                                               block.transfer_backend,
-                                               state->tensor,
-                                               staging_tensor);
-            }
+        for (const auto& [state, staging_tensor] : staging_block->staged_tensors) {
+            copies.push_back({prefetch_source(block, *state), state->params_backend(), staging_tensor});
+            if (block.merged.count(state) == 0)
+                block.source_epochs[state] = state->loaded() ? state->storage_epoch() : UINT64_MAX;
         }
     }
-
-    ggml_backend_dev_t device = ggml_backend_get_device(block.transfer_backend);
-    block.event               = ggml_backend_event_new(device);
-    if (block.event != nullptr) {
-        ggml_backend_event_record(block.event, block.transfer_backend);
-    }
+    transfer_.submit(block.transfer, copies);
 
     size_t total_size = 0;
     for (const auto& staging_block : block.staging_blocks) {
@@ -258,6 +218,8 @@ WeightPrefetchResult ModelManager::prepare_prefetch_params(
 
     std::vector<TensorState*> states;
     states.reserve(required_states.size());
+    const std::unordered_set<TensorState*> requested(required_states.begin(), required_states.end());
+    std::map<const TensorState*, std::shared_ptr<const CachedLoraWeight>> merged;
     ggml_backend_t compute_backend = nullptr;
     bool needs_synchronous_load    = false;
     for (TensorState* state : required_states) {
@@ -265,17 +227,22 @@ WeightPrefetchResult ModelManager::prepare_prefetch_params(
             is_optional_missing_tensor(state->name)) {
             continue;
         }
-        if (has_lora_int8_pair(*state)) {
-            // Synchronous staging keeps the merged weight and scale in the same block.
-            needs_synchronous_load = needs_synchronous_load || !state->staged_to_compute_backend;
+        // An INT8 weight and its scale upload together, so both carry the same merge.
+        const bool cached = reusable_lora_weight(*state) &&
+                            (!has_lora_int8_pair(*state) || requested.count(state->lora_int8_partner) != 0);
+        if (cached) {
+            if (!state->staged() && state->pin_count() == 0)
+                merged.emplace(state, state->cached_lora());
+        } else if (has_lora_int8_pair(*state) || state->param_source() == ParamSource::ModelFile) {
+            // These weights are restored by synchronous staging, including the LoRA state.
+            needs_synchronous_load = needs_synchronous_load || !state->staged();
             continue;
-        }
-        if (state->usage_op == GGML_OP_CUSTOM || state->compute_backend == state->params_backend) {
+        } else if (state->usage_op == GGML_OP_CUSTOM || state->compute_backend == state->params_backend()) {
             needs_synchronous_load = needs_synchronous_load ||
-                                     !state->loaded_to_params_backend;
+                                     !state->loaded();
             continue;
         }
-        if (state->staged_to_compute_backend || state->pin_count > 0) {
+        if (state->staged() || state->pin_count() > 0) {
             continue;
         }
         // Split buffers cannot use the primary device's asynchronous upload path.
@@ -306,13 +273,19 @@ WeightPrefetchResult ModelManager::prepare_prefetch_params(
         return WeightPrefetchResult::Unsupported;
     }
     clear_prefetched_params(owner_id);
-    if (!load_tensors_to_params_backend(states)) {
+    std::vector<TensorState*> originals;
+    for (auto* state : states) {
+        if (merged.count(state) == 0)
+            originals.push_back(state);
+    }
+    if (!load_tensors_to_params_backend(originals)) {
         return WeightPrefetchResult::Failed;
     }
 
     auto block             = std::make_unique<PrefetchBlock>();
     block->states          = std::move(states);
     block->compute_backend = compute_backend;
+    block->merged          = std::move(merged);
     if (!populate_prefetch_block(*block, prefetch_buffer)) {
         free_prefetch_block(*block);
         return WeightPrefetchResult::Failed;
@@ -333,12 +306,14 @@ bool ModelManager::activate_prefetched_params(
         required_states.begin(),
         required_states.end(),
         [&](TensorState* state) {
-            return state == nullptr || should_ignore(*state) ||
-                   is_optional_missing_tensor(state->name) ||
-                   has_lora_int8_pair(*state) ||
+            if (state == nullptr || should_ignore(*state) || is_optional_missing_tensor(state->name) || state->staged())
+                return true;
+            if (reusable_lora_weight(*state))
+                return false;
+            return has_lora_int8_pair(*state) ||
+                   state->param_source() == ParamSource::ModelFile ||
                    state->usage_op == GGML_OP_CUSTOM ||
-                   state->compute_backend == state->params_backend ||
-                   state->staged_to_compute_backend;
+                   state->compute_backend == state->params_backend();
         });
     if (already_staged) {
         clear_prefetched_params(owner_id);
@@ -352,7 +327,7 @@ bool ModelManager::activate_prefetched_params(
     submit_prefetched_params(owner_id);
     std::unique_ptr<PrefetchBlock> block = std::move(existing->second);
     prefetch_blocks_.erase(existing);
-    synchronize_prefetch_block(*block);
+    sd::weights::WeightTransfer::wait(block->transfer);
 
     for (const auto& staging_block : block->staging_blocks) {
         if (staging_block == nullptr) {
@@ -361,8 +336,11 @@ bool ModelManager::activate_prefetched_params(
         for (const auto& pair : staging_block->staged_tensors) {
             TensorState* state          = pair.first;
             ggml_tensor* staging_tensor = pair.second;
+            const auto source           = block->source_epochs.find(state);
+            const bool stale            = source != block->source_epochs.end() &&
+                                          source->second != (state->loaded() ? state->storage_epoch() : UINT64_MAX);
             if (state == nullptr || state->tensor == nullptr || staging_tensor == nullptr ||
-                state->staged_to_compute_backend || state->pin_count > 0) {
+                state->staged() || state->pin_count() > 0 || stale) {
                 free_prefetch_block(*block);
                 return false;
             }
@@ -373,16 +351,23 @@ bool ModelManager::activate_prefetched_params(
         if (staging_block == nullptr) {
             continue;
         }
+        // An uploaded copy carries the merge of its source.
+        std::vector<uint64_t> epochs;
         for (auto& pair : staging_block->staged_tensors) {
             TensorState* state          = pair.first;
             ggml_tensor* staging_tensor = pair.second;
             std::swap(state->tensor->buffer, staging_tensor->buffer);
             std::swap(state->tensor->data, staging_tensor->data);
             std::swap(state->tensor->extra, staging_tensor->extra);
-            state->staged_to_compute_backend = true;
-            state->last_use_epoch            = use_epoch;
+            const auto merged = block->merged.find(state);
+            const auto source = block->source_epochs.find(state);
+            epochs.push_back(merged != block->merged.end()          ? merged->second->lora_epoch
+                             : source != block->source_epochs.end() ? source->second
+                             : state->loaded()                      ? state->storage_epoch()
+                                                                    : UINT64_MAX);
+            state->last_use_epoch = use_epoch;
         }
-        compute_staging_blocks_.push_back(std::move(staging_block));
+        store_.add_compute(std::move(staging_block), epochs);
     }
     block->staging_blocks.clear();
     return true;
@@ -407,10 +392,5 @@ void ModelManager::clear_all_prefetched_params() {
 
 void ModelManager::release_prefetch() {
     clear_all_prefetched_params();
-    for (auto& entry : prefetch_backends_) {
-        if (entry.second != nullptr) {
-            ggml_backend_free(entry.second);
-        }
-    }
-    prefetch_backends_.clear();
+    transfer_.release();
 }

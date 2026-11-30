@@ -4,7 +4,7 @@
 #include <cmath>
 #include <type_traits>
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
 #include "core/rng.hpp"
 #include "dgl/bindings/arguments.h"
 #include "dgl/bindings/audio.h"

@@ -163,6 +163,7 @@ struct SDContextParams {
     std::optional<bool> disable_prefetch;
     std::optional<bool> disable_segmented_compute;
     std::optional<bool> eager_load;
+    std::optional<bool> run_once;
     std::optional<bool> batched_cfg;
     std::optional<std::string> backend;
     std::optional<std::string> params_backend;

@@ -424,7 +424,9 @@ namespace sd::dgl {
         const auto family_from = model_path("family_from", false);
         register_lora_operations(registry);
 
-        registry["load_dit"] = component_loader<models::DiffusionModel>(SDBackendModule::DIFFUSION, family, load_dit);
+        auto dit_loader = component_loader<models::DiffusionModel>(SDBackendModule::DIFFUSION, family, load_dit);
+        dit_loader.arguments.push_back(model_path("weights_override", false));
+        registry["load_dit"] = std::move(dit_loader);
         registry.alias("load_unet", "load_dit");
 
         auto tokenizer                = optional("tokenizer", Kind::String, "");

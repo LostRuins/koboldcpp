@@ -106,7 +106,8 @@ namespace sd {
         const char* max_vram{};  // Optional per-device GiB budget for managed weights and runner buffers; 0 uses live free VRAM without an explicit budget
         const char* max_ram{};
         bool disable_prefetch{};  // Disable asynchronous next-segment weight prefetch
-        bool eager_load{};        // Load all params into the params backend at model-load time instead of lazily on first use
+        bool eager_load{};        // Read params at model-load time into free residency capacity instead of on first use
+        bool run_once{};          // Release each model after its last use in a generation run; read at context creation
         const char* backend{};
         const char* params_backend{};
         const char* split_mode{};  // weight distribution for multi-device modules: layer (default) or row, or per-module assignments e.g. "diffusion=row"

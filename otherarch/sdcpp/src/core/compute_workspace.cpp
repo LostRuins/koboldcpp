@@ -325,8 +325,12 @@ namespace sd {
     }
 
     size_t ComputeWorkspace::bytes(ggml_backend_t backend) const {
-        if (scheduler_ != nullptr) {
-            return ggml_backend_sched_get_buffer_size(scheduler_, backend);
+        if (scheduler_ == nullptr)
+            return 0;
+        // The scheduler asserts on a backend it does not hold, such as another session's device.
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(scheduler_); ++i) {
+            if (ggml_backend_sched_get_backend(scheduler_, i) == backend)
+                return ggml_backend_sched_get_buffer_size(scheduler_, backend);
         }
         return 0;
     }

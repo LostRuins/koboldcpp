@@ -1116,6 +1116,10 @@ std::string convert_diffusers_dit_to_original_minimax_h3(std::string name) {
     static const std::vector<std::pair<std::string, std::string>> prefix_map = {
         {"transformer_blocks.", "blocks."},
         {"token_refiner.refiner_blocks.", "token_refiner.blocks."},
+        {"norm_out.norm.", "final_layer.norm."},
+        {"norm_out.linear.", "final_layer.adaln_proj.linear."},
+        {"proj_out.", "final_layer.video_out."},
+        {"audio_proj_out.", "final_layer.audio_out."},
     };
     static const std::vector<std::pair<std::string, std::string>> name_map = {
         {".attn.to_q.weight", ".attn.qkv_proj.weight"},
@@ -1495,6 +1499,12 @@ std::string convert_sep_to_dot(std::string name, SDVersion version) {
         protected_tokens.push_back("text_fusion");
         protected_tokens.push_back("layerwise_blocks");
         protected_tokens.push_back("refiner_blocks");
+    }
+    if (sd_version_is_flux3(version)) {
+        for (const char* token : {"content_mode_blocks", "txt_mode_blocks", "image_cond",
+                                  "attn_out", "mlp_in", "mlp_out"}) {
+            protected_tokens.push_back(token);
+        }
     }
 
     // record the positions of underscores that should NOT be replaced

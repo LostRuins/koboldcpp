@@ -24,7 +24,6 @@ namespace sd::dgl {
         model_execution_.backend_probes       = std::make_shared<BackendProbeCache>();
         model_execution_.family_probes        = std::make_shared<models::FamilyProbeCache>();
         model_execution_.defer_initialization = true;
-        models->set_retain_weights(true);
         models->set_idle_resource_eviction([this] { return evict_idle_resource(); });
     }
 

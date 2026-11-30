@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <iterator>
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
 #include "dgl/bindings/arguments.h"
 #include "dgl/ops/tensor.h"
 

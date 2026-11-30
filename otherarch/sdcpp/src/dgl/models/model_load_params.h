@@ -14,6 +14,7 @@ namespace sd::dgl::models {
 
     struct ModelLoadParams {
         std::string path;
+        std::string weights_override;
         SDVersion family = VERSION_COUNT;
         std::string family_from;
         std::string backend;

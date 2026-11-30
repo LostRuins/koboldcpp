@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <filesystem>
 #include <set>
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
+#include "conditioning/textual_inversion.h"
 #include "core/file_access.h"
 #include "core/image_tensor.h"
+#include "core/util.h"
 #include "dgl/models/text_encoder.h"
 #include "dgl/ops/image.h"
 #include "dgl/ops/video.h"

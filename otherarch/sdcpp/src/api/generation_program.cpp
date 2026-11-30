@@ -236,6 +236,8 @@ namespace sd::api {
             schedule_options["extra_args"] = image.sample_params.extra_sample_args;
         if (image.sample_params.custom_sigmas_count) {
             values["custom_sigmas"] = std::vector<float>(image.sample_params.custom_sigmas, image.sample_params.custom_sigmas + image.sample_params.custom_sigmas_count);
+            if (!video)
+                values["steps"] = image.sample_params.custom_sigmas_count - 1;
         }
         GenerationProgram program;
         if (video) {

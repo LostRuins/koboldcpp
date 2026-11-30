@@ -308,7 +308,7 @@ namespace sd::dgl::models {
 
         model->set_runtime_backends(module_backends);
         model->set_graph_cut_layer_split_enabled(true);
-        model_.model_weights->set_layer_split(true);
+        model_.model_weights->set_layer_split(true, module_backends);
         const bool params_follow_runtime      = backend_manager.params_backend_follows_runtime(module) ||
                                                 backend_manager.params_backend_is_disk(module);
         ggml_backend_t initial_params_backend = params_follow_runtime ? module_backends[0] : params_backend_for();

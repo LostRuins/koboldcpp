@@ -43,6 +43,7 @@ public:
     using FileId       = uint64_t;
     using FileVersions = std::map<FileId, uint64_t>;
     enum class FileScope { Catalog,
+                           Overlay,
                            Isolated };
 
     struct FileStamp {

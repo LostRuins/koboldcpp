@@ -26,7 +26,7 @@ namespace sd::api {
     }
 
     GenerationContext::GenerationContext(const sd_opt_t* source, Operation purpose)
-        : model(copy_options(source), purpose) {
+        : model(copy_options(source), purpose), execution(!model.config.context.run_once) {
         const auto& settings = model.config.context;
         execution.set("n_threads", std::to_string(settings.n_threads));
         if (settings.linear_type)

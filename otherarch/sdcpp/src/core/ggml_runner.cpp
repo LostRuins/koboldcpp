@@ -308,19 +308,20 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         params_tensor_set_dirty_ = true;
         rebuild_params_tensor_set();
         sd::ComputeTask task;
-        task.description     = get_desc();
-        task.graph           = graph;
-        task.output          = no_return ? nullptr : ggml_get_tensor(compute_ctx, final_result_name.c_str());
-        task.weights         = collect_used_param_tensors(graph);
-        task.inputs          = backend_tensor_data_map;
-        task.debug_tensors   = debug_tensors;
-        task.n_threads       = n_threads;
-        task.no_return       = no_return;
-        task.read_outputs    = read_outputs;
-        auto result          = execution_engine_->execute(execution_session_, task);
-        last_compute_status_ = result.status;
-        device_memory_error_ = std::move(result.device_memory_error);
-        success              = result.status == GGML_STATUS_SUCCESS;
+        task.description                  = get_desc();
+        task.graph                        = graph;
+        task.output                       = no_return ? nullptr : ggml_get_tensor(compute_ctx, final_result_name.c_str());
+        task.weights                      = collect_used_param_tensors(graph);
+        task.inputs                       = backend_tensor_data_map;
+        task.debug_tensors                = debug_tensors;
+        task.n_threads                    = n_threads;
+        task.no_return                    = no_return;
+        task.read_outputs                 = read_outputs;
+        task.capacity_failure_recoverable = capacity_failure_recoverable;
+        auto result                       = execution_engine_->execute(execution_session_, task);
+        last_compute_status_              = result.status;
+        device_memory_error_              = std::move(result.device_memory_error);
+        success                           = result.status == GGML_STATUS_SUCCESS;
         if (success) {
             return std::move(result.output);
         }

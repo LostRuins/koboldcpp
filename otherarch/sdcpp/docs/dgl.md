@@ -1851,8 +1851,9 @@ mappings for in-place LoRA merges use allocated buffers.
 #### Automatic weight placement
 
 Set `backend` and `params_backend` on loaders in the script. The context's
-`auto_fit` setting chooses placement when `params_backend` is empty; it is
-enabled by default and cannot be overridden by individual loaders.
+`auto_fit` setting can move components to another GPU when `params_backend`
+is empty; it is enabled by default and cannot be overridden by individual
+loaders.
 Each run prepares one weight-placement plan for the graph, including models
 already cached in the context. Compilation tracks actual model use separately
 from metadata queries and model captures. For example, `latent_shape` does not
@@ -1865,17 +1866,15 @@ constructing runners and uses the selected device consistently for default
 loaders. Explicit backend choices and split layouts remain unchanged.
 
 Before computation, the runtime constructs missing runner metadata without
-loading all weights, then combines registered parameter sizes, phase working
-sets, reclaimable cached buffers, device capacity and the context budgets.
-Automatic placement prioritizes diffusion models (`load_dit` / `load_unet`)
-over other components. It reserves their device storage first when the stage
-working set fits with other components offloaded. Larger models are considered
-first within each priority group.
-Explicit parameter backends and split layouts remain constraints. Automatic
-parameter storage can move between the compute device, CPU and disk on later
-runs without reconstructing a compatible model. Under pressure, weights with
-no remaining use or the farthest next use are reclaimed first. Idle weights
-remain cached when there is no pressure.
+loading all weights, then compares registered parameter sizes with device
+capacity and the context budgets. Parameters stay on their compute device and
+move to RAM, then disk, under pressure, as described in
+[weight residency](guides/backend.md#weight-residency). When the main GPU and
+RAM cannot hold all weights, components other than diffusion models
+(`load_dit` / `load_unet`) move to another GPU that holds all of their weights,
+lowest priority first. Explicit backends and split layouts remain constraints.
+Under pressure, weights with no remaining use or the farthest next use are
+reclaimed first. Idle weights remain cached when there is no pressure.
 
 GGML sizes compute workspaces from the actual graphs built during execution.
 The first plan reserves conservative workspace headroom; actual workspace

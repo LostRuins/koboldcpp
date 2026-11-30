@@ -65,7 +65,11 @@ cleanup:
 `sd_ctx_create()` retains the model configuration. The first generation call
 loads the components it needs and reports any loading errors through its return
 status. Weight residency follows `eager_load` and the memory budgets. Capability
-queries can probe the model family and reuse the detected type.
+queries can probe the model family and reuse the detected type. Components stay
+loaded between generation calls. With `run_once`, read when the context is
+created, each component is released after its last use in a generation run
+instead, and every run, including each image of a batch, loads the components
+again.
 
 Use `sd_ctx_set_model_options()` on an idle context to replace its model
 configuration. It copies the options and resets model detection. Later
@@ -81,10 +85,9 @@ file-access callbacks for generated programs and scripts through
 `sd_ctx_set_file_access_callback()` and `sd_dgl_ctx_set_file_access_callback()`
 respectively.
 
-Use `sd_dgl_ctx_release_staging()` to release idle GPU staging copies backed by
-RAM weights. Use `sd_dgl_ctx_unload_models()` to release cached model components
-and reload them on demand. Both clear idle buffer caches on supported backends
-and return `SD_STATUS_BUSY` while the context is running a script or generation.
+Use `sd_dgl_ctx_unload_models()` to release cached model components and reload
+them on demand. It clears idle buffer caches on supported backends and returns
+`SD_STATUS_BUSY` while the context is running a script or generation.
 
 Use `sd_generate_video()` with options from `sd_vid_gen_opt_create()` to generate video. Its result
 exposes frames through the same image accessors, optional audio through
@@ -458,6 +461,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `ref_videos` | `videos` | video |
 | `rng_type` | `string` | context |
 | `rpc_servers` | `string` | context |
+| `run_once` | `bool` | context |
 | `sage_attn` | `bool` | context |
 | `sample.args` | `string` | image, video |
 | `sample.eta` | `float` | image, video |
