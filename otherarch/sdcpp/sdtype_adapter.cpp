@@ -3159,6 +3159,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     KcppAudio generated_audio;
     KcppImages result_images;
     int generated_num_results = -1; // -1 failure, 0 passthrough
+    bool isanim = false;
     nlohmann::json jsonresults = nlohmann::json::array(); // the library's per-result generation info
 
     // the timestamped start line lives in each branch: it names what is about to
@@ -3277,10 +3278,23 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             result_owner.adopt_video(vid_result);
             generated_num_results = (int)result_owner.size();
             jsonresults.push_back(parse_generation_info(result_owner.generation_info(0)));
-            generated_audio = result_owner.audio();
             output_fps = result_owner.fps();
-            for (int i = 0; i < generated_num_results; ++i) {
-                result_images.push_back(result_owner.image(i));
+            isanim = gp.vid_req_frames > 1 && generated_num_results > 1;
+            if (isanim) {
+                generated_audio = result_owner.audio();
+                for (int i = 0; i < generated_num_results; ++i) {
+                    result_images.push_back(result_owner.image(i));
+                }
+            } else {
+                // Frame alignment can yield several frames for a still request.
+                // Return the last usable frame with the video's shared metadata.
+                for (int i = generated_num_results; i > 0; --i) {
+                    const KcppImage frame = result_owner.image(i - 1);
+                    if (frame.valid()) {
+                        result_images.push_back(frame);
+                        break;
+                    }
+                }
             }
             if(!sd_is_quiet && sddebugmode==1)
             {
@@ -3404,9 +3418,6 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         return sd_generation.error("KCPP SD generate failed!");
     }
 
-    // an animation is whatever was produced, not whatever was requested: a single-frame
-    // request can be aligned up to several frames by the model (e.g. minimax h3 aligns to 5)
-    bool isanim = (generated_num_results>1 && gp.is_vidgen);
     nlohmann::json jsoninfo = nlohmann::json::object();
     std::string gen_data;
     std::string gen_data2;
@@ -3502,7 +3513,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     else
     {
         jsoninfo = build_result_jsoninfo(jsonresults);
-        for (int i = 0; i < generated_num_results; i++)
+        for (int i = 0; i < (int)result_images.size(); i++)
         {
             const KcppImage& result_image = result_images.at(i);
             if (!result_image.valid()) {
