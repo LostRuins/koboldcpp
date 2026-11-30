@@ -3373,7 +3373,7 @@ def sd_build_gen_payload(genparams):
         distilled_guidance = None # fall back to the default
     if shifted_timestep is not None and (shifted_timestep < 0 or shifted_timestep > 1000):
         shifted_timestep = None # fall back to the default
-    if flow_shift is not None and flow_shift < 0:
+    if flow_shift is not None and flow_shift <= 0: # work around sdcpp bug
         flow_shift = None # fall back to the default
     sample_steps = (1 if sample_steps < 1 else (forced_steplimit if sample_steps > forced_steplimit else sample_steps))
     if custom_sigmas:
