@@ -839,7 +839,7 @@ OBJS_SDMAIN := $(patsubst %.cpp,%.o,$(filter %.cpp,$(SOURCES_SDMAIN)))
 
 # Compiler-generated exact per-object dependencies. Objects without a .d file
 # fall back to the coarse all-headers rules until their next compilation.
-SDCPP_DEPS := $(OBJS_SDCOMMON:.o=.d) $(OBJS_SDMAIN:.o=.d) otherarch/sdcpp/sdtype_adapter.d
+SDCPP_DEPS := $(OBJS_SDCOMMON:.o=.d) $(OBJS_SDMAIN:.o=.d) otherarch/sdcpp/sdtype_adapter.d otherarch/sdcpp/kcpp_media.d
 -include $(SDCPP_DEPS)
 
 # coarse fallback: only objects without a .d file depend on all sdcpp headers
@@ -860,8 +860,13 @@ otherarch/sdcpp/examples/%.o: otherarch/sdcpp/examples/%.cpp
 	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/examples -I./vendor/nlohmann $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 # header fallback for sdtype_adapter.o when no .d file exists
-SDCPP_ADAPTER_HEADERS := otherarch/sdcpp/include/stable-diffusion.h otherarch/sdcpp/src/kcpp_sd_extensions.h otherarch/sdcpp/src/conditioning/prompt_input.h kcpp_src/model_adapter.h kcpp_src/model_file_probe.h otherarch/utils.h otherarch/webp_image.h vendor/tinylibwebp/src/webp/decode.h vendor/tinylibwebp/src/webp/encode.h vendor/tinylibwebp/src/webp/mux.h
+SDCPP_ADAPTER_HEADERS := otherarch/sdcpp/include/stable-diffusion.h otherarch/sdcpp/src/kcpp_sd_extensions.h otherarch/sdcpp/src/conditioning/prompt_input.h kcpp_src/model_adapter.h kcpp_src/model_file_probe.h otherarch/sdcpp/kcpp_media.h otherarch/utils.h
 otherarch/sdcpp/sdtype_adapter.o: otherarch/sdcpp/sdtype_adapter.cpp $(if $(wildcard otherarch/sdcpp/sdtype_adapter.d),,$(SDCPP_ADAPTER_HEADERS))
+	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/src -I./vendor/tinylibwebp/src $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+# header fallback for kcpp_media.o when no .d file exists
+SDCPP_MEDIA_HEADERS := otherarch/sdcpp/kcpp_media.h otherarch/sdcpp/include/stable-diffusion.h otherarch/sdcpp/avi_writer.h otherarch/sdcpp/msf_gif.h otherarch/sdcpp/thirdparty/stb_image_write.h otherarch/sdcpp/thirdparty/stb_image_resize.h otherarch/utils.h otherarch/webp_image.h vendor/tinylibwebp/src/webp/decode.h vendor/tinylibwebp/src/webp/encode.h vendor/tinylibwebp/src/webp/mux.h
+otherarch/sdcpp/kcpp_media.o: otherarch/sdcpp/kcpp_media.cpp $(if $(wildcard otherarch/sdcpp/kcpp_media.d),,$(SDCPP_MEDIA_HEADERS))
 	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/src -I./vendor/tinylibwebp/src $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 kcpp_sdcpp_tokenizer.o: kcpp_src/sdcpp_gguf_tokenizer.cpp kcpp_src/sdcpp_gguf_tokenizer.h
@@ -873,7 +878,7 @@ kcpp_src/model_file_probe.o: kcpp_src/model_file_probe.cpp kcpp_src/model_file_p
 otherarch/sdcpp/thirdparty/zip.o: otherarch/sdcpp/thirdparty/zip.c
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-OBJS_SDTYPE := otherarch/sdcpp/sdtype_adapter.o kcpp_sdcpp_tokenizer.o $(OBJS_SDCOMMON)
+OBJS_SDTYPE := otherarch/sdcpp/sdtype_adapter.o otherarch/sdcpp/kcpp_media.o kcpp_sdcpp_tokenizer.o $(OBJS_SDCOMMON)
 LDFLAGS += -lm
 
 LLAMASERVER_SRCS := tools/server/main.cpp tools/server/server.cpp tools/server/server-schema.cpp tools/server/server-chat.cpp tools/server/server-common.cpp tools/server/server-context.cpp tools/server/server-slot-sched.cpp  tools/server/server-connect.cpp tools/server/server-realtime.cpp tools/server/server-models-sched.cpp tools/server/server-http.cpp tools/server/server-models.cpp tools/server/server-queue.cpp tools/server/server-task.cpp tools/server/server-tools.cpp tools/server/server-mcp.cpp tools/server/server-decision.cpp tools/server/ui.cpp tools/server/server-stream.cpp common/subproc.cpp
