@@ -243,6 +243,58 @@ KcppImage KcppImage::from_tensor(const sd_tensor_t* tensor, int frame)
                      std::shared_ptr<const uint8_t>(storage, storage->data())};
 }
 
+// target dimensions for fit(max_dimension): unchanged when the image already
+// fits (max_dimension 0 means "no limit")
+static void fit_dims(uint32_t w, uint32_t h, uint32_t max_dimension,
+                     uint32_t& tw, uint32_t& th)
+{
+    tw = w;
+    th = h;
+    if (max_dimension == 0 || (w <= max_dimension && h <= max_dimension)) {
+        return;
+    }
+    // scale down so the long edge fits, preserving the aspect ratio
+    if (w >= h) {
+        tw = max_dimension;
+        th = std::max(1u, static_cast<uint32_t>(
+            static_cast<uint64_t>(h) * max_dimension / w));
+    } else {
+        th = max_dimension;
+        tw = std::max(1u, static_cast<uint32_t>(
+            static_cast<uint64_t>(w) * max_dimension / h));
+    }
+}
+
+KcppImage KcppImage::make_owned(uint32_t w, uint32_t h, uint32_t c,
+                                std::shared_ptr<std::vector<uint8_t>> storage)
+{
+    KcppImage img{w, h, c,
+                  std::shared_ptr<const uint8_t>(storage, storage->data())};
+    img.owned_px = std::move(storage);
+    return img;
+}
+
+KcppImage KcppImage::fit(uint32_t max_dimension) const
+{
+    if (!valid()) {
+        return KcppImage{};
+    }
+    uint32_t target_w, target_h;
+    fit_dims(w, h, max_dimension, target_w, target_h);
+    if (target_w == w && target_h == h) {
+        return *this;
+    }
+    std::vector<uint8_t> pixels((size_t)target_w * target_h * c);
+    if (!stbir_resize_uint8(data(), w, h, 0,
+                            pixels.data(), target_w, target_h, 0, c)) {
+        fprintf(stderr, "KcppImage::fit: stbir_resize failed\n");
+        return KcppImage{};
+    }
+    auto storage = std::make_shared<std::vector<uint8_t>>(std::move(pixels));
+    return KcppImage{target_w, target_h, c,
+                     std::shared_ptr<const uint8_t>(storage, storage->data())};
+}
+
 KcppImage KcppImage::resize(uint32_t w, uint32_t h, uint32_t c) const
 {
     if (!valid()) {
@@ -422,36 +474,80 @@ KcppImages KcppImages::from_tensors(const sd_tensor_t* const* frames, int count,
             fprintf(stderr, "KcppImages::from_tensors: failed to copy frame %d\n", i);
             return KcppImages{};
         }
-        if (max_dimension == 0 ||
-            (source.w <= max_dimension && source.h <= max_dimension)) {
-            images.push_back(source);
-            continue;
-        }
-
-        // scale down so the long edge fits, preserving the aspect ratio
-        uint32_t target_w;
-        uint32_t target_h;
-        if (source.w >= source.h) {
-            target_w = max_dimension;
-            target_h = std::max(1u, static_cast<uint32_t>(
-                static_cast<uint64_t>(source.h) * max_dimension / source.w));
-        } else {
-            target_h = max_dimension;
-            target_w = std::max(1u, static_cast<uint32_t>(
-                static_cast<uint64_t>(source.w) * max_dimension / source.h));
-        }
-
-        std::vector<uint8_t> pixels((size_t)target_w * target_h * source.c);
-        if (!stbir_resize_uint8(source.data(), source.w, source.h, 0,
-                                pixels.data(), target_w, target_h, 0, source.c)) {
-            fprintf(stderr, "KcppImages::from_tensors: failed to resize frame %d\n", i);
-            return KcppImages{};
-        }
-        auto storage = std::make_shared<std::vector<uint8_t>>(std::move(pixels));
-        images.push_back(KcppImage{target_w, target_h, source.c,
-                                   std::shared_ptr<const uint8_t>(storage, storage->data())});
+        images.push_back(source.fit(max_dimension));
     }
     return images;
+}
+
+void KcppImages::from_tensors(KcppImages& images, const sd_tensor_t* const* frames,
+                              int count, uint32_t max_dimension)
+{
+    auto fail = [&images](int i) {
+        fprintf(stderr, "KcppImages::from_tensors: failed to copy frame %d\n", i);
+        images.items_.clear();
+    };
+
+    if (frames == nullptr || count <= 0) {
+        images.items_.clear();
+        return;
+    }
+    images.items_.resize((size_t)count);
+
+    // one temporary pixel buffer serves all frames: it is filled, handed to
+    // the slot, and receives the slot's old buffer in return, so a whole
+    // call allocates a single new pixel buffer
+    std::shared_ptr<std::vector<uint8_t>> tmp;
+    for (int i = 0; i < count; ++i) {
+        const sd_tensor_t* tensor = frames[i];
+        const size_t rank = tensor != nullptr ? sd_tensor_rank(tensor) : 0;
+        if (tensor == nullptr || (rank != 3 && rank != 4) ||
+            sd_tensor_type(tensor) != SD_TENSOR_U8) {
+            fail(i);
+            return;
+        }
+        const int64_t C = sd_tensor_dim(tensor, 0);
+        const int64_t W = sd_tensor_dim(tensor, 1);
+        const int64_t H = sd_tensor_dim(tensor, 2);
+        const int64_t T = (rank == 4) ? sd_tensor_dim(tensor, 3) : 1;
+        if (C <= 0 || W <= 0 || H <= 0 || T <= 0) {
+            fail(i);
+            return;
+        }
+        const uint8_t* src = static_cast<const uint8_t*>(sd_tensor_data(tensor));
+        if (src == nullptr) {
+            fail(i);
+            return;
+        }
+        // frame 0: the tensor data starts at the first pixel of the first
+        // frame (a [C,W,H,T] video tensor is interleaved the same way, and
+        // this version has no frame index — see KcppImage::from_tensor)
+        const uint32_t c = (uint32_t)C, w = (uint32_t)W, h = (uint32_t)H;
+
+        uint32_t target_w, target_h;
+        fit_dims(w, h, max_dimension, target_w, target_h);
+
+        if (tmp == nullptr) {
+            tmp = std::make_shared<std::vector<uint8_t>>();
+        }
+        tmp->resize((size_t)target_w * target_h * c);
+        bool ok;
+        if (target_w == w && target_h == h) {
+            std::memcpy(tmp->data(), src, tmp->size());
+            ok = true;
+        } else {
+            ok = stbir_resize_uint8(src, w, h, 0,
+                                    tmp->data(), target_w, target_h, 0, c);
+        }
+        if (!ok) {
+            fail(i);
+            return;
+        }
+        auto storage = std::move(tmp);
+        // the slot's old buffer becomes the next temp (null for fresh slots)
+        tmp = images.items_[i].owned_px;
+        images.items_[i] = KcppImage::make_owned(target_w, target_h, c,
+                                                 std::move(storage));
+    }
 }
 
 std::string KcppImages::gif_base64(int fps) const
