@@ -969,7 +969,7 @@ void model_info::set_model_bits(SDVersion loadedsdver)
             || sd_version_is_minimax_h3_image(version)));
 }
 
-static model_info get_model_info(sd_ctx_t* ctx)
+static std::optional<model_info> get_model_info(sd_ctx_t* ctx)
 {
     model_info res = {};
     try {
@@ -987,6 +987,7 @@ static model_info get_model_info(sd_ctx_t* ctx)
         res.spatial_multiple = res.vae_scale_factor * definition.geometry.diffusion_down_factor;
     } catch (const std::exception& e) {
         printf("KCPP SD: model info probe failed: %s\n", e.what());
+        return std::nullopt;
     }
 
     SDVersion loadedsdver = (SDVersion)res.version;
@@ -2138,6 +2139,17 @@ static sd_ctx_t* create_sd_context(const LoadParams& lp, const std::set<std::str
         const char* error = sd_get_last_error();
         printf("KCPP SD: sd_ctx_create failed (status %d)%s%s\n",
             (int)status, (error ? ": " : ""), (error ? error : ""));
+        ctx = nullptr;
+    }
+    if (ctx != nullptr) {
+        const sd_status_t prep_status = sd_ctx_prepare(ctx);
+        if (prep_status != SD_STATUS_OK) {
+            const char* error = sd_get_last_error();
+            printf("KCPP SD: sd_ctx_prepare failed (status %d)%s%s\n",
+                (int)prep_status, (error ? ": " : ""), (error ? error : ""));
+            sd_ctx_free(ctx);
+            ctx = nullptr;
+        }
     }
     sd_opt_free(opt); // the context retains its own configuration
     return ctx;
@@ -2353,7 +2365,12 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
         return false;
     }
 
-    const auto& info = klp.info = get_model_info(new_params->sd_ctx);
+    auto info_opt = get_model_info(new_params->sd_ctx);
+    if (!info_opt) {
+        printf("\nError: Image generation failed to probe the model, aborting load!\nMake sure you have ALL files required (e.g. VAE, T5, Clip...) or baked into the model!\n");
+        return false;
+    }
+    const auto& info = klp.info = *info_opt;
 
     if (info.is_video_model)
     {
