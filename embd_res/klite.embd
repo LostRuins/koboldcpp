@@ -23692,11 +23692,11 @@ Current version indicated by LITEVER below.
 		}
 		if (localsettings.opmode == 3) //stop on selfname found
 		{
-			seqs = [get_my_multiplayer_chatname() + "\:",("\n" + get_my_multiplayer_chatname() + " ")];
+			// Speaker names only end a reply when they start a new line.
+			seqs = ["\n" + get_my_multiplayer_chatname() + "\:"];
 			if(get_my_multiplayer_chatname()!=localsettings.chatname)
 			{
-				seqs.push(localsettings.chatname + "\:");
-				seqs.push("\n" + localsettings.chatname + " ");
+				seqs.push("\n" + localsettings.chatname + "\:");
 			}
 
 			//for multichat, everyone else becomes a stopper token
@@ -23705,7 +23705,7 @@ Current version indicated by LITEVER below.
 				coarr = coarr.filter(x => (x && x != ""));
 				coarr = coarr.map(x => x.trim());
 				for (let n = 0; n < coarr.length; ++n) {
-					seqs.push(coarr[n] + "\:");
+					seqs.push("\n" + coarr[n] + "\:");
 				}
 			}
 			else
@@ -23737,7 +23737,7 @@ Current version indicated by LITEVER below.
 			{
 				if(me!="")
 				{
-					seqs.push(me + "\:");
+					seqs.push("\n" + me + "\:");
 				}
 				//NOTE: we do not add our opponents name as a stop sequence
 				//the model just gets too confused and is likely to repeat the tag.
@@ -26067,10 +26067,8 @@ Current version indicated by LITEVER below.
 			{
 				gentxt = gentxt.substring(oppomatch.length);
 			}
-			let foundMyName = gentxt.indexOf(mychatname + "\:");
-			let foundMyName2 = gentxt.indexOf("\n" + mychatname + " ");
-			var foundAltYouName = new RegExp("\nYou [A-Z\"\'*] ", "gi");
-			var foundAltYouNameRes = gentxt.match(foundAltYouName);
+			let mynamestop = "\n" + mychatname + "\:";
+			let foundMyName = gentxt.startsWith(mychatname + "\:") ? 0 : gentxt.indexOf(mynamestop);
 			let splitresponse = [];
 
 			let prune_multiliners = function(input_arr)
@@ -26093,14 +26091,7 @@ Current version indicated by LITEVER below.
 
 			if (foundMyName != -1)
 			{
-				splitresponse = gentxt.split(mychatname + "\:");
-				splitresponse = prune_multiliners(splitresponse);
-			}
-			else if (foundMyName2 != -1 &&
-			(mychatname!="User" ||
-			(foundAltYouNameRes!=null && foundAltYouNameRes.length>0))) //added by henky request, trigger even without colon
-			{
-				splitresponse = gentxt.split("\n" + mychatname + " ");
+				splitresponse = [gentxt.substring(0, foundMyName)];
 				splitresponse = prune_multiliners(splitresponse);
 			}
 			else if (foundOppoNameWithNL > 0) //split by oppo name
@@ -26199,11 +26190,11 @@ Current version indicated by LITEVER below.
 					if(found == 0)
 					{
 						gentxt = gentxt.slice(st2.length);
-						found = gentxt.indexOf(st2);
 					}
+					found = gentxt.indexOf("\n" + st2);
 					if (found != -1) //if found, truncate to it
 					{
-						splitresponse = gentxt.split(st2);
+						splitresponse = gentxt.split("\n" + st2);
 						gentxt = splitresponse[0];
 					}
 				}
