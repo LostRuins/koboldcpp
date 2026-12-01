@@ -524,6 +524,24 @@ struct SDGenParams {
     LoraMap lora_map;
     std::vector<sd_lora_t> loras;
 
+    // Preview decoding knobs, for measuring the alternatives. They only
+    // apply when preview_on_demand is false (the old on-demand mode switches
+    // the callback configuration in the middle of the generation instead):
+    //   resize + encode on callback : step_callback clamps the frames and
+    //                                 builds the base64 in gendata.preview,
+    //                                 the consumer just copies it
+    //   resize on callback         : step_callback clamps the frames, the
+    //                                 consumer builds the base64
+    //   neither                    : step_callback only copies the frames,
+    //                                 the consumer clamps and encodes them
+    // preview_resize_on_callback is implied by preview_encode_on_callback
+    // (encoding needs the clamped frames). The frames persist in
+    // geninfo.preview_imgs between steps, so the callback doesn't allocate
+    // fresh buffers every step.
+    bool preview_on_demand = true;
+    bool preview_resize_on_callback = true;
+    bool preview_encode_on_callback = true;
+
     bool upscale = false;
     bool remove_limits = false;
 
@@ -612,8 +630,17 @@ struct {
     std::mutex mux;
     std::chrono::steady_clock::time_point start_time;
     int steps = 0;
+    bool preview_on_demand = true;
     bool preview_requested = false;
     bool preview_enabled = false;
+    // per-generation decoding knobs (see SDGenParams)
+    bool preview_resize_on_callback = false;
+    bool preview_encode_on_callback = false;
+    // persistent frame buffers, refreshed in place by step_callback (clamped
+    // when preview_resize_on_callback, full-size otherwise)
+    KcppImages preview_imgs;
+    // new denoised frames are waiting to be encoded into gendata.preview
+    bool preview_dirty = false;
     bool aborted = false;
     gendata_st gendata;
 } geninfo;
@@ -786,13 +813,16 @@ static void generation_progress_callback(const sd_generation_progress_t* progres
             if (total > 0) {
                 geninfo.steps = (int) total;
             }
-            if (completed != geninfo.gendata.step) {
+            if (completed != geninfo.gendata.step && geninfo.preview_on_demand) {
+                // only the on-demand mode clears the preview between steps;
+                // the fixed-callback modes keep the last frame (step_callback
+                // or the consumer refreshes it)
                 geninfo.gendata.preview = "";
             }
             geninfo.gendata.step = (int) completed;
             if (geninfo.gendata.status != 2) {
                 geninfo.gendata.status = 2;
-                if (!geninfo.preview_requested) {
+                if (geninfo.preview_on_demand && !geninfo.preview_requested) {
                     /* previews are only generated on demand */
                     set_preview_images(0);
                 }
@@ -2826,6 +2856,8 @@ void sdtype_abort_generation() {
         geninfo.aborted = true;
         geninfo.gendata.status = 0;
         geninfo.gendata.preview = "";
+        geninfo.preview_imgs.clear();
+        geninfo.preview_dirty = false;
         geninfo.preview_requested = false;
         geninfo.preview_enabled = false;
     }
@@ -2892,6 +2924,9 @@ static const GenBool gen_bool[] = {
     {"flip_mask",         nullptr,                               &SDGenParams::img_flip_mask},
     {"upscale",           nullptr,                               &SDGenParams::upscale},
     {"remove_limits",     nullptr,                               &SDGenParams::remove_limits},
+    {"preview_on_demand", nullptr,                               &SDGenParams::preview_on_demand},
+    {"preview_resize_on_callback", nullptr,                      &SDGenParams::preview_resize_on_callback},
+    {"preview_encode_on_callback", nullptr,                      &SDGenParams::preview_encode_on_callback},
 };
 static const GenVecStr gen_vec_str[] = {
     {"ref_audios",        nullptr,                               &SDGenParams::vid_ref_audios},
@@ -3338,6 +3373,8 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 std::lock_guard<std::mutex> lock(geninfo.mux);
                 geninfo.gendata.status = 0;
                 geninfo.gendata.preview = "";
+                geninfo.preview_imgs.clear();
+                geninfo.preview_dirty = false;
                 geninfo.preview_requested = false;
                 geninfo.preview_enabled = false;
                 geninfo.aborted = false;
@@ -3418,12 +3455,26 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         std::lock_guard<std::mutex> lock(geninfo.mux);
         geninfo.start_time = std::chrono::steady_clock::now();
         geninfo.steps = gp.sample_steps;
+        geninfo.preview_on_demand = gp.preview_on_demand;
+        geninfo.preview_resize_on_callback = gp.preview_resize_on_callback;
+        geninfo.preview_encode_on_callback = gp.preview_encode_on_callback;
+        geninfo.preview_imgs.clear();
+        geninfo.preview_dirty = false;
         geninfo.preview_requested = false;
         geninfo.preview_enabled = false;
         geninfo.aborted = false;
         geninfo.gendata = {};
         geninfo.gendata.status = 1;
-        set_preview_images(1);
+        if (geninfo.preview_on_demand) {
+            // the old mode always clamps and encodes in the callback; the
+            // decoding knobs only select among the fixed-callback modes
+            geninfo.preview_resize_on_callback = true;
+            geninfo.preview_encode_on_callback = true;
+            set_preview_images(1);
+        } else {
+            geninfo.preview_enabled = true;
+            set_preview_images(2);
+        }
     }
 
     sd_ctx_t* sd_ctx = sd_params->sd_ctx; // protected by no_concurrency mutex
@@ -3819,6 +3870,31 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     return sd_generation.outputs(1);
 }
 
+static constexpr uint32_t preview_max_dimension = 128;
+
+// base64 form of the preview frames: a PNG for a single frame, an animated GIF
+// for several; empty on failure. Frames are clamped to preview_max_dimension
+// (fit() is a no-op for frames that already fit).
+static std::string encode_preview_frames(const KcppImages& images)
+{
+    if (images.empty()) {
+        return "";
+    }
+    if (images.size() == 1) {
+        const KcppImage frame = images.at(0).fit(preview_max_dimension);
+        return frame.valid() ? frame.png_base64() : "";
+    }
+    KcppImages clamped;
+    for (size_t i = 0; i < images.size(); ++i) {
+        const KcppImage frame = images.at(i).fit(preview_max_dimension);
+        if (!frame.valid()) {
+            return "";
+        }
+        clamped.push_back(frame);
+    }
+    return clamped.gif_base64(16);
+}
+
 static void step_callback(int step, int frame_count, const sd_tensor_t* const* frames, bool is_noisy, void* data)
 {
     step = step < 0 ? -step : step;
@@ -3832,11 +3908,13 @@ static void step_callback(int step, int frame_count, const sd_tensor_t* const* f
     {
         if (geninfo.gendata.status <= 1) {
             geninfo.gendata.status = 2;
-            if (geninfo.preview_requested && !geninfo.preview_enabled) {
-                geninfo.preview_enabled = true;
-                set_preview_images(2);
-            } else {
-                set_preview_images(0);
+            if (geninfo.preview_on_demand) {
+                if (geninfo.preview_requested && !geninfo.preview_enabled) {
+                    geninfo.preview_enabled = true;
+                    set_preview_images(2);
+                } else {
+                    set_preview_images(0);
+                }
             }
         }
         geninfo.gendata.step = is_noisy ? 0 : step;
@@ -3848,24 +3926,29 @@ static void step_callback(int step, int frame_count, const sd_tensor_t* const* f
         return;
     }
 
-    std::string preview;
     if (frames != nullptr && frame_count > 0) {
-        constexpr uint32_t preview_max_dimension = 128;
-        const KcppImages preview_images =
-            KcppImages::from_tensors(frames, frame_count, preview_max_dimension);
-        if (!preview_images.empty()) {
-            if (frame_count == 1) {
-                preview = preview_images.at(0).png_base64();
-            } else {
-                preview = preview_images.gif_base64(16);
+        if (geninfo.preview_encode_on_callback) {
+            // clamp and encode here; the consumer just copies gendata.preview
+            KcppImages::from_tensors(geninfo.preview_imgs, frames, frame_count,
+                                     preview_max_dimension);
+            if (!geninfo.preview_imgs.empty()) {
+                geninfo.gendata.preview =
+                    encode_preview_frames(geninfo.preview_imgs);
             }
+            geninfo.preview_dirty = false;
+        } else {
+            // persist the frames; the consumer encodes them (clamping first
+            // unless that was already done here)
+            KcppImages::from_tensors(geninfo.preview_imgs, frames, frame_count,
+                                     geninfo.preview_resize_on_callback
+                                         ? preview_max_dimension : 0);
+            geninfo.preview_dirty = !geninfo.preview_imgs.empty();
         }
     }
 
     {
         geninfo.gendata.step = step;
         geninfo.gendata.step_time = step_time;
-        geninfo.gendata.preview = preview;
     }
 }
 
@@ -3990,6 +4073,16 @@ sd_info_outputs sdtype_get_ongoing_generation_info()
         std::lock_guard<std::mutex> lock(geninfo.mux);
         gendata = geninfo.gendata;
         steps = geninfo.steps;
+        if (!geninfo.preview_encode_on_callback && geninfo.preview_dirty) {
+            // step_callback only persisted the frames; build the base64 here,
+            // while holding the lock, so the frames aren't duplicated outside
+            // it (this typically overlaps with the next generation step, which
+            // takes far longer than the encoding)
+            geninfo.gendata.preview =
+                encode_preview_frames(geninfo.preview_imgs);
+            gendata.preview = geninfo.gendata.preview;
+            geninfo.preview_dirty = false;
+        }
         if (gendata.status != 0) {
             elapsed_time = get_time_delta(geninfo.start_time);
         }
