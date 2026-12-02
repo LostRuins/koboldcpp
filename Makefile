@@ -1174,8 +1174,12 @@ koboldcpp_default_backend: $(KOBOLDCPP_DEFAULT_VARIANT_OBJS)
 	$(DLLTOOL) -d $(KCPP_BACKEND_DEF) -D $(KCPP_BACKEND_ROUTE_DLL) -l $(KCPP_BACKEND_IMPORT_LIB)
 	rm -f $(KCPP_BACKEND_DEF)
 
+# Share the Audio.cpp path prefix across its object arguments. With -l: the
+# linker looks for the exact object filename under its -L search paths.
+KCPP_COMMON_LINK_INPUTS = $(patsubst otherarch/audiocpp/upstream/%,-l:%,$(KOBOLDCPP_HIGHLEVEL_OBJS))
+
 koboldcpp_common: koboldcpp_default_backend $(KOBOLDCPP_HIGHLEVEL_OBJS)
-	$(CXX) $(CXXFLAGS) $(KOBOLDCPP_HIGHLEVEL_OBJS) $(KCPP_BACKEND_IMPORT_LIB) -shared -o koboldcpp_common.dll $(LDFLAGS)
+	$(CXX) -Lotherarch/audiocpp/upstream $(CXXFLAGS) $(KCPP_COMMON_LINK_INPUTS) $(KCPP_BACKEND_IMPORT_LIB) -shared -o koboldcpp_common.dll $(LDFLAGS)
 
 KCPP_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ -shared $(KCPP_VARIANT_EXPORT_FLAGS) -o $@.dll $(LDFLAGS)
 KCPP_VULKAN_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ $(KCPP_VULKAN_SHADER_LINK) $(VULKAN_LIB) -shared $(KCPP_VARIANT_EXPORT_FLAGS) -o $@.dll $(LDFLAGS)
