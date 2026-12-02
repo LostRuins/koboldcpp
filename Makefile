@@ -962,7 +962,7 @@ else
 install: default
 	$(INSTALL) -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/koboldcpp/embd_res" "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_adapters" "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_src"
 	$(INSTALL) -m 755 koboldcpp.py "$(DESTDIR)$(PREFIX)/share/koboldcpp/koboldcpp.py"
-	$(INSTALL) -m 644 kcpp_agent.py "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_agent.py"
+	$(INSTALL) -m 755 kcpp_agent.py "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_agent.py"
 	$(INSTALL) -m 644 kcpp_src/json_to_gbnf.py "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_src/json_to_gbnf.py"
 	$(INSTALL) -m 644 embd_res/* "$(DESTDIR)$(PREFIX)/share/koboldcpp/embd_res/"
 	$(INSTALL) -m 644 kcpp_adapters/* "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_adapters/"
@@ -974,6 +974,7 @@ install: default
 		if [ -f "$$lib" ]; then $(INSTALL) -m 755 "$$lib" "$(DESTDIR)$(PREFIX)/share/koboldcpp/$$lib" || exit 1; fi; \
 	done
 	ln -sf ../share/koboldcpp/koboldcpp.py "$(DESTDIR)$(PREFIX)/bin/koboldcpp"
+	ln -sf ../share/koboldcpp/kcpp_agent.py "$(DESTDIR)$(PREFIX)/bin/kcpp_agent"
 endif
 
 # useful tools
