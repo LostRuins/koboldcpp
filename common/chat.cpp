@@ -36,6 +36,7 @@
 #include "parsers/ministral3.cpp"
 #include "parsers/muse-glimmer.cpp"
 #include "parsers/muse-spark.cpp"
+#include "parsers/olala.cpp"
 #include "parsers/qwen3-coder.cpp"
 #include "parsers/translate-gemma.cpp"
 
@@ -1460,6 +1461,12 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const 
     if (src.find("<atem:function_calls>") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
         LOG_DBG("Using specialized template: Muse Glimmer\n");
         return common_chat_params_init_muse_glimmer;
+    }
+
+    // Olala: <|channel_start|>{analysis,final,tools}<|content|>...<|channel_end|>, XML tool calls with JSON arguments
+    if (src.find("<|channel_start|>") != std::string::npos && src.find("<toolcalls>") != std::string::npos) {
+        LOG_DBG("Using specialized template: Olala\n");
+        return common_chat_params_init_olala;
     }
 
     // Functionary v3.2 - uses recipient-based format with >>>recipient\n{content}
