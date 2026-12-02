@@ -494,7 +494,7 @@ struct SDGenParams {
     int sample_steps         = 20;
     int shifted_timestep     = 0;
     float eta                = -1.0f;
-    int64_t seed             = 42;
+    int64_t seed             = -1;
     sample_method_t sample_method = sample_method_t::SAMPLE_METHOD_COUNT;
     scheduler_t scheduler         = scheduler_t::SCHEDULER_COUNT;
     std::vector<float> custom_sigmas;
@@ -3374,6 +3374,15 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     gp.is_passthrough = (gp.sample_steps<=1 && gp.strength<=0 && gp.is_img2img && gp.vid_req_frames<=1 && gp.img_extra_images.size()==0);
     if (gp.is_passthrough && !gp.vid_start_frame.valid() && !gp.img_init_image.valid()) {
         return "KCPP SD: load image from memory failed!";
+    }
+
+    if (!sd_check_key(present, "seed") || gp.seed < 0) {
+        // resolve the seed in a similar way to sd.cpp, but truncate it to make
+        // it easier to reproduce on clients (e.g. Javascript)
+        // this is just for resilience: Python does something similar already
+        std::random_device entropy;
+        gp.seed = int64_t(entropy() & ((1 << 30) - 1));
+        sd_track_key(present, "seed");
     }
 
     return {};
