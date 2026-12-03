@@ -3939,6 +3939,15 @@ def detokenize_ids(tokids,addspecial):
             detokstr = ctypes.string_at(detok).decode("UTF-8","ignore")
     return detokstr
 
+def normalize_completions_prompt(prompt):
+    """/v1/completions accepts a string, a list of strings, a list of token ids or a list of those lists.
+    Only the single-prompt forms can be answered by one generation, so other shapes are returned unchanged."""
+    if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], (str, list)):
+        prompt = prompt[0]
+    if isinstance(prompt, list) and prompt and all(isinstance(tok, int) and not isinstance(tok, bool) for tok in prompt):
+        return detokenize_ids(prompt, True)
+    return prompt
+
 def _websearch_url(url):
     """Validate a public HTTP(S) target and preserve existing URL escapes."""
     import ipaddress
@@ -5519,6 +5528,8 @@ ws ::= | " " | "\n" [ \t]{0,20}
         assistant_message_gen = adapter_obj.get("assistant_gen", assistant_message_start)
 
     elif api_format==3 or api_format==4 or api_format==7:
+        if api_format==3 and 'prompt' in genparams:
+            genparams['prompt'] = normalize_completions_prompt(genparams['prompt'])
         default_adapter = {} if chatcompl_adapter is None else chatcompl_adapter
         adapter_obj = genparams.get('adapter', default_adapter)
         default_max_tok = (genparams.get("max_length", args.defaultgenamt) if (api_format==4 or api_format==7) else args.defaultgenamt)
