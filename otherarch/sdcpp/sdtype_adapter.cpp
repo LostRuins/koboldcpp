@@ -495,8 +495,8 @@ struct SDGenParams {
     int shifted_timestep     = 0;
     float eta                = -1.0f;
     int64_t seed             = -1;
-    sample_method_t sample_method = sample_method_t::SAMPLE_METHOD_COUNT;
-    scheduler_t scheduler         = scheduler_t::SCHEDULER_COUNT;
+    std::string sample_method;
+    std::string scheduler;
     std::vector<float> custom_sigmas;
     std::string extra_sample_args;
     std::string ref_image_args;
@@ -2888,10 +2888,10 @@ void sdtype_abort_generation() {
 }
 
 // field-row binding for the sd_generate payload: one row per wire
-// parameter, binding the JSON key (in), the upstream sd_opt key (out;
-// nullptr = kcpp-only, never forwarded) and the IR member. The
-// decode loop walks the rows with one strict sdjson_get each. Explicit:
-// sample_method/scheduler (string -> enum), images (base64 decode), loras
+// parameter, binding the JSON key (in; nullptr = not decoded from the
+// payload), the upstream sd_opt key (out; nullptr = kcpp-only, never
+// forwarded) and the IR member. The decode loop walks the rows with one
+// strict sdjson_get each. Explicit: images (base64 decode), loras
 // the kcpp wire format spells the DIT cache mode "cache-dit"; the sdcpp
 // option value is "cache_dit"
 static std::string dec_cache_mode(const std::string& s) {
@@ -2912,6 +2912,8 @@ static const GenStr gen_str[] = {
     // in key             out key (sd_opt)                      IR member
     {"prompt",           "prompt",                              &SDGenParams::prompt},
     {"negative_prompt",  "negative_prompt",                     &SDGenParams::negative_prompt},
+    {"sample_method",    "sample.method",                       &SDGenParams::sample_method},
+    {"scheduler",        "sample.scheduler",                    &SDGenParams::scheduler},
     {"ref_image_args",   "ref_image_args",                      &SDGenParams::ref_image_args},
     {"extra_sample_args","sample.args",                         &SDGenParams::extra_sample_args},
     {"cache_mode",       "cache.mode",                          &SDGenParams::cache_mode, dec_cache_mode},
@@ -2967,6 +2969,8 @@ static constexpr char TRACK_CFG_SCALE[]      = "sample.guidance.txt_cfg";
 static constexpr char TRACK_SAMPLE_STEPS[]   = "sample.steps";
 static constexpr char TRACK_WIDTH[]          = "width";
 static constexpr char TRACK_HEIGHT[]         = "height";
+static constexpr char TRACK_SAMPLE_METHOD[]  = "sample.method";
+static constexpr char TRACK_SCHEDULER[]      = "sample.scheduler";
 
 // settle the shared table fields onto a generation option set: only members
 // present in the request are set (absent = library default); rows without an
@@ -3011,6 +3015,9 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
                                                       PromptImageRef& prompt_image_ref,
                                                       std::set<std::string>& present)
 {
+    const sample_method_t sample_method = str_to_sample_method(gp.sample_method.c_str());
+    const scheduler_t scheduler = str_to_scheduler(gp.scheduler.c_str());
+
     // ref_image_args: auto-resize prefix, forced edit mode when a preset is given
     if (gp.ref_image_args.find("preset") != std::string::npos) {
         gp.force_image_edit = true;
@@ -3385,6 +3392,19 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         sd_track_key(present, "seed");
     }
 
+    if (sample_method != sample_method_t::SAMPLE_METHOD_COUNT) {
+        gp.sample_method = sd_sample_method_name(sample_method);
+        sd_track_key(present, TRACK_SAMPLE_METHOD);
+    } else {
+        sd_drop_key(present, TRACK_SAMPLE_METHOD);
+    }
+    if (scheduler != scheduler_t::SCHEDULER_COUNT) {
+        gp.scheduler = sd_scheduler_name(scheduler);
+        sd_track_key(present, TRACK_SCHEDULER);
+    } else {
+        sd_drop_key(present, TRACK_SCHEDULER);
+    }
+
     return {};
 }
 
@@ -3451,13 +3471,6 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 if (sdjson_get_image(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
             for (const auto& f : gen_images)
                 if (sdjson_get_images(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
-
-            // sample_method / scheduler: JSON string -> enum on decode
-            std::string sample_method, scheduler;
-            sdjson_get(sample_method, "sample_method", payload, errors);
-            sdjson_get(scheduler, "scheduler", payload, errors);
-            gp.sample_method = str_to_sample_method(sample_method.c_str());
-            gp.scheduler = str_to_scheduler(scheduler.c_str());
 
             if (klp.lora_dynamic) {
                 sdjson_get_loras("loras", payload, errors, gp.lora_map);
@@ -3580,12 +3593,6 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             if (!gp.custom_sigmas.empty()) {
                 sd_opt_check("sample.sigmas", sd_opt_set_floats(opt, "sample.sigmas", gp.custom_sigmas.data(), gp.custom_sigmas.size()));
             }
-            if (gp.sample_method != sample_method_t::SAMPLE_METHOD_COUNT) {
-                sd_opt_check("sample.method", sd_opt_set_string(opt, "sample.method", sd_sample_method_name(gp.sample_method)));
-            }
-            if (gp.scheduler != scheduler_t::SCHEDULER_COUNT) {
-                sd_opt_check("sample.scheduler", sd_opt_set_string(opt, "sample.scheduler", sd_scheduler_name(gp.scheduler)));
-            }
             sd_opt_check("vae_tiling.enabled", sd_opt_set_bool(opt, "vae_tiling.enabled", gp.dotile));
             if (gp.vae_tile_size > 0) {
                 sd_opt_check("vae_tiling.tile_size_w", sd_opt_set_int(opt, "vae_tiling.tile_size_w", gp.vae_tile_size));
@@ -3692,12 +3699,6 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             }
             if (!gp.custom_sigmas.empty()) {
                 sd_opt_check("sample.sigmas", sd_opt_set_floats(opt, "sample.sigmas", gp.custom_sigmas.data(), gp.custom_sigmas.size()));
-            }
-            if (gp.sample_method != sample_method_t::SAMPLE_METHOD_COUNT) {
-                sd_opt_check("sample.method", sd_opt_set_string(opt, "sample.method", sd_sample_method_name(gp.sample_method)));
-            }
-            if (gp.scheduler != scheduler_t::SCHEDULER_COUNT) {
-                sd_opt_check("sample.scheduler", sd_opt_set_string(opt, "sample.scheduler", sd_scheduler_name(gp.scheduler)));
             }
             sd_opt_check("vae_tiling.enabled", sd_opt_set_bool(opt, "vae_tiling.enabled", gp.dotile));
             if (gp.vae_tile_size > 0) {
