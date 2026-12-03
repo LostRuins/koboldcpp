@@ -5410,7 +5410,7 @@ def apply_forced_sysprompt(genparams, api_format):
         messages = genparams.get("messages", [])
         if isinstance(messages, list):
             for message in messages:
-                if not isinstance(message, dict) or message.get("role") != "system":
+                if not isinstance(message, dict) or message.get("role") not in ("system", "developer"):
                     continue
                 content = message.get("content", "")
                 if isinstance(content, str):
@@ -5556,6 +5556,9 @@ ws ::= | " " | "\n" [ \t]{0,20}
                 genparams["using_openai_tools"] = False
             # translate openai chat completion messages format into one big string.
             messages_array = genparams.get('messages', [])
+            for message in messages_array:
+                if isinstance(message, dict) and message.get('role') == "developer": # OpenAI APIs document "developer" as the instruction role for newer models
+                    message['role'] = "system"
             messages_string = adapter_obj.get("chat_start", "")
             system_message_start = adapter_obj.get("system_start", "\n### Instruction:\n")
             system_message_end = adapter_obj.get("system_end", "")
