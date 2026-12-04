@@ -11,6 +11,7 @@
 #include <vector>
 #include <chrono>
 #include <locale>
+#include <climits>
 
 #include <nlohmann/json.hpp>
 #include <inttypes.h>
@@ -478,6 +479,26 @@ struct KcppLoadParams {
     bool photomaker_enabled = false;
 };
 
+// sentinel values for fields not present in the request; fields without a
+// sentinel are tracked by the present set
+static constexpr float SD_UNSET_F32   = -INFINITY;
+static constexpr int SD_UNSET_I32     = INT_MIN;
+static constexpr int64_t SD_UNSET_I64 = INT64_MIN;
+
+// uniform "is this field set" check, one overload per sentinel-tracked type
+static bool sd_field_is_set(float v)    { return v != SD_UNSET_F32; }
+static bool sd_field_is_set(int v)      { return v != SD_UNSET_I32; }
+static bool sd_field_is_set(int64_t v)  { return v != SD_UNSET_I64; }
+static bool sd_field_is_set(const std::string& v)  { return !v.empty(); }
+
+static void sd_field_reset(float& v)    { v = SD_UNSET_F32; }
+static void sd_field_reset(int& v)      { v = SD_UNSET_I32; }
+static void sd_field_reset(int64_t& v)  { v = SD_UNSET_I64; }
+
+// the field value if set, otherwise the given fallback
+template<typename T>
+static T sd_field_value_or(T value, T fallback) { return sd_field_is_set(value) ? value : fallback; }
+
 // local intermediate representation of a generation request: decoded from
 // sd_generation_inputs at the top of sdtype_generate, processed in place, then
 // settled into the sd_img_gen_opt_t / sd_vid_gen_opt_t option set before the call.
@@ -486,15 +507,16 @@ struct SDGenParams {
     std::string prompt;
     std::string negative_prompt;
 
-    // note sentinel values do not necessarily matter, since values are
-    // tracked by the present set
+    // absent fields keep their sentinel value (SD_UNSET_* for numerics,
+    // empty for strings), or a definite default when they are never
+    // settled to sdcpp
 
     // sampling
-    float cfg_scale          = 7.0f;
-    int sample_steps         = 20;
-    int shifted_timestep     = 0;
-    float eta                = -1.0f;
-    int64_t seed             = -1;
+    float cfg_scale          = SD_UNSET_F32;
+    int sample_steps         = SD_UNSET_I32;
+    int shifted_timestep     = SD_UNSET_I32;
+    float eta                = SD_UNSET_F32;
+    int64_t seed             = SD_UNSET_I64;
     std::string sample_method;
     std::string scheduler;
     std::vector<float> custom_sigmas;
@@ -502,22 +524,21 @@ struct SDGenParams {
     std::string ref_image_args;
 
     // model family-specific sampling parameters
-    float distilled_guidance; // hard to infer which models actually use this
-    float flow_shift;
-    int clip_skip;
+    float distilled_guidance = SD_UNSET_F32; // hard to infer which models actually use this
+    float flow_shift         = SD_UNSET_F32;
+    int clip_skip            = SD_UNSET_I32;
 
-    // size / img2img
-    int width  = 512;
-    int height = 512;
-    float strength = 0.75f;
+    int width  = SD_UNSET_I32;
+    int height = SD_UNSET_I32;
+    float strength = SD_UNSET_F32;
 
     // inference cache
     std::string cache_mode;
     std::string cache_options;
 
     // circular sampling
-    bool circular_x = false;
-    bool circular_y = false;
+    int circular_x = SD_UNSET_I32;
+    int circular_y = SD_UNSET_I32;
 
     // LoRAs merged from the model-load list and the request (dynamic mode);
     // loras[i].path points into lora_map, which must outlive loras
@@ -538,17 +559,15 @@ struct SDGenParams {
     // (encoding needs the clamped frames). The frames persist in
     // geninfo.preview_imgs between steps, so the callback doesn't allocate
     // fresh buffers every step.
-    bool preview_on_demand = true;
-    bool preview_resize_on_callback = true;
-    bool preview_encode_on_callback = true;
+    int preview_on_demand = 1;
+    int preview_resize_on_callback = 1;
+    int preview_encode_on_callback = 1;
 
-    bool upscale = false;
-    bool remove_limits = false;
+    int upscale = 0;
+    int remove_limits = 0;
 
     // state tracking
     bool force_image_edit = false;
-    int req_width  = 512;
-    int req_height = 512;
 
     // request kind and routing, settled by kcpp_resolve_generation_parameters
     // before the upstream sd_*_gen_params structs are built
@@ -564,16 +583,16 @@ struct SDGenParams {
     // place during processing; a null image means "not provided"
     KcppImage img_init_image;
     KcppImage img_mask;
-    bool img_flip_mask = false;
+    int img_flip_mask = 0;
     KcppImages img_extra_images;
 
     // video fields
     KcppImage vid_start_frame;
     KcppImage vid_end_frame;
     std::vector<std::string> vid_ref_audios;
-    int vid_req_frames  = 0;
-    int vid_output_type = 0;
-    int vid_fps         = 0;
+    int vid_req_frames  = SD_UNSET_I32;
+    int vid_output_type = SD_UNSET_I32;
+    int vid_fps         = SD_UNSET_I32;
 
     // media lists derived during processing
     KcppImages reference_imgs;
@@ -2034,13 +2053,6 @@ static void sd_track_key(std::set<std::string>& present, const char* key)
     }
 }
 
-static void sd_drop_key(std::set<std::string>& present, const char* key)
-{
-    if (key != nullptr) {
-        present.erase(key);
-    }
-}
-
 static bool sd_check_key(const std::set<std::string>& present, const char* key)
 {
     return key != nullptr && present.count(key) != 0;
@@ -2903,7 +2915,7 @@ struct GenStr   { const char* in; const char* out; std::string              SDGe
 struct GenF32   { const char* in; const char* out; float                    SDGenParams::* p; };
 struct GenI32   { const char* in; const char* out; int                      SDGenParams::* p; };
 struct GenI64   { const char* in; const char* out; int64_t                  SDGenParams::* p; };
-struct GenBool  { const char* in; const char* out; bool                     SDGenParams::* p; };
+struct GenBool  { const char* in; const char* out; int                      SDGenParams::* p; };
 struct GenVecStr{ const char* in; const char* out; std::vector<std::string> SDGenParams::* p; };
 struct GenImage { const char* in; const char* out; KcppImage                SDGenParams::* p; };
 struct GenImages{ const char* in; const char* out; KcppImages               SDGenParams::* p; };
@@ -2933,7 +2945,7 @@ static const GenI32 gen_i32[] = {
     {"shifted_timestep",  "sample.shifted_timestep",             &SDGenParams::shifted_timestep},
     {"clip_skip",         "clip_skip",                           &SDGenParams::clip_skip},
     {"vid_req_frames",    nullptr,                               &SDGenParams::vid_req_frames},
-    {"video_output_type",nullptr,                               &SDGenParams::vid_output_type},
+    {"video_output_type", nullptr,                               &SDGenParams::vid_output_type},
     {"vid_fps",           nullptr,                               &SDGenParams::vid_fps},
 };
 static const GenI64 gen_i64[] = {
@@ -2962,44 +2974,33 @@ static const GenImages gen_images[] = {
     {"extra_images",     nullptr,                               &SDGenParams::img_extra_images},
 };
 
-// tracking keys of the rows rewritten/settled outside the table loops
-// (must match the `out` key of the row)
-static constexpr char TRACK_REF_IMAGE_ARGS[] = "ref_image_args";
-static constexpr char TRACK_CFG_SCALE[]      = "sample.guidance.txt_cfg";
-static constexpr char TRACK_SAMPLE_STEPS[]   = "sample.steps";
-static constexpr char TRACK_WIDTH[]          = "width";
-static constexpr char TRACK_HEIGHT[]         = "height";
-static constexpr char TRACK_SAMPLE_METHOD[]  = "sample.method";
-static constexpr char TRACK_SCHEDULER[]      = "sample.scheduler";
-
-// settle the shared table fields onto a generation option set: only members
-// present in the request are set (absent = library default); rows without an
-// sd_opt key (kcpp-only) are skipped
-static void settle_gen_tables(sd_opt_t* opt, const SDGenParams& gp, const std::set<std::string>& present)
+// settle the shared table fields onto a generation option set: only set
+// fields are forwarded, leaving the others as the library default
+static void settle_gen_tables(sd_opt_t* opt, const SDGenParams& gp)
 {
     for (const auto& f : gen_str) {
-        if (sd_check_key(present, f.out)) {
+        if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
             sd_opt_check(f.out, sd_opt_set_string(opt, f.out, (gp.*f.p).c_str()));
         }
     }
     for (const auto& f : gen_f32) {
-        if (sd_check_key(present, f.out)) {
+        if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
             sd_opt_check(f.out, sd_opt_set_float(opt, f.out, gp.*f.p));
         }
     }
     for (const auto& f : gen_i32) {
-        if (sd_check_key(present, f.out)) {
+        if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
             sd_opt_check(f.out, sd_opt_set_int(opt, f.out, gp.*f.p));
         }
     }
     for (const auto& f : gen_i64) {
-        if (sd_check_key(present, f.out)) {
+        if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
             sd_opt_check(f.out, sd_opt_set_int(opt, f.out, gp.*f.p));
         }
     }
     for (const auto& f : gen_bool) {
-        if (sd_check_key(present, f.out)) {
-            sd_opt_check(f.out, sd_opt_set_bool(opt, f.out, gp.*f.p));
+        if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
+            sd_opt_check(f.out, sd_opt_set_bool(opt, f.out, (gp.*f.p) != 0));
         }
     }
 }
@@ -3012,11 +3013,71 @@ static void settle_gen_tables(sd_opt_t* opt, const SDGenParams& gp, const std::s
 // upstream structs (the API transition tracks them as a set of defined keys).
 // Returns an empty string on success, otherwise the user-visible error.
 static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const KcppLoadParams& klp,
-                                                      PromptImageRef& prompt_image_ref,
-                                                      std::set<std::string>& present)
+                                                      PromptImageRef& prompt_image_ref)
 {
+    const auto& info = klp.info;
+
     const sample_method_t sample_method = str_to_sample_method(gp.sample_method.c_str());
     const scheduler_t scheduler = str_to_scheduler(gp.scheduler.c_str());
+
+    gp.cfg_scale = sd_field_value_or(gp.cfg_scale, 7.0f);
+    gp.sample_steps = sd_field_value_or(gp.sample_steps, 20);
+
+    if (!gp.remove_limits && info.is_flux1)
+    {
+        if (gp.cfg_scale != 1.0f) {
+            if (!sd_is_quiet && sddebugmode) {
+                printf("Flux: clamping CFG Scale to 1\n");
+            }
+            gp.cfg_scale = 1.0f;
+        }
+    }
+
+    if(!gp.remove_limits && info.is_zimage)
+    {
+        if (gp.cfg_scale > 4.0f)
+        {
+            if (!sd_is_quiet && sddebugmode) {
+                printf("Z-Image: clamping CFG Scale to 4.0 to preserve quality\n");
+            }
+            gp.cfg_scale = 4.0f;
+        }
+    }
+
+    if(info.is_sdxs)
+    {
+        if(gp.cfg_scale != 1.0f || gp.sample_steps > 1)
+        {
+            if (!sd_is_quiet && sddebugmode) {
+                printf("SDXS: clamping steps and cfg to 1\n");
+            }
+            gp.cfg_scale = 1.0f;
+            gp.sample_steps = 1;
+        }
+        // A custom sigma list determines the real sampler iteration count and
+        // would otherwise bypass the SDXS one-step restriction above. A
+        // two-value list already represents one step and remains valid.
+        if (gp.custom_sigmas.size() > 2) {
+            if (!sd_is_quiet && sddebugmode) {
+                printf("SDXS: ignoring custom sigma schedule with more than 1 step\n");
+            }
+            gp.custom_sigmas.clear();
+        }
+    }
+
+    // drop parameters that are known to have no effect on this model
+    if (!info.is_dit) {
+        sd_field_reset(gp.flow_shift);
+    }
+    if (!info.has_clip_skip) {
+        sd_field_reset(gp.clip_skip);
+    }
+    if (!info.is_sdxl) {
+        // note this is currently broken anyway :-(
+        sd_field_reset(gp.shifted_timestep);
+    }
+
+    gp.loras = gp.lora_map.get_lora_specs();
 
     // ref_image_args: auto-resize prefix, forced edit mode when a preset is given
     if (gp.ref_image_args.find("preset") != std::string::npos) {
@@ -3026,18 +3087,9 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         }
     }
     gp.ref_image_args = "resize_before_vae=on" + ((gp.ref_image_args.empty() ? "" : ",") + gp.ref_image_args);
-    // always rewritten: settle it even when the request gave no value
-    present.insert(TRACK_REF_IMAGE_ARGS);
 
-    gp.loras = gp.lora_map.get_lora_specs();
-
-    gp.req_width = gp.width;
-    gp.req_height = gp.height;
-
-    const auto& info = klp.info;
     gp.is_vidgen = info.is_video_model;
     const bool supports_reference_images = (gp.is_vidgen || info.supports_ref_image || info.is_kontext || klp.photomaker_enabled);
-    const bool remove_limits = gp.remove_limits;
 
     // <image:N>/<image:+N> prompt tags reference gp.img_extra_images by position
     // and route the images to the VLM conditioner; images will be removed from
@@ -3068,65 +3120,6 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
 
     gp.is_img2img = gp.img_init_image.valid();
 
-    if (!remove_limits && info.is_flux1)
-    {
-        if (gp.cfg_scale != 1.0f) {
-            // clamp cfg scale
-            if (!sd_is_quiet && sddebugmode) {
-                printf("Flux: clamping CFG Scale to 1\n");
-            }
-            gp.cfg_scale = 1.0f;
-            present.insert(TRACK_CFG_SCALE);
-        }
-    }
-
-    if(!remove_limits && info.is_zimage)
-    {
-        if(gp.cfg_scale > 4.0f)
-        {
-            if (!sd_is_quiet && sddebugmode) {
-                printf("Z-Image: clamping CFG Scale to 4.0 to preserve quality\n");
-            }
-            gp.cfg_scale = 4.0f;
-            present.insert(TRACK_CFG_SCALE);
-        }
-    }
-
-    if(info.is_sdxs)
-    {
-        if(gp.cfg_scale > 1.0f || gp.sample_steps > 1)
-        {
-            if (!sd_is_quiet && sddebugmode) {
-                printf("SDXS: clamping steps and cfg to 1\n");
-            }
-            gp.cfg_scale = 1.0f;
-            gp.sample_steps = 1;
-            present.insert(TRACK_CFG_SCALE);
-            present.insert(TRACK_SAMPLE_STEPS);
-        }
-        // A custom sigma list determines the real sampler iteration count and
-        // would otherwise bypass the SDXS one-step restriction above. A
-        // two-value list already represents one step and remains valid.
-        if (gp.custom_sigmas.size() > 2) {
-            if (!sd_is_quiet && sddebugmode) {
-                printf("SDXS: ignoring custom sigma schedule with more than 1 step\n");
-            }
-            gp.custom_sigmas.clear();
-        }
-    }
-
-    // drop parameters that are known to have no effect on this model
-    if (!info.is_dit) {
-        sd_drop_key(present, "sample.flow_shift");
-    }
-    if (!info.has_clip_skip) {
-        sd_drop_key(present, "clip_skip");
-    }
-    if (!info.is_sdxl) {
-        // note this is currently broken anyway :-(
-        sd_drop_key(present, "sample.shifted_timestep");
-    }
-
     bool redirect_single_reference_to_img2img = (
             // we are not doing img2img already
             !gp.is_img2img
@@ -3153,6 +3146,9 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         std::swap(gp.vid_start_frame, gp.img_init_image);
     }
 
+    gp.width  = sd_field_value_or(gp.width, 512);
+    gp.height = sd_field_value_or(gp.height, 512);
+
     // limit by image side
     int img_hard_limit = 8192; // "large enough", just to simplify the code
     if (klp.img_hard_limit > 0) {
@@ -3174,12 +3170,14 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     // unet is limited to multiples of 64; dit models vary
     int spatial_multiple = info.spatial_multiple;
 
-    sd_fix_resolution(gp.width, gp.height, img_hard_limit, img_soft_limit, spatial_multiple);
-    if (gp.req_width != gp.width || gp.req_height != gp.height) {
-        printf("\nKCPP SD: Requested dimensions %dx%d changed to %dx%d\n",
-            gp.req_width, gp.req_height, gp.width, gp.height);
-        present.insert(TRACK_WIDTH);
-        present.insert(TRACK_HEIGHT);
+    {
+        int req_width  = gp.width;
+        int req_height = gp.height;
+        sd_fix_resolution(gp.width, gp.height, img_hard_limit, img_soft_limit, spatial_multiple);
+        if (req_width != gp.width || req_height != gp.height) {
+            printf("\nKCPP SD: Requested dimensions %dx%d changed to %dx%d\n",
+                    req_width, req_height, gp.width, gp.height);
+        }
     }
 
     // trigger tiling by image area, the memory used for the VAE buffer is 6656 bytes per image pixel, default 768x768
@@ -3377,32 +3375,40 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         }
     }
 
+    // video request fields settle to their defaults when absent
+    gp.vid_req_frames  = sd_field_value_or(gp.vid_req_frames, 0);
+    gp.vid_output_type = sd_field_value_or(gp.vid_output_type, 0);
+    gp.vid_fps         = sd_field_value_or(gp.vid_fps, 0);
+
     // a passthrough request returns the input image instead of generating
-    gp.is_passthrough = (gp.sample_steps<=1 && gp.strength<=0 && gp.is_img2img && gp.vid_req_frames<=1 && gp.img_extra_images.size()==0);
+    gp.is_passthrough = (gp.sample_steps<=1 && (sd_field_value_or(gp.strength, 0.f) <=0)
+            && gp.is_img2img && gp.vid_req_frames<=1 && gp.img_extra_images.size()==0);
     if (gp.is_passthrough && !gp.vid_start_frame.valid() && !gp.img_init_image.valid()) {
         return "KCPP SD: load image from memory failed!";
     }
 
-    if (!sd_check_key(present, "seed") || gp.seed < 0) {
+    // strength is used for image-to-image and for video
+    if (gp.is_img2img || gp.is_vidgen) {
+        gp.strength = std::clamp(sd_field_value_or(gp.strength, 0.75f), 0.0f, 1.0f);
+    } else {
+        sd_field_reset(gp.strength);
+    }
+
+    if (!sd_field_is_set(gp.seed) || gp.seed < 0) {
         // resolve the seed in a similar way to sd.cpp, but truncate it to make
         // it easier to reproduce on clients (e.g. Javascript)
         // this is just for resilience: Python does something similar already
         std::random_device entropy;
         gp.seed = int64_t(entropy() & ((1 << 30) - 1));
-        sd_track_key(present, "seed");
     }
 
+    // resolved names; the fields stay empty (library default) when the
+    // request value was absent or unknown
     if (sample_method != sample_method_t::SAMPLE_METHOD_COUNT) {
         gp.sample_method = sd_sample_method_name(sample_method);
-        sd_track_key(present, TRACK_SAMPLE_METHOD);
-    } else {
-        sd_drop_key(present, TRACK_SAMPLE_METHOD);
     }
     if (scheduler != scheduler_t::SCHEDULER_COUNT) {
         gp.scheduler = sd_scheduler_name(scheduler);
-        sd_track_key(present, TRACK_SCHEDULER);
-    } else {
-        sd_drop_key(present, TRACK_SCHEDULER);
     }
 
     return {};
@@ -3442,9 +3448,6 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     SDGenParams gp;
     gp.lora_map = klp.lora_map;
 
-    // tracking keys of the fields present in the request payload: the settle
-    // forwards only these (absent = library default)
-    std::set<std::string> present;
     {
         SdErrors errors;
         nlohmann::json payload = sdjson_parse_payload(inputs.params_json, errors);
@@ -3454,23 +3457,24 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 std::string s;
                 if (sdjson_get(s, f.in, payload, errors)) {
                     gp.*f.p = f.dec ? f.dec(s) : s;
-                    sd_track_key(present, f.out);
                 }
             }
             for (const auto& f : gen_f32)
-                if (sdjson_get(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
+                sdjson_get(gp.*f.p, f.in, payload, errors);
             for (const auto& f : gen_i32)
-                if (sdjson_get(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
+                sdjson_get(gp.*f.p, f.in, payload, errors);
             for (const auto& f : gen_i64)
-                if (sdjson_get(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
-            for (const auto& f : gen_bool)
-                if (sdjson_get(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
+                sdjson_get(gp.*f.p, f.in, payload, errors);
+            for (const auto& f : gen_bool) {
+                bool b;
+                if (sdjson_get(b, f.in, payload, errors)) gp.*f.p = b ? 1 : 0;
+            }
             for (const auto& f : gen_vec_str)
-                if (sdjson_get(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
+                sdjson_get(gp.*f.p, f.in, payload, errors);
             for (const auto& f : gen_image)
-                if (sdjson_get_image(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
+                sdjson_get_image(gp.*f.p, f.in, payload, errors);
             for (const auto& f : gen_images)
-                if (sdjson_get_images(gp.*f.p, f.in, payload, errors)) sd_track_key(present, f.out);
+                sdjson_get_images(gp.*f.p, f.in, payload, errors);
 
             if (klp.lora_dynamic) {
                 sdjson_get_loras("loras", payload, errors, gp.lora_map);
@@ -3495,7 +3499,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     {
         std::lock_guard<std::mutex> lock(geninfo.mux);
         geninfo.start_time = std::chrono::steady_clock::now();
-        geninfo.steps = gp.sample_steps;
+        geninfo.steps = sd_field_value_or(gp.sample_steps, 20);
         geninfo.preview_on_demand = gp.preview_on_demand;
         geninfo.preview_resize_on_callback = gp.preview_resize_on_callback;
         geninfo.preview_encode_on_callback = gp.preview_encode_on_callback;
@@ -3521,14 +3525,9 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     sd_ctx_t* sd_ctx = sd_params->sd_ctx; // protected by no_concurrency mutex
 
     PromptImageRef prompt_image_ref;
-    std::string resolve_error = kcpp_resolve_generation_parameters(gp, klp, prompt_image_ref, present);
+    std::string resolve_error = kcpp_resolve_generation_parameters(gp, klp, prompt_image_ref);
     if (!resolve_error.empty()) {
         return sd_generation.error(resolve_error.c_str());
-    }
-    // strength applies to image-to-image and to every video request; a txt2img
-    // request leaves it at the library default (as the per-kind settle gates did)
-    if (!gp.is_img2img && !gp.is_vidgen) {
-        sd_drop_key(present, "strength");
     }
 
     struct CleanupImageCallbackOnExit {
@@ -3579,11 +3578,11 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         fflush(stdout);
 
         // settle the resolved parameters into the video generation options;
-        // only request-present fields are set (absent = library default)
+        // only set fields are forwarded (absent = library default)
         sd_result_t* vid_result = nullptr;
         {
             auto* opt = sd_vid_gen_opt_create();
-            settle_gen_tables(opt, gp, present);
+            settle_gen_tables(opt, gp);
             if (gp.vid_req_frames > 0) {
                 sd_opt_check("video_frames", sd_opt_set_int(opt, "video_frames", gp.vid_req_frames));
             }
@@ -3686,11 +3685,11 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         fflush(stdout);
 
         // settle the resolved parameters into the image generation options;
-        // only request-present fields are set (absent = library default)
+        // only set fields are forwarded (absent = library default)
         sd_result_t* img_result = nullptr;
         {
             auto* opt = sd_img_gen_opt_create();
-            settle_gen_tables(opt, gp, present);
+            settle_gen_tables(opt, gp);
             if (gp.is_img2img) {
                 // the input and mask were fitted (and the mask completed/flipped)
                 // while resolving the parameters
@@ -3744,11 +3743,11 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
     for (auto& info : jsonresults) {
         if (info.is_null())
             continue;
-        if (sd_check_key(present, "sample.guidance.distilled_guidance"))
+        if (sd_field_is_set(gp.distilled_guidance))
             info["distilled_guidance"] = round_for_info(gp.distilled_guidance);
-        if (sd_check_key(present, "sample.shifted_timestep"))
+        if (sd_field_is_set(gp.shifted_timestep))
             info["shifted_timestep"] = gp.shifted_timestep;
-        if (sd_check_key(present, "sample.flow_shift"))
+        if (sd_field_is_set(gp.flow_shift))
             info["flow_shift"] = round_for_info(gp.flow_shift);
     }
 
