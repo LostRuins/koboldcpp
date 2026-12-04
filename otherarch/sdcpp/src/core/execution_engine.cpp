@@ -14,6 +14,10 @@
 #include "core/tensor_ggml.hpp"
 #include "core/util.h"
 
+sd::weights::CapacityProvider& DeviceResidencyManager::capacity_provider() {
+    return *execution_engine();
+}
+
 std::shared_ptr<sd::ExecutionEngine> DeviceResidencyManager::execution_engine() {
     if (execution_engine_ == nullptr) {
         execution_engine_ = std::make_shared<sd::ExecutionEngine>(this);
@@ -30,6 +34,7 @@ namespace sd {
         std::unordered_set<const ggml_tensor*> params_tensor_set_;
         ggml_status last_compute_status_ = GGML_STATUS_FAILED;
         Tensor<float> output_;
+        std::string device_memory_error_;
 
         using GraphCutPlan = ggml_graph_cut::Plan;
         ggml_tensor* canonical_param_tensor(ggml_tensor* tensor);
@@ -44,7 +49,7 @@ namespace sd {
         bool assign_graph_cut_layer_split_backends(ggml_cgraph* graph);
         ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr);
         std::vector<DeviceMemoryRequest> memory_requests(const std::vector<BackendBufferSize>& sizes, size_t pending_cache_bytes) const;
-        bool fits(const std::vector<DeviceMemoryRequest>& requests, const std::vector<ggml_tensor*>& params) const;
+        bool fits(const std::vector<DeviceMemoryRequest>& requests, const std::vector<ggml_tensor*>& params, DeviceMemoryCheck check) const;
         bool execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& on_before_compute);
         bool execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
         bool is_multi_device() const { return !session_.extra_backends_.empty(); }
@@ -73,9 +78,9 @@ namespace sd {
 
         ComputeResult run() {
             if (!execute_graph(task_.graph, task_.n_threads, task_.no_return, task_.read_outputs)) {
-                return {last_compute_status_, {}};
+                return {last_compute_status_, {}, std::move(device_memory_error_)};
             }
-            return {GGML_STATUS_SUCCESS, std::move(output_)};
+            return {GGML_STATUS_SUCCESS, std::move(output_), {}};
         }
     };
 
@@ -352,6 +357,13 @@ namespace sd {
         }
 
         sd::GraphCutLayerSplitAssignment assignment;
+        auto backend_limits = session_.backend_limits_;
+        backend_limits.resize(split_backends.size(), session_.max_backend_bytes_);
+        for (size_t i = 0; i < split_backends.size(); ++i) {
+            const auto context_limit = manager->context_vram_limit(split_backends[i]);
+            if (context_limit > 0)
+                backend_limits[i] = backend_limits[i] > 0 ? std::min(backend_limits[i], context_limit) : context_limit;
+        }
         auto canonicalize_param = [this](ggml_tensor* tensor) {
             return canonical_param_tensor(tensor);
         };
@@ -359,7 +371,7 @@ namespace sd {
                                                  gf,
                                                  plan,
                                                  split_backends,
-                                                 session_.backend_limits_,
+                                                 backend_limits,
                                                  session_.max_backend_bytes_,
                                                  session_.weight_assignments_,
                                                  canonicalize_param,
@@ -399,7 +411,9 @@ namespace sd {
         auto assign_nodes = [&](ggml_backend_sched_t scheduler, ggml_cgraph* copy) {
             pin_multi_device_nodes(scheduler, copy, graph);
         };
-        return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device());
+        return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device(), [&](size_t bytes) {
+            return manager_ == nullptr || manager_->ensure_host_memory(bytes, task_.weights);
+        });
     }
 
     std::vector<DeviceMemoryRequest> GraphExecution::memory_requests(
@@ -424,18 +438,22 @@ namespace sd {
             }
             requests.push_back({size.backend, session_.owner_id(), pending,
                                 retained, limit});
+            requests.back().recoverable = task_.capacity_failure_recoverable;
         }
         return requests;
     }
 
     bool GraphExecution::fits(const std::vector<DeviceMemoryRequest>& requests,
-                              const std::vector<ggml_tensor*>& params) const {
+                              const std::vector<ggml_tensor*>& params,
+                              DeviceMemoryCheck check) const {
         auto manager = manager_;
         if (manager == nullptr) {
             return params.empty();
         }
         for (const auto& request : requests) {
-            if (!manager->fits_compute_backend_capacity(request, params)) {
+            const bool fits = check == DeviceMemoryCheck::Reclaimable ? engine_.fits_after_reclaim(*manager, request, params)
+                                                                      : manager->fits_compute_backend_capacity(request, params, check);
+            if (!fits) {
                 return false;
             }
         }
@@ -528,10 +546,10 @@ namespace sd {
         const auto& cached_plan = resolve_graph_cut_plan(graph);
         auto manager            = manager_;
         const bool can_segment  = !is_multi_device() && !sd_backend_is_cpu(session_.backend_) &&
-                                  manager != nullptr && manager->segmented_compute_enabled() &&
+                                  session_.segmented_compute_ &&
                                   cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
         // An empty workspace request is a lower bound on the full graph's memory demand.
-        bool segmented = can_segment && !fits(memory_requests({{session_.backend_, 0}}, 0), params);
+        bool segmented = can_segment && !fits(memory_requests({{session_.backend_, 0}}, 0), params, DeviceMemoryCheck::Reclaimable);
         ComputeWorkspace::Measurement full_measurement;
         if (!segmented) {
             full_measurement = measure(graph);
@@ -544,9 +562,11 @@ namespace sd {
                 constexpr size_t planning_headroom = 128ULL * 1024ULL * 1024ULL;
                 auto requests                      = memory_requests(full_measurement.buffers, session_.cache_.pending_bytes(graph));
                 for (auto& request : requests) {
-                    request.pending_allocation_bytes = add_bytes(request.pending_allocation_bytes, planning_headroom);
+                    if (request.pending_allocation_bytes != 0) {
+                        request.pending_allocation_bytes = add_bytes(request.pending_allocation_bytes, planning_headroom);
+                    }
                 }
-                segmented = !fits(requests, params);
+                segmented = !fits(requests, params, DeviceMemoryCheck::Reclaimable);
             }
         }
         ggml_graph_cut::Plan monolithic_plan;
@@ -579,7 +599,7 @@ namespace sd {
         SegmentGraphBindings bindings(session_.cut_cache_, plan, graph);
         SegmentWeightPipeline weights(manager, session_.backend_, session_.owner_id(),
                                       graph, plan, params_tensor_set_,
-                                      segmented && manager != nullptr && manager->prefetch_enabled());
+                                      segmented && session_.prefetch_enabled_);
 
         std::map<ggml_backend_t, size_t> peak_compute_bytes;
         auto track_compute_buffer = [&](ggml_backend_t backend) {
@@ -592,11 +612,18 @@ namespace sd {
             const auto& segment = plan.segments[index];
             const bool last     = index + 1 == plan.segments.size();
             auto fail_segment   = [&](const char* phase) {
-                LOG_ERROR("%s segment %zu/%zu (%s) failed during %s", task_.description.c_str(),
-                          index + 1, plan.segments.size(), segment.group_name.c_str(), phase);
+                auto message = sd_format("%s segment %zu/%zu (%s) failed during %s", task_.description.c_str(),
+                                         index + 1, plan.segments.size(), segment.group_name.c_str(), phase);
+                if (task_.capacity_failure_recoverable && !device_memory_error_.empty())
+                    LOG_INFO("%s", message.c_str());
+                else
+                    LOG_ERROR("%s", message.c_str());
+                if (!device_memory_error_.empty()) {
+                    device_memory_error_ = message + ": " + device_memory_error_;
+                }
                 return false;
             };
-            session_.cut_cache_.prune(segment.live_cut_names);
+            auto unused_cut_outputs = session_.cut_cache_.prune(segment.live_cut_names);
             bindings.reset(segment);
             if (!bindings.bind_cached_inputs(segment, task_.description.c_str())) {
                 return fail_segment("input binding");
@@ -631,6 +658,9 @@ namespace sd {
                     }
                 }
             }
+            // Transfer storage from consumed cuts before releasing it to the bounded pool.
+            session_.cut_cache_.bind_outputs(cache_outputs, &unused_cut_outputs);
+            unused_cut_outputs.clear();
             auto measurement = segmented ? measure(segment_graph, &cache_outputs) : full_measurement;
             if (!session_.workspace_.prepare(measurement)) {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
@@ -641,14 +671,27 @@ namespace sd {
             auto ensure_capacity   = [&]() {
                 sync_runtime_residency();
                 auto requests = memory_requests(measurement.buffers, new_cache_bytes);
-                if (fits(requests, weights.params(index))) {
+                if (manager != nullptr) {
+                    for (const auto& request : requests) {
+                        engine_.trim_buffer_pool(*manager, request, weights.params(index));
+                    }
+                }
+                if (fits(requests, weights.params(index), DeviceMemoryCheck::Inspect)) {
+                    return true;
+                }
+                // Shrinking the retained workspace is the last resort; later segments regrow it.
+                auto quiet_requests = requests;
+                for (auto& request : quiet_requests) {
+                    request.quiet = true;
+                }
+                if (weights.ensure_segment_capacity(index, quiet_requests, nullptr)) {
                     return true;
                 }
                 if (session_.workspace_.release_excess(measurement)) {
                     sync_runtime_residency();
                     requests = memory_requests(measurement.buffers, new_cache_bytes);
                 }
-                const bool ready = weights.ensure_segment_capacity(index, requests);
+                const bool ready = weights.ensure_segment_capacity(index, requests, &device_memory_error_);
                 if (!ready && manager != nullptr) {
                     last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                 }
@@ -669,10 +712,21 @@ namespace sd {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                 return fail_segment("output cache allocation");
             }
-            new_cache_bytes = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
-            if (!session_.workspace_.allocate(segment_graph, measurement, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) {
-                    pin_multi_device_nodes(scheduler, current);
-                })) {
+            new_cache_bytes         = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
+            auto ensure_host_memory = [&](size_t bytes) {
+                size_t device_commit = 0;
+#ifdef _WIN32
+                for (const auto& size : measurement.buffers) {
+                    if (sd_backend_is(size.backend, "CUDA")) {
+                        const auto pending = size.bytes - std::min(size.bytes, session_.workspace_.bytes(size.backend));
+                        device_commit      = add_bytes(device_commit, pending);
+                    }
+                }
+#endif
+                return manager == nullptr || manager->ensure_host_memory(bytes, weights.params(index), device_commit);
+            };
+            if (!session_.workspace_.allocate(
+                    segment_graph, measurement, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) { pin_multi_device_nodes(scheduler, current); }, ensure_host_memory)) {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                 return fail_segment("workspace allocation");
             }
@@ -719,8 +773,10 @@ namespace sd {
                 last_compute_status_ = GGML_STATUS_FAILED;
                 return fail_segment("workspace synchronization");
             }
-            // Final outputs and their callbacks may still be views of consumed cuts.
-            session_.cut_cache_.prune(segment.future_cut_names);
+            // Final outputs and callbacks can still refer to cuts until this point.
+            if (last) {
+                session_.cut_cache_.prune(segment.future_cut_names);
+            }
         }
         if (segments_changed || peak_compute_bytes != session_.logged_compute_bytes_) {
             for (const auto& entry : peak_compute_bytes) {
@@ -736,7 +792,13 @@ namespace sd {
     }
 
     ExecutionSession::ExecutionSession(ggml_backend_t backend, const std::shared_ptr<DeviceResidencyManager>& manager)
-        : backend_(backend), residency_manager_(manager), cache_(backend), cut_cache_(backend), workspace_(backend) {
+        : backend_(backend),
+          residency_manager_(manager),
+          cache_(backend),
+          cut_cache_(backend),
+          workspace_(backend),
+          segmented_compute_(manager && manager->segmented_compute_enabled()),
+          prefetch_enabled_(manager && manager->prefetch_enabled()) {
         GGML_ASSERT(backend_ != nullptr);
     }
 
@@ -787,7 +849,7 @@ namespace sd {
     }
 
     ExecutionSession& ExecutionEngine::create_session(ggml_backend_t backend, const std::shared_ptr<DeviceResidencyManager>& manager) {
-        GGML_ASSERT(manager.get() == manager_);
+        GGML_ASSERT(manager ? manager->execution_engine().get() == this : manager_ == nullptr);
         auto session = std::make_unique<ExecutionSession>(backend, manager);
         auto& result = *session;
         sessions_.emplace(session->owner_id(), std::move(session));
@@ -853,9 +915,17 @@ namespace sd {
         const DeviceMemoryRequest& request,
         const std::vector<ggml_tensor*>& required_params,
         const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-        const std::vector<ggml_tensor*>& protected_params) {
+        const std::vector<ggml_tensor*>& protected_params,
+        std::string* device_memory_error) {
         GGML_ASSERT(&manager == manager_);
-        auto capacity      = [&]() { return manager.inspect_compute_backend_capacity(request, required_params); };
+        auto* prefetch_buffer = request.prefetch_buffer;
+        if (prefetch_buffer != nullptr && !prefetch_buffer->buffer) {
+            prefetch_buffer->buffer.reset(sd_backend_try_alloc_buffer_from_cache(prefetch_buffer->type, prefetch_buffer->bytes));
+        }
+        auto capacity = [&]() {
+            trim_buffer_pool(manager, request, required_params);
+            return manager.inspect_compute_backend_capacity(request, required_params, DeviceMemoryCheck::Inspect);
+        };
         const auto initial = capacity();
         if (!initial.valid) {
             return false;
@@ -863,55 +933,23 @@ namespace sd {
         if (initial.fits()) {
             return true;
         }
+        // Weight copies go first: a copy demoted once is cheap to drop later, while compute
+        // buffers are reused by every graph.
+        const auto candidates  = manager.plan_reclaim(request, required_params, preferred_eviction_order, protected_params);
+        auto protected_weights = protected_params;
+        protected_weights.insert(protected_weights.end(), required_params.begin(), required_params.end());
+        for (const auto& block : candidates) {
+            if (manager.evict_compute_backend_block(block, prefetch_buffer, &protected_weights) && capacity().fits(true)) {
+                return true;
+            }
+        }
         for (auto& entry : sessions_) {
             auto& session = *entry.second;
-            if (session.owner_id() != request.owner_id && session.workspace_.release()) {
+            if (session.owner_id() != request.owner_id && !session.executing_ && session.workspace_.release()) {
                 sync_residency(session);
                 if (capacity().fits(true)) {
                     return true;
                 }
-            }
-        }
-        auto protected_weights = protected_params;
-        protected_weights.insert(protected_weights.end(), required_params.begin(), required_params.end());
-        auto candidates = manager.evictable_compute_backend_blocks(request.compute_backend, protected_weights);
-        std::unordered_map<const ggml_tensor*, size_t> preferred_positions;
-        for (size_t index = 0; index < preferred_eviction_order.size(); ++index) {
-            for (auto* tensor : preferred_eviction_order[index]) {
-                auto* weight = manager.resolve_param_tensor(tensor);
-                preferred_positions.emplace(weight != nullptr ? weight : tensor, index);
-            }
-        }
-        auto preferred_position = [&](const WeightResidencyBlock& block) {
-            size_t position = 0;
-            // A shared allocation follows the last of its members in the eviction order.
-            for (auto* tensor : block.tensors) {
-                const auto found = preferred_positions.find(tensor);
-                if (found == preferred_positions.end()) {
-                    return SIZE_MAX;
-                }
-                position = std::max(position, found->second);
-            }
-            return position;
-        };
-        std::stable_sort(candidates.begin(), candidates.end(), [&](const auto& lhs, const auto& rhs) {
-            if (lhs.requires_demotion != rhs.requires_demotion) {
-                return !lhs.requires_demotion;
-            }
-            if (!lhs.requires_demotion) {
-                const auto left = preferred_position(lhs), right = preferred_position(rhs);
-                if (left != right) {
-                    return left < right;
-                }
-                if (left != SIZE_MAX) {
-                    return false;
-                }
-            }
-            return lhs.last_use_epoch < rhs.last_use_epoch;
-        });
-        for (const auto& block : candidates) {
-            if (manager.evict_compute_backend_block(block) && capacity().fits(true)) {
-                return true;
             }
         }
         auto available = capacity();
@@ -934,18 +972,95 @@ namespace sd {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             } while (std::chrono::steady_clock::now() < deadline);
         }
-        available               = manager.inspect_compute_backend_capacity(request, required_params, true);
+        if (request.quiet) {
+            return false;
+        }
+        available               = manager.inspect_compute_backend_capacity(request, required_params, DeviceMemoryCheck::Inspect,
+                                                                           !request.recoverable);
         const auto device_bytes = available.available_device_bytes == SIZE_MAX
                                       ? std::string("unknown")
                                       : sd_format("%.2f MB", available.available_device_bytes / (1024.0 * 1024.0));
         const auto budget_bytes = available.available_budget_bytes == SIZE_MAX
                                       ? std::string("unlimited")
                                       : sd_format("%.2f MB", available.available_budget_bytes / (1024.0 * 1024.0));
-        LOG_WARN("execution engine cannot make enough memory available on %s: need %.2f MB device / %.2f MB budget, available %s device / %s budget",
-                 ggml_backend_name(request.compute_backend),
-                 available.required_device_bytes / (1024.0 * 1024.0),
-                 available.required_budget_bytes / (1024.0 * 1024.0), device_bytes.c_str(), budget_bytes.c_str());
+        auto message            = sd_format("execution engine cannot make enough memory available on %s: need %.2f MB device / %.2f MB budget, available %s device / %s budget",
+                                            ggml_backend_name(request.compute_backend),
+                                            available.required_device_bytes / (1024.0 * 1024.0),
+                                            available.required_budget_bytes / (1024.0 * 1024.0), device_bytes.c_str(), budget_bytes.c_str());
+        if (request.recoverable)
+            LOG_INFO("%s", message.c_str());
+        else
+            LOG_WARN("%s", message.c_str());
+        if (device_memory_error != nullptr && available.valid) {
+            *device_memory_error = std::move(message);
+        }
         return false;
+    }
+
+    void ExecutionEngine::trim_buffer_pool(const DeviceResidencyManager& manager,
+                                           const DeviceMemoryRequest& request,
+                                           const std::vector<ggml_tensor*>& params) const {
+        if (request.compute_backend == nullptr || sd_backend_is_cpu(request.compute_backend))
+            return;
+        const auto capacity = manager.inspect_compute_backend_capacity(request, params, DeviceMemoryCheck::Inspect);
+        auto add            = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
+        for (const auto& pool : capacity.pools) {
+            if (!pool.accounted) {
+                // An older backend may expose reuse without exposing the retained bytes.
+                if (pool.limit > 0)
+                    sd_backend_set_buffer_cache_enabled(pool.backend, false);
+                continue;
+            }
+            const size_t in_use = add(pool.resident, request.runtime_resident_bytes);
+            const size_t peak   = add(pool.resident, capacity.required_budget_bytes);
+            // If trimming alone cannot admit a prefetch, an evicted weight buffer may satisfy it without growing the pool.
+            const bool wait_for_eviction = request.prefetch_buffer && !request.prefetch_buffer->buffer && pool.limit > 0 &&
+                                           peak > pool.limit && add(in_use, pool.cached_bytes) <= pool.limit;
+            size_t cache_limit           = pool.limit == 0 ? SIZE_MAX : pool.limit - std::min(pool.limit, wait_for_eviction ? in_use : peak);
+            if (!wait_for_eviction && pool.total_bytes > 0 && pool.free_bytes < capacity.required_device_bytes) {
+                const size_t shortfall = capacity.required_device_bytes - pool.free_bytes;
+                cache_limit            = std::min(cache_limit, pool.cached_bytes - std::min(pool.cached_bytes, shortfall));
+            }
+            sd_backend_set_buffer_cache_limit(pool.device, cache_limit);
+            if (pool.cached_bytes <= cache_limit)
+                continue;
+            size_t free_bytes = 0, total_bytes = 0, cached_bytes = 0;
+            sd_backend_get_buffer_cache_memory(pool.device, free_bytes, total_bytes, cached_bytes);
+            // Virtual CUDA devices may regain only a fraction of the bytes released.
+            if (cached_bytes > 0 && free_bytes < capacity.required_device_bytes) {
+                sd_backend_set_buffer_cache_limit(pool.device, 0);
+                sd_backend_get_buffer_cache_memory(pool.device, free_bytes, total_bytes, cached_bytes);
+            }
+            LOG_DEBUG("execution engine trimmed the idle buffer pool on %s from %.2f MiB to %.2f MiB",
+                      ggml_backend_name(pool.backend), pool.cached_bytes / (1024.0 * 1024.0), cached_bytes / (1024.0 * 1024.0));
+        }
+    }
+
+    size_t ExecutionEngine::idle_workspace_bytes(uintptr_t owner_id, ggml_backend_t backend) const {
+        size_t bytes = 0;
+        for (const auto& entry : sessions_) {
+            const auto& session = *entry.second;
+            if (session.owner_id() == owner_id || session.executing_ || session.workspace_.active())
+                continue;
+            const size_t size = session.workspace_.bytes(backend);
+            bytes             = size > SIZE_MAX - bytes ? SIZE_MAX : bytes + size;
+        }
+        return bytes;
+    }
+
+    bool ExecutionEngine::fits_after_reclaim(const DeviceResidencyManager& manager,
+                                             const DeviceMemoryRequest& request,
+                                             const std::vector<ggml_tensor*>& params) const {
+        if (manager.fits_compute_backend_capacity(request, params, DeviceMemoryCheck::Inspect))
+            return true;
+        auto capacity = manager.inspect_compute_backend_capacity(request, params, DeviceMemoryCheck::Reclaimable);
+        // Each device gains only the idle workspaces it holds itself.
+        std::vector<ggml_backend_t> backends;
+        for (const auto& device : capacity.devices)
+            backends.push_back(device.backend);
+        for (auto backend : backends)
+            capacity.add_reclaimable(backend, idle_workspace_bytes(request.owner_id, backend));
+        return capacity.fits();
     }
 
     void ExecutionEngine::clear_cache(ExecutionSession& session) {

@@ -1,20 +1,38 @@
 #ifndef __SD_BACKEND_FIT_H__
 #define __SD_BACKEND_FIT_H__
 
+#include <functional>
 #include <string>
+#include <vector>
 
-#include "config.h"
 #include "core/ggml_graph_cut.h"
-#include "model_loader.h"
 #include "stable-diffusion.h"
+
+namespace sd {
+    struct TilingConfig;
+}
 
 namespace sd::backend_fit {
 
-    bool derive_backend_specs(ModelLoader& loader,
-                              ggml_type override_wtype,
-                              sd::ggml_graph_cut::MaxVramAssignment& budgets,
-                              std::string& runtime_spec,
-                              std::string& params_spec);
+    int64_t available_ram_bytes();
+    int64_t available_commit_bytes();
+
+    using AvailableVRAM = std::function<size_t(ggml_backend_dev_t, size_t, size_t)>;
+
+    std::string select_default_backend(const sd::ggml_graph_cut::MaxVramAssignment& budgets, const AvailableVRAM& available_vram = {});
+
+    struct DeviceBudget {
+        ggml_backend_dev_t device = nullptr;
+        std::string name;
+        size_t bytes = 0;
+    };
+
+    // Identifies the physical GPU; backends exposing the same card share it.
+    std::string physical_device_key(ggml_backend_dev_t device);
+
+    // Weight and compute budget of each physical GPU after --max-vram and reclaimable weights.
+    // A card exposed by several backends is listed once, under its first device.
+    std::vector<DeviceBudget> gpu_device_budgets(const sd::ggml_graph_cut::MaxVramAssignment& budgets, const AvailableVRAM& available_vram = {});
 
     bool prepare_vae_decode_retry_tiling(sd::TilingConfig& tiling_params,
                                          bool prefer_temporal_tiling,

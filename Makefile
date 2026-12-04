@@ -847,6 +847,16 @@ SDCPP_DEPS := $(OBJS_SDCOMMON:.o=.d) $(OBJS_SDMAIN:.o=.d) otherarch/sdcpp/sdtype
 $(patsubst %.d,%.o,$(filter-out $(wildcard $(SDCPP_COMMON_CPP_OBJS:.o=.d)),$(SDCPP_COMMON_CPP_OBJS:.o=.d))): $(HEADERS_SDCOMMON)
 $(patsubst %.d,%.o,$(filter-out $(wildcard $(OBJS_SDMAIN:.o=.d)),$(OBJS_SDMAIN:.o=.d))): $(HEADERS_SDMAIN)
 
+# api_templates.h is generated from the .dgl templates (upstream generates it
+# with CMake, which the KoboldCpp build does not use). In steady state the .d
+# files track it; generation_template.o needs it explicitly so the header
+# exists on a clean build (no .d files yet).
+SDCPP_API_TEMPLATES := $(sort $(wildcard otherarch/sdcpp/src/api/templates/*.dgl))
+otherarch/sdcpp/src/api/api_templates.h: $(SDCPP_API_TEMPLATES) otherarch/sdcpp/api_templates_gen.sh
+	sh otherarch/sdcpp/api_templates_gen.sh $@ $(SDCPP_API_TEMPLATES)
+
+otherarch/sdcpp/src/api/generation_template.o: otherarch/sdcpp/src/api/api_templates.h
+
 otherarch/sdcpp/src/%.o: otherarch/sdcpp/src/%.cpp
 	$(CXX) -DUTF8PROC_STATIC -DSD_USE_UPSTREAM_GGML -I./otherarch/sdcpp/include -I./otherarch/sdcpp/src -I./otherarch/sdcpp/src/core -I./vendor/nlohmann -I./otherarch/sdcpp/thirdparty/oniguruma -I./otherarch/sdcpp/thirdparty/utf8proc $(CXXFLAGS) -MMD -MP -c $< -o $@
 
@@ -862,7 +872,7 @@ otherarch/sdcpp/examples/%.o: otherarch/sdcpp/examples/%.cpp
 # header fallback for sdtype_adapter.o when no .d file exists
 SDCPP_ADAPTER_HEADERS := otherarch/sdcpp/include/stable-diffusion.h otherarch/sdcpp/src/kcpp_sd_extensions.h otherarch/sdcpp/src/conditioning/prompt_input.h kcpp_src/model_adapter.h kcpp_src/model_file_probe.h otherarch/sdcpp/kcpp_media.h otherarch/utils.h
 otherarch/sdcpp/sdtype_adapter.o: otherarch/sdcpp/sdtype_adapter.cpp $(if $(wildcard otherarch/sdcpp/sdtype_adapter.d),,$(SDCPP_ADAPTER_HEADERS))
-	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/src -I./vendor/tinylibwebp/src $(CXXFLAGS) -MMD -MP -c $< -o $@
+	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/src -I./vendor/nlohmann -I./vendor/tinylibwebp/src $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 # header fallback for kcpp_media.o when no .d file exists
 SDCPP_MEDIA_HEADERS := otherarch/sdcpp/kcpp_media.h otherarch/sdcpp/include/stable-diffusion.h otherarch/sdcpp/avi_writer.h otherarch/sdcpp/msf_gif.h otherarch/sdcpp/thirdparty/stb_image_write.h otherarch/sdcpp/thirdparty/stb_image_resize.h otherarch/utils.h otherarch/webp_image.h vendor/tinylibwebp/src/webp/decode.h vendor/tinylibwebp/src/webp/encode.h vendor/tinylibwebp/src/webp/mux.h
@@ -954,6 +964,7 @@ clean:
 	rm -vrf ggml/src/ggml-cuda/template-instances/*.o
 	rm -vrf llguidance
 	rm -vf otherarch/sdcpp/*.o otherarch/sdcpp/*/*.o otherarch/sdcpp/*/*/*.o otherarch/sdcpp/*/*/*/*.o otherarch/sdcpp/*.d otherarch/sdcpp/*/*.d otherarch/sdcpp/*/*/*.d otherarch/sdcpp/*/*/*/*.d
+	rm -vf otherarch/sdcpp/src/api/api_templates.h
 
 ifeq ($(OS),Windows_NT)
 install:
