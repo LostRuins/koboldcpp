@@ -638,6 +638,12 @@ const int max_extra_images = 4;
 
 static bool sd_is_quiet = false;
 
+template <typename... Args>
+static void debugprintf(const char* fmt, Args... args) {
+    if (!sd_is_quiet && sddebugmode >= 1)
+        printf(fmt, args...);
+}
+
 struct gendata_st {
     int status = 0;
     int step = 0;
@@ -3026,9 +3032,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     if (!gp.remove_limits && info.is_flux1)
     {
         if (gp.cfg_scale != 1.0f) {
-            if (!sd_is_quiet && sddebugmode) {
-                printf("Flux: clamping CFG Scale to 1\n");
-            }
+            debugprintf("Flux: clamping CFG Scale to 1\n");
             gp.cfg_scale = 1.0f;
         }
     }
@@ -3037,9 +3041,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     {
         if (gp.cfg_scale > 4.0f)
         {
-            if (!sd_is_quiet && sddebugmode) {
-                printf("Z-Image: clamping CFG Scale to 4.0 to preserve quality\n");
-            }
+            debugprintf("Z-Image: clamping CFG Scale to 4.0 to preserve quality\n");
             gp.cfg_scale = 4.0f;
         }
     }
@@ -3048,9 +3050,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     {
         if(gp.cfg_scale != 1.0f || gp.sample_steps > 1)
         {
-            if (!sd_is_quiet && sddebugmode) {
-                printf("SDXS: clamping steps and cfg to 1\n");
-            }
+            debugprintf("SDXS: clamping steps and cfg to 1\n");
             gp.cfg_scale = 1.0f;
             gp.sample_steps = 1;
         }
@@ -3058,9 +3058,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         // would otherwise bypass the SDXS one-step restriction above. A
         // two-value list already represents one step and remains valid.
         if (gp.custom_sigmas.size() > 2) {
-            if (!sd_is_quiet && sddebugmode) {
-                printf("SDXS: ignoring custom sigma schedule with more than 1 step\n");
-            }
+            debugprintf("SDXS: ignoring custom sigma schedule with more than 1 step\n");
             gp.custom_sigmas.clear();
         }
     }
@@ -3082,9 +3080,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     // ref_image_args: auto-resize prefix, forced edit mode when a preset is given
     if (gp.ref_image_args.find("preset") != std::string::npos) {
         gp.force_image_edit = true;
-        if(!sd_is_quiet && sddebugmode==1) {
-            printf("ref_image_args=\"%s\", forcing edit mode", gp.ref_image_args.c_str());
-        }
+        debugprintf("ref_image_args=\"%s\", forcing edit mode", gp.ref_image_args.c_str());
     }
     gp.ref_image_args = "resize_before_vae=on" + ((gp.ref_image_args.empty() ? "" : ",") + gp.ref_image_args);
 
@@ -3109,9 +3105,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
             } else {
                 // the conditioner can't see images: replace the tags with plain
                 // references (upstream would abort the generation)
-                if (!sd_is_quiet && sddebugmode == 1) {
-                    printf("\nKCPP SD: replacing <image:...> tags with plain references, the model has no vision encoder\n");
-                }
+                debugprintf("\nKCPP SD: replacing <image:...> tags with plain references, the model has no vision encoder\n");
                 gp.prompt = strip_image_tags(gp.prompt, image_tags.zero_based);
                 gp.negative_prompt = strip_image_tags(gp.negative_prompt, image_tags.zero_based);
             }
@@ -3135,9 +3129,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         gp.is_img2img = true;
         gp.img_init_image = gp.img_extra_images[0];
         gp.img_extra_images.clear();
-        if (!sd_is_quiet && sddebugmode == 1) {
-            printf("Switching reference image to img2img\n");
-        }
+        debugprintf("Switching reference image to img2img\n");
     }
 
     if (gp.is_vidgen && !gp.vid_start_frame.valid() && gp.is_img2img && !gp.img_mask.valid())
@@ -3258,10 +3250,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
                         float factor = sqrtf((float)res_lim_crash / ((float)src.w * (float)src.h));
                         uint32_t tgtx = (uint32_t)(src.w * factor);
                         uint32_t tgty = (uint32_t)(src.h * factor);
-                        if (!sd_is_quiet && sddebugmode == 1)
-                        {
-                            printf("\nResized RefImg %ux%u to %ux%u", src.w, src.h, tgtx, tgty);
-                        }
+                        debugprintf("\nResized RefImg %ux%u to %ux%u", src.w, src.h, tgtx, tgty);
                         image = src.resize(tgtx, tgty, 3);
                     }
                 }
@@ -3317,10 +3306,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
             }
         }
 
-        if(!sd_is_quiet && sddebugmode==1)
-        {
-            printf("\nImageGen References: RefImg=%zu Wan=%zu Photomaker=%zu\n",gp.reference_imgs.size(),legacy_video_imgs.size(),gp.photomaker_imgs.size());
-        }
+        debugprintf("\nImageGen References: RefImg=%zu Wan=%zu Photomaker=%zu\n",gp.reference_imgs.size(),legacy_video_imgs.size(),gp.photomaker_imgs.size());
     }
 
     if (gp.is_vidgen)
@@ -3351,10 +3337,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     const bool has_minimax_references = info.is_minimaxh3 && (gp.reference_imgs.size() > 0 || gp.ref_audios.size() > 0);
     if(has_minimax_keyframes && has_minimax_references)
     {
-        if(!sd_is_quiet && sddebugmode==1)
-        {
-            printf("\nMiniMax-H3: keyframes and Ref2VA references cannot be mixed; using reference media and ignoring keyframes.\n");
-        }
+        debugprintf("\nMiniMax-H3: keyframes and Ref2VA references cannot be mixed; using reference media and ignoring keyframes.\n");
         gp.vid_start_frame = KcppImage{};
         gp.vid_end_frame = KcppImage{};
         legacy_video_imgs.clear();
@@ -3662,12 +3645,9 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                     }
                 }
             }
-            if(!sd_is_quiet && sddebugmode==1)
-            {
-                printf("\nRequested Vid Frames: %d, Generated Vid Frames: %d\n",gp.vid_req_frames, generated_num_results);
-                if (output_fps != gp.vid_fps) {
-                    printf("\nRequested FPS: %d, Generated FPS: %d\n", gp.vid_fps, output_fps);
-                }
+            debugprintf("\nRequested Vid Frames: %d, Generated Vid Frames: %d\n",gp.vid_req_frames, generated_num_results);
+            if (output_fps != gp.vid_fps) {
+                debugprintf("\nRequested FPS: %d, Generated FPS: %d\n", gp.vid_fps, output_fps);
             }
             gp.vid_fps = output_fps;
         }
@@ -3789,10 +3769,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         //if multiframe, make a video
         if (!result_images.empty() && result_images.at(0).valid())
         {
-            if(!sd_is_quiet && sddebugmode==1)
-            {
-                printf("\nSaving video buffer, VIDEO_OUTPUT_TYPE=%d...",gp.vid_output_type);
-            }
+            debugprintf("\nSaving video buffer, VIDEO_OUTPUT_TYPE=%d...",gp.vid_output_type);
             const bool output_gif  = gp.vid_output_type == 0 || gp.vid_output_type == 2;
             const bool output_webp = gp.vid_output_type == 3 || gp.vid_output_type == 4;
             const bool output_avi  = gp.vid_output_type == 1 || gp.vid_output_type == 2 || gp.vid_output_type == 4;
