@@ -1621,7 +1621,7 @@ def string_contains_or_overlaps_sequence_substring(inputstr, sequences):
             continue
         if s.strip() in inputstr.strip() or inputstr.strip() in s.strip():
             return True
-        if string_has_overlap(inputstr, s, 10):
+        if string_has_overlap(inputstr, s, (len(s) - 1)):
             return True
     return False
 
@@ -7015,7 +7015,8 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         prompttokens = 0
         incomplete_token_buffer = bytearray()
         async_sleep_short = 0.02
-        legacy_ready_at = time.monotonic() + 0.35
+        await asyncio.sleep(0.05) #anti race condition, prevent check from overtaking generate
+        legacy_ready_at = time.monotonic() + 0.3 #the legacy one waits a bit longer
         batch_request_id = genparams.get('_batch_request_id', -1)
         batch_final_result = None
         stopseq_hit = None
@@ -7445,11 +7446,6 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             if api_format == 9:
                 genparams['_anthropic_stream_state'] = (not anthropic_first_loop, anthropic_block_index,
                                                        anthropic_thinking_block_open or anthropic_text_block_started)
-            if batch_request_id >= 0:
-                handle.batch_generate_release(batch_request_id)
-                genparams.pop('_batch_request_id', None)
-            genparams.pop('_batch_expected', None)
-            genparams.pop('_batch_fallback', None)
 
         # flush buffers, sleep a bit to make sure all data sent, and then force close the connection
         self.wfile.flush()
@@ -9150,7 +9146,15 @@ Change Mode<br>
                     keep_text_gen = genparams.get('kcpp_extra_args', {}).get('keep_text_gen_on_disconnect', gendefaults.get('keep_text_gen_on_disconnect'))
                     # batched generations cannot be recovered through generate/check, so those still abort
                     genparams['_keep_on_disconnect'] = bool(keep_text_gen is not None and tryparseint(keep_text_gen, 0) and tryparseint(args.parallelrequests, 1) <= 1)
-                    gendat = asyncio.run(self.handle_request(genparams, api_format, sse_stream_flag))
+                    try:
+                        gendat = asyncio.run(self.handle_request(genparams, api_format, sse_stream_flag))
+                    finally:
+                        # asyncio.run also joins the generation executor, so both result readers are done.
+                        batch_request_id = genparams.pop('_batch_request_id', -1)
+                        if batch_request_id >= 0:
+                            handle.batch_generate_release(batch_request_id)
+                        genparams.pop('_batch_expected', None)
+                        genparams.pop('_batch_fallback', None)
                     if genparams.pop('_client_disconnected', False):
                         return
 
