@@ -5463,11 +5463,40 @@ def apply_ollama_options(genparams):
             genparams["stop_sequence"] = []
 
 
+class CompletionPromptError(ValueError):
+    """An invalid or unsupported OpenAI Completions prompt."""
+
+
+def normalize_completion_prompt(prompt):
+    # The generation backend accepts one text prompt per request. Do not join
+    # batches or stringify token IDs: either would silently change the input.
+    if prompt is None:
+        return ""
+    if isinstance(prompt, str):
+        return prompt
+    if isinstance(prompt, list) and prompt:
+        if all(isinstance(item, str) for item in prompt):
+            if len(prompt) == 1:
+                return prompt[0]
+            raise CompletionPromptError(
+                "Prompt batches are not supported. Send one text prompt per request.")
+        if all(type(item) is int for item in prompt) or all(
+                isinstance(item, list) and all(type(token) is int for token in item)
+                for item in prompt):
+            raise CompletionPromptError(
+                "Token-ID prompts are not supported. Send the prompt as text.")
+    raise CompletionPromptError(
+        "'prompt' must be a string, null, or an array containing exactly one string.")
+
+
 def transform_genparams(genparams, api_format, use_jinja):
     global chatcompl_adapter, maxctx, thinkformats, cached_jinja_kwargs
 
     if api_format < 0: #not text gen, do nothing
         return
+
+    if api_format == 3:
+        genparams["prompt"] = normalize_completion_prompt(genparams.get("prompt", ""))
 
     jsongrammar = r"""
 root   ::= arr
@@ -9073,7 +9102,18 @@ Change Mode<br>
                 utfprint("\nInput: " + json.dumps(printablegenparams_raw,ensure_ascii=False),1)
 
                 # transform genparams (only used for text gen) first
-                genparams = transform_genparams(genparams, api_format, use_jinja)
+                try:
+                    genparams = transform_genparams(genparams, api_format, use_jinja)
+                except CompletionPromptError as ex:
+                    genresp = json.dumps({"error": {
+                        "message": str(ex), "type": "invalid_request_error",
+                        "param": "prompt", "code": None,
+                    }}).encode()
+                    self.send_response(400)
+                    self.send_header('content-length', str(len(genresp)))
+                    self.end_headers(content_type='application/json')
+                    self.wfile.write(genresp)
+                    return
 
                 if args.debugmode >= 1:
                     printablegenparams = truncate_long_json(genparams,trunc_len)
