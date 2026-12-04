@@ -1919,6 +1919,14 @@ static __global__ void flash_attn_ext_f16(
     }
 #endif // defined(AMD_WMMA_AVAILABLE)
 
+#if defined(AMD_WMMA_256B_AVAILABLE)
+    //kcpp: ROCm 7.2.0 fails to compile the ncols2 == 1 WMMA kernels on gfx1100.
+    if (ncols2 == 1) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif // defined(AMD_WMMA_256B_AVAILABLE)
+
 #if defined(AMD_MFMA_AVAILABLE)
     if (ncols1*ncols2 < 16 || (DKQ > 256 && ncols1*ncols2 < 32 && !use_sparse)) {
         NO_DEVICE_CODE;
