@@ -7015,7 +7015,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         prompttokens = 0
         incomplete_token_buffer = bytearray()
         async_sleep_short = 0.02
-        await asyncio.sleep(0.35) #anti race condition, prevent check from overtaking generate
+        legacy_ready_at = time.monotonic() + 0.35
         batch_request_id = genparams.get('_batch_request_id', -1)
         batch_final_result = None
         stopseq_hit = None
@@ -7031,6 +7031,12 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                     await asyncio.sleep(async_sleep_short)
                     continue
                 using_batch_stream = batch_request_id >= 0
+                if not using_batch_stream:
+                    # The legacy stream uses a shared buffer that generate has to reset first.
+                    remaining = legacy_ready_at - time.monotonic()
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+                        continue
                 streamDone = handle.batch_generate_has_finished(batch_request_id) if using_batch_stream else handle.has_finished() #exit next loop on done
                 if streamDone and api_format in (3, 4) and genparams.get('_oai_generation_pending', False):
                     await asyncio.sleep(async_sleep_short) # wait for the request's success/error result
