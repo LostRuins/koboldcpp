@@ -5556,6 +5556,9 @@ ws ::= | " " | "\n" [ \t]{0,20}
                 genparams["using_openai_tools"] = False
             # translate openai chat completion messages format into one big string.
             messages_array = genparams.get('messages', [])
+            for message in messages_array:
+                if isinstance(message, dict) and message.get("role") == "developer":
+                    message["role"] = "system"
             messages_string = adapter_obj.get("chat_start", "")
             system_message_start = adapter_obj.get("system_start", "\n### Instruction:\n")
             system_message_end = adapter_obj.get("system_end", "")
