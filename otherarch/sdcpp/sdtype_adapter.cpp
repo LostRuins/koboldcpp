@@ -734,7 +734,9 @@ static void step_callback(int step, int frame_count, const sd_tensor_t* const* f
 static void set_preview_images(int enable) {
     bool denoised = (enable == 2);
     bool noisy = (enable == 1);
-    sd_set_preview_callback(step_callback, enable == 0 ? "none" : "proj", 1, denoised, noisy, nullptr);
+    // The sampler captures the mode at the start of the pass. The flags can
+    // still enable denoised previews when a request arrives during sampling.
+    sd_set_preview_callback(step_callback, "proj", 1, denoised, noisy, nullptr);
 }
 
 static inline double get_time_delta(const std::chrono::steady_clock::time_point& start) {
