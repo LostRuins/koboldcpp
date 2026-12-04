@@ -2980,9 +2980,9 @@ static const GenImages gen_images[] = {
     {"extra_images",     nullptr,                               &SDGenParams::img_extra_images},
 };
 
-// settle the shared table fields onto a generation option set: only set
-// fields are forwarded, leaving the others as the library default
-static void settle_gen_tables(sd_opt_t* opt, const SDGenParams& gp)
+// settle the generation options onto an sd.cpp option set
+// only set fields are forwarded, leaving the others as the library default
+static void settle_gen_options(sd_opt_t* opt, const SDGenParams& gp)
 {
     for (const auto& f : gen_str) {
         if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
@@ -3008,6 +3008,42 @@ static void settle_gen_tables(sd_opt_t* opt, const SDGenParams& gp)
         if (f.out != nullptr && sd_field_is_set(gp.*f.p)) {
             sd_opt_check(f.out, sd_opt_set_bool(opt, f.out, (gp.*f.p) != 0));
         }
+    }
+    if (!gp.custom_sigmas.empty()) {
+        sd_opt_check("sample.sigmas", sd_opt_set_floats(opt, "sample.sigmas", gp.custom_sigmas.data(), gp.custom_sigmas.size()));
+    }
+    sd_opt_check("vae_tiling.enabled", sd_opt_set_bool(opt, "vae_tiling.enabled", gp.dotile));
+    if (gp.vae_tile_size > 0) {
+        sd_opt_check("vae_tiling.tile_size_w", sd_opt_set_int(opt, "vae_tiling.tile_size_w", gp.vae_tile_size));
+        sd_opt_check("vae_tiling.tile_size_h", sd_opt_set_int(opt, "vae_tiling.tile_size_h", gp.vae_tile_size));
+    }
+    if (gp.dotile) {
+        sd_opt_check("vae_tiling.temporal_tiling", sd_opt_set_bool(opt, "vae_tiling.temporal_tiling", true));
+    }
+    parse_cache_options(opt, gp.cache_mode, gp.cache_options);
+    // the library tracks previously applied LoRAs and applies the
+    // difference at each gen: an empty list unapplies all
+    sd_opt_check("loras", sd_opt_set_loras(opt, "loras", gp.loras.data(), gp.loras.size()));
+    set_images_opt(opt, "ref_images", gp.reference_imgs);
+
+    if (gp.is_vidgen) {
+        if (gp.vid_req_frames > 0) {
+            sd_opt_check("video_frames", sd_opt_set_int(opt, "video_frames", gp.vid_req_frames));
+        }
+        if (gp.vid_fps > 0) {
+            sd_opt_check("fps", sd_opt_set_int(opt, "fps", gp.vid_fps));
+        }
+        set_audios_opt(opt, "ref_audios", gp.ref_audios);
+        set_image_opt(opt, "init_image", gp.vid_start_frame);
+        set_image_opt(opt, "end_image", gp.vid_end_frame);
+    } else {
+        if (gp.is_img2img) {
+            // the input and mask were fitted (and the mask completed/flipped)
+            // while resolving the parameters
+            set_image_opt(opt, "init_image", gp.img_init_image);
+            set_image_opt(opt, "mask_image", gp.img_mask);
+        }
+        set_images_opt(opt, "photomaker.id_images", gp.photomaker_imgs);
     }
 }
 
@@ -3572,48 +3608,18 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         }else{
             printf("\n[%s] Generating (%d st.)\n",ts.c_str(),gp.sample_steps);
         }
-
         fflush(stdout);
 
-        // settle the resolved parameters into the video generation options;
-        // only set fields are forwarded (absent = library default)
+        auto* opt = sd_vid_gen_opt_create();
+        settle_gen_options(opt, gp);
         sd_result_t* vid_result = nullptr;
-        {
-            auto* opt = sd_vid_gen_opt_create();
-            settle_gen_tables(opt, gp);
-            if (gp.vid_req_frames > 0) {
-                sd_opt_check("video_frames", sd_opt_set_int(opt, "video_frames", gp.vid_req_frames));
-            }
-            if (gp.vid_fps > 0) {
-                sd_opt_check("fps", sd_opt_set_int(opt, "fps", gp.vid_fps));
-            }
-            if (!gp.custom_sigmas.empty()) {
-                sd_opt_check("sample.sigmas", sd_opt_set_floats(opt, "sample.sigmas", gp.custom_sigmas.data(), gp.custom_sigmas.size()));
-            }
-            sd_opt_check("vae_tiling.enabled", sd_opt_set_bool(opt, "vae_tiling.enabled", gp.dotile));
-            if (gp.vae_tile_size > 0) {
-                sd_opt_check("vae_tiling.tile_size_w", sd_opt_set_int(opt, "vae_tiling.tile_size_w", gp.vae_tile_size));
-                sd_opt_check("vae_tiling.tile_size_h", sd_opt_set_int(opt, "vae_tiling.tile_size_h", gp.vae_tile_size));
-            }
-            if (gp.dotile) {
-                sd_opt_check("vae_tiling.temporal_tiling", sd_opt_set_bool(opt, "vae_tiling.temporal_tiling", true));
-            }
-            parse_cache_options(opt, gp.cache_mode, gp.cache_options);
-            // the library tracks previously applied LoRAs and applies the
-            // difference at each gen: an empty list unapplies all
-            sd_opt_check("loras", sd_opt_set_loras(opt, "loras", gp.loras.data(), gp.loras.size()));
-            set_images_opt(opt, "ref_images", gp.reference_imgs);
-            set_audios_opt(opt, "ref_audios", gp.ref_audios);
-            set_image_opt(opt, "init_image", gp.vid_start_frame);
-            set_image_opt(opt, "end_image", gp.vid_end_frame);
 
-            sd_status_t status = sd_generate_video(sd_ctx, opt, &vid_result);
-            sd_opt_free(opt); // the option set is consumed (or rejected) by now
-            if (status != SD_STATUS_OK || vid_result == nullptr) {
-                if (vid_result != nullptr) {
-                    sd_result_free(vid_result);
-                    vid_result = nullptr;
-                }
+        sd_status_t status = sd_generate_video(sd_ctx, opt, &vid_result);
+        sd_opt_free(opt); // the option set is consumed (or rejected) by now
+        if (status != SD_STATUS_OK || vid_result == nullptr) {
+            if (vid_result != nullptr) {
+                sd_result_free(vid_result);
+                vid_result = nullptr;
             }
         }
 
@@ -3633,7 +3639,6 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 << "\n\n";
             printf("%s", ss.str().c_str());
         }
-
         fflush(stdout);
 
         generated_audio = KcppAudio{};
@@ -3676,53 +3681,25 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         }else{
             printf("\n[%s] Generating (%d st.)\n",ts.c_str(),gp.sample_steps);
         }
-
         fflush(stdout);
 
-        // settle the resolved parameters into the image generation options;
-        // only set fields are forwarded (absent = library default)
-        sd_result_t* img_result = nullptr;
-        {
-            auto* opt = sd_img_gen_opt_create();
-            settle_gen_tables(opt, gp);
-            if (gp.is_img2img) {
-                // the input and mask were fitted (and the mask completed/flipped)
-                // while resolving the parameters
-                set_image_opt(opt, "init_image", gp.img_init_image);
-                set_image_opt(opt, "mask_image", gp.img_mask);
-            }
-            if (!gp.custom_sigmas.empty()) {
-                sd_opt_check("sample.sigmas", sd_opt_set_floats(opt, "sample.sigmas", gp.custom_sigmas.data(), gp.custom_sigmas.size()));
-            }
-            sd_opt_check("vae_tiling.enabled", sd_opt_set_bool(opt, "vae_tiling.enabled", gp.dotile));
-            if (gp.vae_tile_size > 0) {
-                sd_opt_check("vae_tiling.tile_size_w", sd_opt_set_int(opt, "vae_tiling.tile_size_w", gp.vae_tile_size));
-                sd_opt_check("vae_tiling.tile_size_h", sd_opt_set_int(opt, "vae_tiling.tile_size_h", gp.vae_tile_size));
-            }
-            if (gp.dotile) {
-                sd_opt_check("vae_tiling.temporal_tiling", sd_opt_set_bool(opt, "vae_tiling.temporal_tiling", true));
-            }
-            parse_cache_options(opt, gp.cache_mode, gp.cache_options);
-            // the library tracks previously applied LoRAs and applies the
-            // difference at each gen: an empty list unapplies all
-            sd_opt_check("loras", sd_opt_set_loras(opt, "loras", gp.loras.data(), gp.loras.size()));
-            set_images_opt(opt, "ref_images", gp.reference_imgs);
-            set_images_opt(opt, "photomaker.id_images", gp.photomaker_imgs);
+        auto* opt = sd_img_gen_opt_create();
+        settle_gen_options(opt, gp);
 
-            sd_status_t status = sd_generate_image(sd_ctx, opt, &img_result);
-            sd_opt_free(opt); // the option set is consumed (or rejected) by now
-            if (status != SD_STATUS_OK || img_result == nullptr) {
-                if (img_result != nullptr) {
-                    sd_result_free(img_result);
-                    img_result = nullptr;
-                }
+        // txt2img and img2img differ only by what the settle put in
+        // init_image/mask, so both use the same call
+        sd_result_t* img_result = nullptr;
+        sd_status_t status = sd_generate_image(sd_ctx, opt, &img_result);
+        sd_opt_free(opt); // the option set is consumed (or rejected) by now
+        if (status != SD_STATUS_OK || img_result == nullptr) {
+            if (img_result != nullptr) {
+                sd_result_free(img_result);
+                img_result = nullptr;
             }
         }
 
         fflush(stdout);
 
-        // txt2img and img2img differ only by what the settle put in
-        // init_image/mask, so both use the same call
         if (img_result != nullptr) {
             result_owner.adopt(img_result);
             generated_num_results = (int)result_owner.size();
