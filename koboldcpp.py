@@ -15034,9 +15034,9 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         if dlfile:
             args.musicvae = dlfile
     if args.mcpfile and args.mcpfile!="":
-        dlfile = download_model_from_url(args.mcpfile,[".json"],min_file_size=64)
-        if dlfile:
-            args.mcpfile = dlfile
+        if args.mcpfile.lower().startswith(("http://", "https://")):
+            print("Remote MCP configuration URLs are not supported. Please use a local JSON file.")
+            args.mcpfile = ""
     if args.jinjatemplate and args.jinjatemplate!="":
         dlfile = download_model_from_url(args.jinjatemplate,[".jinja"],min_file_size=64)
         if dlfile:
