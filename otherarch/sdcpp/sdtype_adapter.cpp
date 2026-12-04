@@ -3023,8 +3023,8 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
 {
     const auto& info = klp.info;
 
-    const sample_method_t sample_method = str_to_sample_method(gp.sample_method.c_str());
-    const scheduler_t scheduler = str_to_scheduler(gp.scheduler.c_str());
+    sample_method_t sample_method = str_to_sample_method(gp.sample_method.c_str());
+    scheduler_t scheduler = str_to_scheduler(gp.scheduler.c_str());
 
     gp.cfg_scale = sd_field_value_or(gp.cfg_scale, 7.0f);
     gp.sample_steps = sd_field_value_or(gp.sample_steps, 20);
@@ -3060,6 +3060,24 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         if (gp.custom_sigmas.size() > 2) {
             debugprintf("SDXS: ignoring custom sigma schedule with more than 1 step\n");
             gp.custom_sigmas.clear();
+        }
+    }
+
+    if (!gp.custom_sigmas.empty()) {
+        // a custom sigma list overrides scheduler and sample steps
+        int len = (int)gp.custom_sigmas.size() - 1;
+        if (len == 0) {
+            debugprintf("Ignoring single-element custom sigmad list: it needs at least two elements\n");
+            gp.custom_sigmas.clear();
+        } else {
+            if (gp.sample_steps != len) {
+                debugprintf("Setting step count to custom sigmas length - 1\n");
+                gp.sample_steps = len;
+            }
+            if (scheduler != scheduler_t::SCHEDULER_COUNT) {
+                debugprintf("Clearing scheduler, overridden by custom sigmas\n");
+                scheduler = scheduler_t::SCHEDULER_COUNT;
+            }
         }
     }
 
@@ -3385,14 +3403,11 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         gp.seed = int64_t(entropy() & ((1 << 30) - 1));
     }
 
-    // resolved names; the fields stay empty (library default) when the
-    // request value was absent or unknown
-    if (sample_method != sample_method_t::SAMPLE_METHOD_COUNT) {
-        gp.sample_method = sd_sample_method_name(sample_method);
-    }
-    if (scheduler != scheduler_t::SCHEDULER_COUNT) {
-        gp.scheduler = sd_scheduler_name(scheduler);
-    }
+    // normalize and settle sampler and scheduler, that could have been changed above
+    gp.sample_method = sample_method != sample_method_t::SAMPLE_METHOD_COUNT
+        ? sd_sample_method_name(sample_method) : "";
+    gp.scheduler = scheduler != scheduler_t::SCHEDULER_COUNT
+        ? sd_scheduler_name(scheduler) : "";
 
     return {};
 }
