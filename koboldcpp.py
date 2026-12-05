@@ -2907,6 +2907,12 @@ def sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filenam
         lora_cache   = 1 << 4 if imglora_cached else 0 # cache the preloaded LoRAs
         lora_apply_mode = lora_dynamic | lora_cache
 
+    # non-zero routes the model through the DGL shifted-timestep path
+    gend = gendefaults_parse_meta_field(args.gendefaults or '')
+    shifted_timestep = tryparseint(gend.get('shifted_timestep', None), 0)
+    if shifted_timestep is None or shifted_timestep < 0 or shifted_timestep > 1000:
+        shifted_timestep = 0
+
     # None/"" means default value
     return {
         "model_filename": model_filename,
@@ -2932,6 +2938,7 @@ def sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filenam
         "img_hard_limit": args.sdclamped,
         "img_soft_limit": args.sdclampedsoft,
         "lora_apply_mode": lora_apply_mode,
+        "shifted_timestep": shifted_timestep,
         "loras": loras,
     }
 

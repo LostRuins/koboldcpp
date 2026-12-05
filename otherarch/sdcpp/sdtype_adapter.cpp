@@ -40,6 +40,7 @@
 #include "src/model.h"
 #include "src/model_definition.h"
 #include "src/api/generation.h"
+#include "src/api/generation_template.h"
 #include "src/model/vae/geometry.hpp"
 #include "src/model_loader.h"
 #include "src/model_io/gguf_io.h"
@@ -380,6 +381,10 @@ static bool sdjson_get_images(KcppImages& out, const char* key, const nlohmann::
     return true;
 }
 
+typedef enum {
+    DGL_DISABLED,
+    DGL_SHIFTED_TIMESTEP
+} dgl_mode_t;
 
 // local intermediate representation of the model loading parameters.
 struct SDLoadParams {
@@ -477,6 +482,10 @@ struct KcppLoadParams {
     int img_hard_limit = 0;
     int img_soft_limit = 0;
     bool photomaker_enabled = false;
+
+    // DGL support
+    dgl_mode_t dgl_mode = DGL_DISABLED;
+    int shifted_timestep = 0; // it _is_ a sdcpp param, but not load time
 };
 
 // sentinel values for fields not present in the request; fields without a
@@ -574,6 +583,7 @@ struct SDGenParams {
     bool is_vidgen      = false; // generated through the video path
     bool is_img2img     = false; // an input image is present
     bool is_passthrough = false; // one step at strength 0: return the input as-is
+    bool is_dgl         = false; // gen run through dgl
 
     // VAE tiling decision (image area vs. the load-time threshold)
     bool dotile       = false;
@@ -604,8 +614,10 @@ struct SDParams {
     SDLoadParams load_params;
     KcppLoadParams kcpp_load_params;
 
-    // owned sd_* resources of the loaded model, released here
+    // owned sd_* resources of the loaded model, released here. Either sd_ctx
+    // or dgl_ctx is set (not both): both would hold the loaded weights.
     sd_ctx_t* sd_ctx = nullptr;
+    sd_dgl_ctx_t* dgl_ctx = nullptr;
     sd_upscaler_t* upscaler_ctx = nullptr;
 
     ~SDParams() {
@@ -614,6 +626,10 @@ struct SDParams {
         if (sd_ctx != nullptr) {
             sd_ctx_free(sd_ctx);
             sd_ctx = nullptr;
+        }
+        if (dgl_ctx != nullptr) {
+            sd_dgl_ctx_free(dgl_ctx);
+            dgl_ctx = nullptr;
         }
         if (upscaler_ctx != nullptr) {
             sd_upscaler_free(upscaler_ctx);
@@ -2107,6 +2123,7 @@ static const LoadI32 load_i32[] = {
     {"tiled_vae_threshold",nullptr,             &LoadParams::tiled_vae_threshold},
     {"img_hard_limit",     nullptr,             &LoadParams::img_hard_limit},
     {"img_soft_limit",     nullptr,             &LoadParams::img_soft_limit},
+    {"shifted_timestep",   nullptr,             &LoadParams::shifted_timestep},
 };
 static const LoadBool load_bool[] = {
     {"use_mmap",           "enable_mmap",       &LoadParams::enable_mmap},
@@ -2114,6 +2131,178 @@ static const LoadBool load_bool[] = {
     {"flash_attention",    "flash_attn_mode",   &LoadParams::flash_attention, false},
     {"taesd",              nullptr,             &LoadParams::taesd},
 };
+
+// --- shifted-timestep DGL path ---------------------------------------------
+//
+// Models that need a shifted timestep distribution (e.g. NitroFusion) run
+// through a DGL script, because the C API exposes sample.shifted_timestep only
+// as an explicit-DGL parameter. One builder produces both the load-time
+// preload script and the per-request generation script from a shared loader
+// block, so the generation script's loader calls match the preload script's
+// exactly (the DGL resource cache keys on the full loader argument set, and
+// the preload run is what keeps the components resident). Strings are
+// substituted through sd::api::literal() — JSON escaping, which is also DGL
+// string escaping — so user-controlled prompts are safe. The fixed recipe
+// mirrors docs/dgl/sd/nitrosd-realism-nitrofusion.dgl: 1 step, euler_a,
+// sgm_uniform; the user-provided shift is the timestep_limit.
+
+// a DGL string literal for an embedded value (prompt, path, backend, ...)
+static std::string dgl_quote(const std::string& s) {
+    return sd::api::literal(nlohmann::json(s));
+}
+
+template<typename T>
+static std::string dgl_var(const char* name, const T& value) {
+    std::string res = std::string{"    "} + name + " = ";
+    if constexpr (std::is_same_v<std::decay_t<T>, std::string>) {
+        res += dgl_quote(value);
+    } else if constexpr (std::is_same_v<std::decay_t<T>, const char*> || std::is_same_v<std::decay_t<T>, char*>) {
+        res += dgl_quote(std::string(value ? value : ""));
+    } else {
+        res += std::to_string(value);
+    }
+    return res + "\n";
+}
+
+// the per-component placement/quant options shared by every loader call; the
+// backend/params_backend strings follow the same assignment syntax the C
+// context uses, so kcpp's load values pass through as-is
+static std::string dgl_component_options(const SDLoadParams& lp) {
+    // family is both the placement-independent model gate (a non-SDXL
+    // checkpoint fails here with a clear error) and the SDXL family id
+    std::string o = "family = \"sdxl\"";
+    if (!lp.backend.empty())        o += ", backend = " + dgl_quote(lp.backend);
+    if (!lp.params_backend.empty())  o += ", params_backend = " + dgl_quote(lp.params_backend);
+    if (!lp.flash_attn_mode.empty()) o += ", flash_attn_mode = " + dgl_quote(lp.flash_attn_mode);
+    if (lp.wtype != SD_TYPE_COUNT)   o += ", wtype = " + dgl_quote(sd_type_name(lp.wtype));
+    if (!lp.conv_direct_mode.empty())   o += ", conv_direct_mode = " + dgl_quote(lp.conv_direct_mode);
+    return o;
+}
+
+// the shared UNet/text-encoder/VAE loader block; a separate VAE/CLIP file is
+// used when provided, otherwise the single checkpoint is reused
+static std::string dgl_loader_block(const SDLoadParams& lp) {
+    const std::string model_path = dgl_quote(lp.model_path);
+    const std::string opts = dgl_component_options(lp);
+    const std::string vae_path = lp.vae_path.empty() ? model_path : dgl_quote(lp.vae_path);
+    std::string text_extra;
+    if (!lp.clip_l_path.empty()) text_extra += ", clip_l_path = " + dgl_quote(lp.clip_l_path);
+    if (!lp.clip_g_path.empty()) text_extra += ", clip_g_path = " + dgl_quote(lp.clip_g_path);
+
+    std::string block;
+    block += "    unet = load_unet(" + model_path + ", " + opts + ")\n";
+    block += "    text = load_text_encoder(" + model_path + ", " + opts + text_extra + ")\n";
+    // conv_scale 0.03125 is the SDXL VAE fp16 workaround (see the sdxl example)
+    block += "    vae = load_vae(" + vae_path + ", " + opts + ", conv_scale = 0.03125)\n";
+    return block;
+}
+
+static std::string dgl_preload_script(const SDLoadParams& lp) {
+    std::string s = "fn main() {\n";
+    s += dgl_loader_block(lp);
+    s += "    return { unet = unet, text = text, vae = vae }\n";
+    s += "}\n";
+    return s;
+}
+
+static constexpr char dgl_generation_block[] =
+"    shape = latent_shape(vae, width = width, height = height)\n"
+"    base = tensor::zeros(shape)\n"
+"    rng = make_rng(\"cuda\", seed = seed)\n"
+"    pos_text = encode_prompt(text, prompt, width = width, height = height)\n"
+"    sampling_predict = predictor(unet, pos_text)\n"
+"    sigmas = make_sigmas(sampling_predict, latent = base, steps = steps, scheduler = scheduler)\n"
+"    start = add_noise(sampling_predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])\n"
+"    options = { predict = sampling_predict, timestep_limit = timestep_limit }\n"
+"    predict = predictor(unet, pos_text, transform = nitrofusion_step, transform_args = options)\n"
+"    latent = sample(start, sigmas, predict = predict, method = method, rng = rng)\n"
+"    pixels = vae_decode(vae, unet_to_vae_latents(vae, latent))\n"
+"    return { image = pixels }\n";
+
+static constexpr char dgl_nitrofusion_fn[] =
+"fn nitrofusion_step(step, options) {\n"
+"    time_scale = options.timestep_limit / 1000\n"
+"    timestep = math::min(math::round(step.timestep * time_scale), 999)\n"
+"    t = timestep / 999\n"
+"    sigma = t_to_sigma(options.predict, t)\n"
+"    scales = denoiser_scalings(options.predict, sigma)\n"
+"    skip = scales.skip_scale * step.input_scale / scales.input_scale\n"
+"    return { timestep = timestep, skip_scale = skip, output_scale = scales.output_scale }\n"
+"}\n";
+
+static std::string dgl_generation_script(const SDLoadParams& lp, const SDGenParams& gp) {
+    std::stringstream ss;
+    // the var names stay aligned with the sd_get_generation_metadata extractor
+    ss
+        << "var {\n"
+        << dgl_var("model_path", lp.model_path)
+        << dgl_var("prompt", gp.prompt)
+        << dgl_var("seed", gp.seed)
+        << dgl_var("width", gp.width)
+        << dgl_var("height", gp.height)
+        << dgl_var("steps", 1)
+        << dgl_var("method", "euler_a")
+        << dgl_var("scheduler", "sgm_uniform")
+        << dgl_var("timestep_limit", gp.shifted_timestep)
+        << "}\n"
+        << dgl_nitrofusion_fn
+        << "\n"
+        << "fn main() {\n"
+        << dgl_loader_block(lp)
+        << dgl_generation_block
+        << "}\n";
+    return ss.str();
+}
+
+// configure a fresh DGL context the way create_sd_context configures its C
+// counterpart, then run the preload script (which loads the components into
+// the context's persistent cache and doubles as the model-type gate).
+static sd_dgl_ctx_t* create_dgl_context(const LoadParams& lp) {
+
+    // DGL shifted-timestep path. The POC supports the single-file
+    // checkpoint layout only: a separate diffusion_model file is
+    // rejected on purpose (most shifted-timestep models ship as one
+    // safetensors file), and LoRAs are unsupported in the DGL path.
+    if (!lp.diffusion_model_path.empty()) {
+        printf("\nError: DGL shifted-timestep mode does not support a separate diffusion_model file (load the model as a single checkpoint)!\n");
+        return nullptr;
+    }
+    if (lp.lora_map.items.size() > 0) {
+        printf("\nError: DGL shifted-timestep mode does not support LoRAs!\n");
+        return nullptr;
+    }
+    auto* ctx = sd_dgl_ctx_create();
+    if (ctx == nullptr) {
+        return nullptr;
+    }
+    auto set_check = [&](const char* key, const char* value) {
+        if (!sd_dgl_ctx_set(ctx, key, value)) {
+            printf("KCPP SD: DGL context option '%s' not set\n", key);
+        }
+    };
+    if (lp.n_threads > 0) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d", lp.n_threads);
+        set_check("n_threads", buf);
+    }
+    set_check("eager_load", "true");
+    if (lp.enable_mmap) set_check("enable_mmap", "true");
+    if (lp.auto_fit)     set_check("auto_fit", "true");
+    if (!lp.max_vram.empty()) set_check("max_vram", lp.max_vram.c_str());
+
+    const std::string script = dgl_preload_script(lp);
+    sd_dgl_result_t* result = nullptr;
+    const sd_status_t status = sd_dgl_run(ctx, script.c_str(), nullptr, 0, &result);
+    if (status != SD_STATUS_OK) {
+        const char* error = sd_dgl_error();
+        printf("KCPP SD: DGL preload failed (status %d)%s%s\n",
+            (int)status, (error ? ": " : ""), (error ? error : ""));
+        sd_dgl_ctx_free(ctx);
+        return nullptr;
+    }
+    sd_dgl_result_free(result);
+    return ctx;
+}
 
 // settle the load parameters into a context option set and create the
 // context; only members present in the request are set (absent = library
@@ -2377,24 +2566,37 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
     {
         // the full load aggregate, from the two stored halves
         LoadParams load_agg{lp, klp};
-        new_params->sd_ctx = create_sd_context(load_agg, present);
-    }
-
-    if (new_params->sd_ctx == nullptr) {
-        printf("\nError: Image generation failed to setup!\nMake sure you have ALL files required (e.g. VAE, T5, Clip...) or baked into the model!\n");
-        return false;
-    }
-
-    auto info_opt = get_model_info(new_params->sd_ctx);
-    if (!info_opt) {
-        printf("\nError: Image generation failed to probe the model, aborting load!\nMake sure you have ALL files required (e.g. VAE, T5, Clip...) or baked into the model!\n");
-        return false;
-    }
-    const auto& info = klp.info = *info_opt;
-
-    if (info.is_video_model)
-    {
-        printf("\nSetting to Video Generation Mode!\n");
+        if (klp.shifted_timestep > 0) {
+            printf("DGL mode enabled for shifted_timestep=%d\n", klp.shifted_timestep);
+            new_params->dgl_ctx = create_dgl_context(load_agg);
+            if (new_params->dgl_ctx == nullptr) {
+                printf("\nError: Image generation failed to setup the DGL context!\nMake sure you have an SDXL checkpoint (the DGL path is SDXL-only)!\n");
+                return false;
+            }
+            klp.dgl_mode = DGL_SHIFTED_TIMESTEP;
+            // hardcoded SDXL model_info: the DGL context has no engine to probe
+            auto& bits = klp.info;
+            bits = {};
+            bits.set_model_bits(SDVersion::VERSION_SDXL);
+            bits.vae_scale_factor = 8;
+            bits.spatial_multiple = 8 * 8; // 64
+            printf("\nSetting to DGL Shifted-Timestep Mode (SDXL, 1 step)!\n");
+        } else {
+            new_params->sd_ctx = create_sd_context(load_agg, present);
+            if (new_params->sd_ctx == nullptr) {
+                printf("\nError: Image generation failed to setup!\nMake sure you have ALL files required (e.g. VAE, T5, Clip...) or baked into the model!\n");
+                return false;
+            }
+            auto info_opt = get_model_info(new_params->sd_ctx);
+            if (!info_opt) {
+                printf("\nError: Image generation failed to probe the model, aborting load!\nMake sure you have ALL files required (e.g. VAE, T5, Clip...) or baked into the model!\n");
+                return false;
+            }
+            const auto& info = klp.info = *info_opt;
+            if (info.is_video_model) {
+                printf("\nSetting to Video Generation Mode!\n");
+            }
+        }
     }
 
     // load-time LoRAs stay in klp.lora_map and are merged (with their multipliers)
@@ -2436,7 +2638,11 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
     set_preview_images(0);
 
     sd_set_progress_callback(progress_callback, nullptr);
-    sd_set_generation_progress_callback(new_params->sd_ctx, generation_progress_callback, nullptr);
+    if (new_params->dgl_ctx != nullptr) {
+        sd_dgl_ctx_set_progress_callback(new_params->dgl_ctx, generation_progress_callback, nullptr);
+    } else {
+        sd_set_generation_progress_callback(new_params->sd_ctx, generation_progress_callback, nullptr);
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_sd_params_mux);
@@ -2901,7 +3107,13 @@ void sdtype_abort_generation() {
     {
         std::lock_guard<std::mutex> lock(g_sd_params_mux);
         // safe to call while holding the mutex: it's a signal-safe flag store
-        sd_cancel_generation(sd_params ? sd_params->sd_ctx : nullptr, SD_CANCEL_ALL);
+        if (sd_params) {
+            if (sd_params->dgl_ctx != nullptr) {
+                sd_dgl_ctx_cancel(sd_params->dgl_ctx);
+            } else {
+                sd_cancel_generation(sd_params->sd_ctx, SD_CANCEL_ALL);
+            }
+        }
     }
 }
 
@@ -3124,9 +3336,15 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     if (!info.has_clip_skip) {
         sd_field_reset(gp.clip_skip);
     }
-    if (!info.is_sdxl) {
-        // note this is currently broken anyway :-(
+
+    bool has_shifted_timestep = sd_field_is_set(gp.shifted_timestep);
+    if (!gp.is_dgl) {
+        if (has_shifted_timestep && !sd_is_quiet && sddebugmode) {
+            printf("shifted_timestep must be enabled through gendefaults; disabling\n");
+        }
         sd_field_reset(gp.shifted_timestep);
+    } else if (!has_shifted_timestep) {
+        gp.shifted_timestep = sd_params->kcpp_load_params.shifted_timestep;
     }
 
     gp.loras = gp.lora_map.get_lora_specs();
@@ -3424,6 +3642,19 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         return "KCPP SD: load image from memory failed!";
     }
 
+    if (!gp.is_passthrough && gp.is_dgl) {
+        // text-to-image only: media inputs were a viable path pre-DGL, so reject them
+        if (gp.is_img2img || gp.img_init_image.valid() || gp.img_mask.valid() ||
+                gp.img_extra_images.size() > 0 ||
+                gp.vid_start_frame.valid() || gp.vid_end_frame.valid()) {
+            return "KCPP SD: shifted-timestep mode is currently supported in text-to-image only";
+        }
+        // LoRAs are unsupported in the DGL path
+        if (gp.lora_map.items.size() > 0) {
+            return "KCPP SD: LoRAs are currently not supported with shifted-timestep mode";
+        }
+    }
+
     // strength is used for image-to-image and for video
     if (gp.is_img2img || gp.is_vidgen) {
         gp.strength = std::clamp(sd_field_value_or(gp.strength, 0.75f), 0.0f, 1.0f);
@@ -3556,6 +3787,8 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         }
     }
 
+    gp.is_dgl = sd_params->dgl_ctx != nullptr;
+
     sd_ctx_t* sd_ctx = sd_params->sd_ctx; // protected by no_concurrency mutex
 
     PromptImageRef prompt_image_ref;
@@ -3564,13 +3797,17 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         return sd_generation.error(resolve_error.c_str());
     }
 
+    // the DGL path has no C context for the prompt-image callback; it rejects
+    // media inputs in the branch below, so the ref stays empty there
     struct CleanupImageCallbackOnExit {
         sd_ctx_t* sd_ctx;
         ~CleanupImageCallbackOnExit() {
-            sd_set_prompt_image_callback(sd_ctx, nullptr, nullptr);
+            if (sd_ctx != nullptr) sd_set_prompt_image_callback(sd_ctx, nullptr, nullptr);
         }
     } cleanup_image_callback_onexit{sd_ctx};
-    sd_set_prompt_image_callback(sd_ctx, prompt_image_from_refs, &prompt_image_ref);
+    if (sd_ctx != nullptr) {
+        sd_set_prompt_image_callback(sd_ctx, prompt_image_from_refs, &prompt_image_ref);
+    }
 
     if(!gp.is_passthrough && !sd_is_quiet && sddebugmode==1) {
         if (gp.loras.size() > 0) {
@@ -3598,6 +3835,41 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         generated_num_results = 0;
         printf("\n[%s] No generation triggered, passthrough mode.\n", get_timestamp_str().c_str());
         fflush(stdout);
+    }
+    else if (gp.is_dgl)
+    {
+
+        std::string ts = get_timestamp_str();
+        if (!sd_is_quiet) {
+            printf("\n[%s] Generating Image (DGL shifted-timestep, 1 step)\n", ts.c_str());
+        }
+        fflush(stdout);
+
+        const std::string script = dgl_generation_script(sd_params->load_params, gp);
+
+        sd_dgl_result_t* dgl_result = nullptr;
+        const sd_status_t status = sd_dgl_run(sd_params->dgl_ctx, script.c_str(), nullptr, 0, &dgl_result);
+        if (status != SD_STATUS_OK || dgl_result == nullptr) {
+            if (dgl_result != nullptr) sd_dgl_result_free(dgl_result);
+            dgl_result = nullptr;
+            printf("KCPP SD: DGL generation failed (status %d): %s\n",
+                (int)status, sd_dgl_error());
+        }
+
+        if (dgl_result != nullptr) {
+            const sd_tensor_t* img = sd_dgl_result_tensor(dgl_result, "image");
+            if (img != nullptr) {
+                result_images.push_back(KcppImage::from_tensor(img));
+                nlohmann::json jsonresult = parse_generation_info(script.c_str());
+                // the extractor does not know about the timestep shift; fill it in
+                if (jsonresult.is_object()) {
+                    jsonresult["shifted_timestep"] = gp.shifted_timestep;
+                }
+                jsonresults.push_back(std::move(jsonresult));
+                generated_num_results = 1;
+            }
+            sd_dgl_result_free(dgl_result);
+        }
     }
     else if(gp.is_vidgen)
     {
