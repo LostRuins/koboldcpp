@@ -155,12 +155,10 @@ llama_memory_recurrent::llama_memory_recurrent(
         LLAMA_LOG_INFO("%s: %10s RS buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
 
-    if (is_empty()) {
-        if (n_rs_seq > 0) {
-            n_rs_seq  = 0;
-            rs_replay = false;
-            LLAMA_LOG_INFO("%s: disabling rollback snapshots because the memory module is empty\n", __func__);
-        }
+    if (is_empty() && this->n_rs_seq > 0) { //kcpp: fixed an assert bug with MTP draft model on qwen4
+        this->n_rs_seq  = 0;
+        this->rs_replay = false;
+        LLAMA_LOG_INFO("%s: disabling rollback snapshots because the memory module is empty\n", __func__);
     }
 
     {
