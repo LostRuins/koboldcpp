@@ -3057,6 +3057,13 @@ static void settle_gen_options(sd_opt_t* opt, const SDGenParams& gp)
 static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const KcppLoadParams& klp,
                                                       PromptImageRef& prompt_image_ref)
 {
+    // early check for explicitly provided parameters, before the
+    // resolution below potentially changes them
+    const bool maybe_passthrough = (
+            (sd_field_value_or(gp.sample_steps, 2) <= 1) &&
+            (sd_field_value_or(gp.vid_req_frames, 2) <= 1) &&
+            (sd_field_value_or(gp.strength, 1.f) <= 0.f));
+
     const auto& info = klp.info;
 
     sample_method_t sample_method = str_to_sample_method(gp.sample_method.c_str());
@@ -3418,8 +3425,7 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     gp.vid_fps         = sd_field_value_or(gp.vid_fps, 0);
 
     // a passthrough request returns the input image instead of generating
-    gp.is_passthrough = (gp.sample_steps<=1 && (sd_field_value_or(gp.strength, 0.f) <=0)
-            && gp.is_img2img && gp.vid_req_frames<=1 && gp.img_extra_images.size()==0);
+    gp.is_passthrough = maybe_passthrough && gp.is_img2img && gp.img_extra_images.size()==0;
     if (gp.is_passthrough && !gp.vid_start_frame.valid() && !gp.img_init_image.valid()) {
         return "KCPP SD: load image from memory failed!";
     }
