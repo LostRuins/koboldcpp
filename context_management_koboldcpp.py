@@ -1,0 +1,304 @@
+"""KoboldCpp adapter with backend-owned asynchronous compaction jobs.
+
+This replaces the prior synchronous adapter. It preserves the existing runtime
+protocol for configure/begin/archive/checkpoint/complete/rollover and moves only
+POST /compact into a durable background operation. Interactive generation is
+not moved to a background job.
+
+The KoboldCpp integration must pass its existing model-busy lock at construction:
+    context_management = KoboldCppContextManagement(model_lock=modelbusy)
+"""
+from __future__ import annotations
+
+import inspect
+import re
+import threading
+from typing import Any, Callable, Mapping, Optional
+from urllib.parse import unquote
+
+from context_management_runtime import ContextManagementRuntime
+from context_management_api import ContextManagementHTTPError
+from context_management_jobs import ContextManagementJobs, JobCancelled, JobError
+
+
+class KoboldCppContextManagement:
+    BASE = "/api/extra/context-management"
+
+    def __init__(
+        self,
+        runtime: Optional[ContextManagementRuntime] = None,
+        *,
+        model_lock: Any = None,
+        job_manager: Optional[ContextManagementJobs] = None,
+    ):
+        self.runtime = runtime or ContextManagementRuntime()
+        self.model_lock = model_lock
+        self.jobs = job_manager or ContextManagementJobs()
+
+    @staticmethod
+    def session_id(headers: Mapping[str, Any]) -> Optional[str]:
+        value = headers.get(ContextManagementRuntime.SESSION_HEADER)
+        return str(value).strip() if value else None
+
+    @staticmethod
+    def _body_object(body: Any) -> dict[str, Any]:
+        import json
+        if isinstance(body, bytes):
+            body = body.decode("utf-8")
+        if isinstance(body, str):
+            body = json.loads(body or "{}")
+        if body is None:
+            return {}
+        if not isinstance(body, dict):
+            raise ContextManagementHTTPError(400, "Request body must be a JSON object", "invalid_body")
+        return body
+
+    @staticmethod
+    def _raise_job_error(error: JobError) -> None:
+        raise ContextManagementHTTPError(error.status_code, str(error), error.code) from error
+
+    def get(
+        self,
+        path: str,
+        headers: Mapping[str, Any],
+        *,
+        parallelrequests: int = 1,
+    ) -> dict[str, Any]:
+        sid = self.session_id(headers)
+        operations_prefix = self.BASE + "/operations/"
+        if path.startswith(operations_prefix):
+            operation_id = unquote(path[len(operations_prefix):].strip("/"))
+            if not operation_id or "/" in operation_id:
+                raise ContextManagementHTTPError(404, "Unknown maintenance operation route", "not_found")
+            try:
+                return self.jobs.get(operation_id, sid or "")
+            except JobError as error:
+                self._raise_job_error(error)
+        result = self.runtime.get(path, sid)
+        if path == f"{self.BASE}/capabilities":
+            result["supports_parallel_compaction"] = False
+            result["supports_async_compaction_jobs"] = True
+            if int(parallelrequests) > 1:
+                result["supported"] = False
+                result["disabled_reason"] = (
+                    "Automatic context compaction is not enabled with continuous batching "
+                    "in this initial implementation. Set parallel requests to 1."
+                )
+        return result
+
+    def _acquire_model_lock(self, cancel_event: threading.Event, report: Callable[[dict[str, Any]], None]) -> None:
+        if self.model_lock is None:
+            raise JobError(
+                "Backend-owned compaction requires the KoboldCpp model-busy lock. "
+                "Initialize KoboldCppContextManagement(model_lock=modelbusy).",
+                "model_lock_unavailable",
+                501,
+            )
+        report({"phase": "waiting_for_model_lock", "completed_model_calls": 0})
+        while not cancel_event.is_set():
+            try:
+                acquired = self.model_lock.acquire(timeout=0.25)
+            except TypeError:
+                # Some lock implementations do not accept a timeout. Do not use
+                # an indefinite wait because queued jobs must remain cancellable.
+                acquired = self.model_lock.acquire(False)
+                if not acquired:
+                    cancel_event.wait(0.25)
+            if acquired:
+                return
+        raise JobCancelled("Compaction cancelled while waiting for the model lock")
+
+    def _create_job_runner(
+        self,
+        session_id: str,
+        body: dict[str, Any],
+        token_count: Callable[[str], int],
+        generate: Callable[..., Any],
+    ) -> Callable[[threading.Event, Callable[[dict[str, Any]], None]], dict[str, Any]]:
+        try:
+            parameters = inspect.signature(generate).parameters.values()
+            generate_accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+            generate_accepts_attempt = generate_accepts_kwargs or any(p.name == "attempt" for p in parameters)
+        except (TypeError, ValueError):
+            generate_accepts_attempt = False
+
+        def runner(cancel_event: threading.Event, report: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+            self._acquire_model_lock(cancel_event, report)
+            completed_model_calls = 0
+            try:
+                def cancellable_generate(prompt: str, max_output_tokens: int, **kwargs: Any) -> Any:
+                    nonlocal completed_model_calls
+                    if cancel_event.is_set():
+                        raise JobCancelled("Compaction cancelled at a generation boundary")
+                    completed_model_calls += 1
+                    phase_match = re.search(r"(?:PHASE|phase)\s*:\s*([^\r\n]+)", prompt)
+                    phase = phase_match.group(1).strip()[:80] if phase_match else "model_generation"
+                    report({"phase": phase, "completed_model_calls": completed_model_calls - 1, "active_model_call": completed_model_calls})
+                    if generate_accepts_attempt and "attempt" in kwargs:
+                        result = generate(prompt, max_output_tokens, attempt=kwargs["attempt"])
+                    else:
+                        result = generate(prompt, max_output_tokens)
+                    # Native generation is not interrupted mid-call. Cancellation
+                    # is honored immediately after the current safe generation step.
+                    if cancel_event.is_set():
+                        raise JobCancelled("Compaction cancelled after the active model generation completed")
+                    report({"phase": phase, "completed_model_calls": completed_model_calls, "active_model_call": None})
+                    return result
+
+                report({"phase": "compaction_running", "completed_model_calls": 0})
+                result = self.runtime.post(
+                    f"{self.BASE}/compact",
+                    session_id,
+                    body,
+                    token_count=token_count,
+                    generate=cancellable_generate,
+                )
+                if cancel_event.is_set():
+                    raise JobCancelled("Compaction cancelled before its result was committed")
+                if not isinstance(result, dict) or result.get("status") != "compacted" or not isinstance(result.get("compacted_state"), dict):
+                    raise JobError("Compaction runtime did not return a valid compacted state", "invalid_compaction_result", 500)
+                report({"phase": "result_ready", "completed_model_calls": completed_model_calls})
+                return result
+            finally:
+                self.model_lock.release()
+
+        return runner
+
+    def post(
+        self,
+        path: str,
+        headers: Mapping[str, Any],
+        body: Any,
+        *,
+        parallelrequests: int = 1,
+        token_count: Optional[Callable[[str], int]] = None,
+        generate: Optional[Callable[..., Any]] = None,
+    ) -> dict[str, Any]:
+        sid = self.session_id(headers)
+        operations_prefix = self.BASE + "/operations/"
+        if path.startswith(operations_prefix):
+            suffix = path[len(operations_prefix):].strip("/").split("/")
+            if len(suffix) != 2 or suffix[1] not in {"ack", "cancel"}:
+                raise ContextManagementHTTPError(404, "Unknown maintenance operation route", "not_found")
+            operation_id, action = unquote(suffix[0]), suffix[1]
+            try:
+                data = self._body_object(body)
+                if action == "cancel":
+                    return self.jobs.request_cancel(operation_id, sid or "")
+                return self.jobs.acknowledge(
+                    operation_id,
+                    sid or "",
+                    str(data.get("checkpoint_sha256", "")),
+                    str(data.get("ticket", "")) or None,
+                )
+            except JobError as error:
+                self._raise_job_error(error)
+
+        if path == f"{self.BASE}/compact":
+            if int(parallelrequests) > 1:
+                raise ContextManagementHTTPError(
+                    501,
+                    "Automatic context compaction is unavailable with continuous batching in this initial implementation",
+                    "parallel_compaction_unsupported",
+                )
+            if not sid:
+                raise ContextManagementHTTPError(400, "X-KoboldCpp-Session-ID is required", "missing_session_id")
+            if token_count is None or generate is None:
+                raise ContextManagementHTTPError(501, "Model compaction callbacks are unavailable", "compaction_unavailable")
+            try:
+                data = self._body_object(body)
+                ticket = str(data.get("ticket", ""))
+                if not ticket:
+                    raise ContextManagementHTTPError(400, "Maintenance ticket is required", "missing_ticket")
+                runner = self._create_job_runner(sid, data, token_count, generate)
+                return self.jobs.submit(sid, ticket, runner)
+            except JobError as error:
+                self._raise_job_error(error)
+
+        return self.runtime.post(
+            path,
+            sid,
+            body,
+            token_count=token_count,
+            generate=generate,
+        )
+
+    def preflight(
+        self,
+        headers: Mapping[str, Any],
+        genparams: Mapping[str, Any],
+        context_limit: int,
+        token_count_text: Callable[[str, bool], int],
+        *,
+        parallelrequests: int = 1,
+    ) -> dict[str, Any]:
+        if int(parallelrequests) > 1 and str(headers.get("X-KoboldCpp-Context-Management", "")).strip().lower() in {"1", "true", "yes", "on"}:
+            return {
+                "allowed": False,
+                "reason": "parallel_compaction_unsupported",
+                "status": None,
+                "prompt_tokens": -1,
+                "max_completion_tokens": 0,
+            }
+        return self.runtime.preflight_generation(
+            self.session_id(headers),
+            headers,
+            str(genparams.get("prompt", "") or ""),
+            str(genparams.get("memory", "") or ""),
+            int(context_limit),
+            token_count_text,
+        )
+
+    def record_generation(
+        self,
+        headers: Mapping[str, Any],
+        generation_result: Mapping[str, Any],
+        context_limit: int,
+    ) -> Optional[dict[str, Any]]:
+        return self.runtime.record_generation(
+            self.session_id(headers),
+            int(generation_result.get("prompt_tokens", 0) or 0),
+            int(generation_result.get("completion_tokens", 0) or 0),
+            int(context_limit),
+            headers,
+        )
+
+    @staticmethod
+    def error_payload(exc: Exception) -> tuple[int, dict[str, Any]]:
+        return ContextManagementRuntime.error_payload(exc)
+
+
+def make_native_compaction_generator(
+    native_generate: Callable[..., dict[str, Any]],
+    context_limit: int,
+) -> Callable[..., dict[str, Any]]:
+    """Preserve the existing KoboldCpp native-generator adapter contract.
+
+    The model lock is acquired by the job worker, not by this callback. The
+    callback therefore assumes its caller owns the shared model-busy lock.
+    """
+    def _generate(prompt: str, max_output_tokens: int, *, attempt: int = 0) -> dict[str, Any]:
+        retrying = int(attempt) > 0
+        result = native_generate(
+            {
+                "prompt": prompt,
+                "memory": "",
+                "max_context_length": int(context_limit),
+                "max_length": int(max_output_tokens),
+                "temperature": 0.25 if retrying else 0.1,
+                "top_k": 20 if retrying else 1,
+                "top_p": 0.95 if retrying else 1.0,
+                "rep_pen": 1.0,
+                "stop_sequence": [],
+                "ban_eos_token": False,
+            },
+            stream_flag=False,
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError("Native generator returned an invalid result")
+        return {
+            "status": result.get("status", -1),
+            "text": result.get("text", ""),
+            "completion_tokens": result.get("completion_tokens"),
+        }
+    return _generate
