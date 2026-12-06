@@ -2446,16 +2446,6 @@ static sd_ctx_t* create_sd_context(const LoadParams& lp, const std::set<std::str
             (int)status, (error ? ": " : ""), (error ? error : ""));
         ctx = nullptr;
     }
-    if (ctx != nullptr) {
-        const sd_status_t prep_status = sd_ctx_prepare(ctx);
-        if (prep_status != SD_STATUS_OK) {
-            const char* error = sd_get_last_error();
-            printf("KCPP SD: sd_ctx_prepare failed (status %d)%s%s\n",
-                (int)prep_status, (error ? ": " : ""), (error ? error : ""));
-            sd_ctx_free(ctx);
-            ctx = nullptr;
-        }
-    }
     sd_opt_free(opt); // the context retains its own configuration
     return ctx;
 }
