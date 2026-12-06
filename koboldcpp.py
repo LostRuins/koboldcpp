@@ -7241,7 +7241,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                     await asyncio.sleep(async_sleep_short)
                                     return
 
-                            if api_format in (4, 9) and genparams.get('sync_toolcall_potential_triggered', False):
+                            if api_format in (4, 7, 9) and genparams.get('sync_toolcall_potential_triggered', False):
                                 need_split_final_msg = False # the fake-stream path owns the final chunk
                             if need_split_final_msg: #we need to send one message without the finish reason, then send a finish reason with no msg to follow standards
                                 if api_format == 4:  # if oai chat, set format to expected openai streaming response
@@ -7313,7 +7313,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                     else:
                                         event_str = json.dumps({"model":modelNameToReturn,"created_at":created_at,"message":{"role":"assistant","content":ollama_content},"done":False})
                                     await self.send_ollama_stream_event(event_str)
-                                if streamDone:
+                                if streamDone and not genparams.get('sync_toolcall_potential_triggered', False):
                                     prompttokens = batch_final_result.prompt_tokens if using_batch_stream else handle.get_last_input_count()
                                     completion_tokens = current_token
                                     final_chunk = {"model":modelNameToReturn,"created_at":created_at,"done":True,"done_reason":currfinishreason,"total_duration":1,"load_duration":1,"prompt_eval_count":prompttokens,"prompt_eval_duration":1,"eval_count":completion_tokens,"eval_duration":1}
@@ -7421,7 +7421,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                     await asyncio.sleep(async_sleep_short) #this should keep things responsive
 
                 if streamDone:
-                    if api_format in (4, 9) and genparams.get('sync_toolcall_potential_triggered', False):
+                    if api_format in (4, 7, 9) and genparams.get('sync_toolcall_potential_triggered', False):
                         return # finish and usage follow after the buffered tool calls are parsed
                     if api_format == 4 or api_format == 3:  # if oai chat, send last [DONE] message consistent with openai format
                         strop = genparams.get("stream_options",None)
