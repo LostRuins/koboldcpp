@@ -1,4 +1,5 @@
-import hljs from 'highlight.js';
+import hljsCore from 'highlight.js/lib/core';
+import { all as languages } from 'lowlight';
 import {
 	NEWLINE,
 	DEFAULT_LANGUAGE,
@@ -8,6 +9,28 @@ import {
 	GT_REGEX,
 	FENCE_PATTERN
 } from '$lib/constants';
+
+const hljs = hljsCore.newInstance();
+const languageNames = Object.keys(languages).sort();
+
+// Match the full highlight.js build's registration order for auto-detection ties.
+const dependencies = {
+	asciidoc: 'xml',
+	dart: 'markdown',
+	erb: 'ruby',
+	erlang: 'erlang-repl',
+	mojolicious: 'perl',
+	tap: 'yaml'
+};
+
+for (const [language, dependency] of Object.entries(dependencies)) {
+	languageNames.splice(languageNames.indexOf(dependency), 1);
+	languageNames.splice(languageNames.indexOf(language), 0, dependency);
+}
+
+for (const name of languageNames) {
+	hljs.registerLanguage(name, languages[name]);
+}
 
 export interface IncompleteCodeBlock {
 	language: string;
