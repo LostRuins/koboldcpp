@@ -273,6 +273,7 @@ tool_call_pairs = [ #third element is optional str to match in chat template bef
     ("<tool_calls>", "</tool_calls>", "[BEGIN FINAL RESPONSE]", True), #apriel
     ("<|START_ACTION|>", "<|END_ACTION|>", "<|START_OF_TURN_TOKEN|>", True), #cohere
     ("<atem:function_calls>", "</atem:function_calls>", "<|eom|>", True), #muse glimmer
+    ("<|content_invoke_tool_json|>", "<|end_message|>", None, True), #inkling
     ("[TOOL_CALLS]", "", None, True), #devstral, mistral
 ]
 
@@ -287,6 +288,10 @@ address_header_formats = [
     {
         "required": ["<|message_model|>"],
         "markers": ["<|message_model|>", "<|content_text|>", "<|end_message|>"],
+        "pattern": r'<\|message_model\|>[^<]*(?=<\|content_invoke_tool_json\|>)',
+        "tail_start_pattern": r'<\|message_model\|>[^<]*$',
+        "tail_message_pattern": r'<\|message_model\|>[^<]*',
+        "tail_message_tag": "<|content_invoke_tool_json|>",
     },
 ]
 
@@ -6735,7 +6740,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                         tc["id"] = f"call_{random.randint(1000000, 9999999)}"
                         if tcarg is not None and not isinstance(tcarg, str):
                             tc["function"]["arguments"] = json.dumps(tcarg)
-                    recvtxt = extract_toolcall_prose_prefix_content(recvtxt)
+                    recvtxt = extract_toolcall_prose_prefix_content(strip_address_headers(recvtxt))
                     currfinishreason = "tool_calls"
                     utfprint(f"\nExecute Toolcall: {json.dumps(tool_calls)}",1)
         if recvtxt:
@@ -7128,8 +7133,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                             # Tool boundary detection for tool-capable chat completions.
                             # if triggered, stop real streaming, and let the buffered fakestreaming take over
                             if (api_format == 4 or api_format == 7 or api_format == 9) and using_openai_tools:
-                                tokenStr = tokenReserve + tokenStr
-                                tokenReserve = ""
+                                # Keep partial markers reserved until the next chunk completes them.
                                 if tool_segment_tag in tokenStr:
                                     if not genparams.get("sync_toolcall_potential_triggered",False):
                                         sync_potential_toolcall_splitmatch = tool_segment_tag
