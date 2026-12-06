@@ -5529,9 +5529,9 @@ ws ::= | " " | "\n" [ \t]{0,20}
     #api format 1=basic,2=kai,3=oai,4=oai-chat,5=interrogate,6=ollama,7=ollamachat,8=oai-responses,9=anthropic-messages
     apply_forced_sysprompt(genparams, api_format)
     #alias all nonstandard alternative names for rep pen.
-    rp1 = float(genparams.get('repeat_penalty', 1.0))
-    rp2 = float(genparams.get('repetition_penalty', 1.0))
-    rp3 = float(genparams.get('rep_pen', 1.0))
+    rp1 = tryparsefloat(genparams.get('repeat_penalty', 1.0), 1.0)
+    rp2 = tryparsefloat(genparams.get('repetition_penalty', 1.0), 1.0)
+    rp3 = tryparsefloat(genparams.get('rep_pen', 1.0), 1.0)
     rp_max = max(rp1,rp2,rp3)
     genparams["rep_pen"] = rp_max
     if "use_default_badwordsids" in genparams and "ban_eos_token" not in genparams:
@@ -5539,8 +5539,8 @@ ws ::= | " " | "\n" [ \t]{0,20}
 
     if api_format==1:
         genparams["prompt"] = genparams.get('text', "")
-        genparams["top_k"] = int(genparams.get('top_k', 100))
-        genparams["max_length"] = int(genparams.get('max', args.defaultgenamt))
+        genparams["top_k"] = tryparseint(genparams.get('top_k', 100), 100)
+        genparams["max_length"] = tryparseint(genparams.get('max', args.defaultgenamt), args.defaultgenamt)
 
     elif api_format==2: #note: kobold api does not support tool calling
         adapter_obj = {} if chatcompl_adapter is None else chatcompl_adapter
@@ -5551,7 +5551,7 @@ ws ::= | " " | "\n" [ \t]{0,20}
         default_adapter = {} if chatcompl_adapter is None else chatcompl_adapter
         adapter_obj = genparams.get('adapter', default_adapter)
         default_max_tok = (genparams.get("max_length", args.defaultgenamt) if (api_format==4 or api_format==7) else args.defaultgenamt)
-        oaiml = tryparseint(genparams.get('max_tokens', genparams.get('max_completion_tokens', default_max_tok)),default_max_tok)
+        oaiml = tryparseint(genparams.get('max_tokens'), tryparseint(genparams.get('max_completion_tokens'), default_max_tok))
         genparams["max_length"] = genparams.get('max_length', oaiml)
         if genparams["max_length"] <= 0:
             genparams["max_length"] = default_max_tok
