@@ -16,6 +16,7 @@
 #include "core/runner_cache.h"
 #include "core/tensor.hpp"
 #include "device_residency_manager.h"
+#include "weights/capacity.h"
 
 namespace sd {
     struct ComputeTask {
@@ -27,12 +28,15 @@ namespace sd {
         std::vector<std::pair<ggml_tensor*, std::string>> debug_tensors;
         int n_threads  = 1;
         bool no_return = false;
+        // The caller retries capacity failures with less work, so they are not logged as errors.
+        bool capacity_failure_recoverable = false;
         std::function<bool()> read_outputs;
     };
 
     struct ComputeResult {
         ggml_status status = GGML_STATUS_FAILED;
         Tensor<float> output;
+        std::string device_memory_error;
     };
 
     class ExecutionSession {
@@ -57,6 +61,8 @@ namespace sd {
         size_t logged_segment_count_ = 0;
         bool started_                = false;
         bool executing_              = false;
+        bool segmented_compute_      = false;
+        bool prefetch_enabled_       = false;
 
         size_t resident_bytes(ggml_backend_t backend) const;
         uintptr_t owner_id() const { return reinterpret_cast<uintptr_t>(this); }
@@ -76,7 +82,7 @@ namespace sd {
         void set_runtime_backends(const std::vector<ggml_backend_t>& backends);
     };
 
-    class ExecutionEngine {
+    class ExecutionEngine final : public weights::CapacityProvider {
         friend class GraphExecution;
 
         std::map<uintptr_t, std::unique_ptr<ExecutionSession>> sessions_;
@@ -98,9 +104,28 @@ namespace sd {
                              const DeviceMemoryRequest& request,
                              const std::vector<ggml_tensor*>& required_params,
                              const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-                             const std::vector<ggml_tensor*>& protected_params);
+                             const std::vector<ggml_tensor*>& protected_params,
+                             std::string* device_memory_error = nullptr);
+        bool reserve(const DeviceMemoryRequest& request,
+                     const std::vector<ggml_tensor*>& required_params,
+                     const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                     const std::vector<ggml_tensor*>& protected_params,
+                     std::string* device_memory_error) override {
+            return manager_ && ensure_capacity(*manager_, request, required_params, preferred_eviction_order, protected_params,
+                                               device_memory_error);
+        }
         // Graphs, input data and output callbacks remain borrowed until execute returns.
         ComputeResult execute(ExecutionSession& session, const ComputeTask& task);
+        // Returns idle buffer pool memory the request needs on each of its devices.
+        void trim_buffer_pool(const DeviceResidencyManager& manager,
+                              const DeviceMemoryRequest& request,
+                              const std::vector<ggml_tensor*>& params) const;
+        // Workspace bytes ensure_capacity() can release from other idle sessions on the backend.
+        size_t idle_workspace_bytes(uintptr_t owner_id, ggml_backend_t backend) const;
+        // Whether ensure_capacity() can make the request fit: reclaimable weights plus idle workspaces.
+        bool fits_after_reclaim(const DeviceResidencyManager& manager,
+                                const DeviceMemoryRequest& request,
+                                const std::vector<ggml_tensor*>& params) const;
     };
 }
 

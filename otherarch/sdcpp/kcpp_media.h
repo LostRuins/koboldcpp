@@ -6,8 +6,14 @@
 // interleaved buffers for the sdcpp boundary (the [C,W,H]/[C,N] tensor shape
 // of the library's sd_tensor_t handles is metadata only — the library reads
 // the buffer as an interleaved sd::Image/sd::Audio), and from_tensor copies
-// sdcpp result tensors back. All operations are read-only: derived media
-// (resize, flipped_mask) are new objects and never mutate their source.
+// sdcpp result tensors back. Operations are read-only: derived media
+// (resize, fit, flipped_mask) are new objects and never mutate their source.
+// The one controlled exception is the in-place KcppImages::from_tensors, which
+// rewrites a list's frames by recycling the frames' old pixel buffers (a
+// slot's old buffer is refilled for a later slot of the same call). A list
+// must therefore not be copied across such a call: the copy's frames alias
+// the buffers that get refilled. Copies made and used between calls (the
+// usual case, e.g. an encoder invoked from the consumer thread) are fine.
 // Borrowed views keep their owner alive through the shared_ptr, so they
 // remain valid as long as the media object itself.
 //
@@ -35,6 +41,11 @@ struct KcppImage {
     // HWC, interleaved. Non-owning views alias the owner through the
     // shared_ptr's control block.
     std::shared_ptr<const uint8_t> px;
+    // set by make_owned (and shared by copies of the image): this image owns
+    // its pixels in a buffer that px aliases; the in-place
+    // KcppImages::from_tensors swaps these buffers between frames; null for
+    // borrowed or externally-owned views
+    std::shared_ptr<std::vector<uint8_t>> owned_px;
 
     bool valid() const { return w > 0 && h > 0 && c > 0 && px != nullptr; }
     const uint8_t* data() const { return px.get(); }
@@ -48,10 +59,21 @@ struct KcppImage {
     // video tensor; null image on an invalid source
     static KcppImage from_tensor(const sd_tensor_t* tensor, int frame = 0);
 
+    // a view over owned pixel storage (px aliases storage->data()); used by
+    // the in-place KcppImages::from_tensors, which swaps these buffers
+    // between frames
+    static KcppImage make_owned(uint32_t w, uint32_t h, uint32_t c,
+                                std::shared_ptr<std::vector<uint8_t>> storage);
+
     // center-crop to the target aspect, resize to exact w/h, convert to c
     // channels; short-circuits when the target already matches; null image
     // on failure
     KcppImage resize(uint32_t w, uint32_t h, uint32_t c) const;
+
+    // scale down so the long edge fits in max_dimension, preserving the
+    // aspect ratio (0 = no limit); already-fitting images are returned
+    // unchanged; null image on failure
+    KcppImage fit(uint32_t max_dimension) const;
 
     // per-pixel inversion (255 - v); 1-channel images only
     KcppImage flipped_mask() const;
@@ -83,6 +105,14 @@ struct KcppImages {
     // failed frame resize.
     static KcppImages from_tensors(const sd_tensor_t* const* frames, int count,
                                    uint32_t max_dimension = 0);
+
+    // in-place version of the above: rewrites `images` with the frame copies
+    // by recycling pixel buffers; one temporary buffer circulates through the
+    // loop (a slot's old buffer becomes the next temp), so a whole call
+    // allocates a single new pixel buffer; every frame is owned after the
+    // call. The list must not be copied across the call (see the file note).
+    static void from_tensors(KcppImages& images, const sd_tensor_t* const* frames,
+                             int count, uint32_t max_dimension = 0);
 
     bool empty() const { return items_.empty(); }
     size_t size() const { return items_.size(); }

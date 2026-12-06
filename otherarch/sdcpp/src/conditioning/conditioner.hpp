@@ -3,14 +3,20 @@
 
 #include <cinttypes>
 #include <cmath>
+#include <functional>
 #include <iomanip>
 #include <iterator>
 #include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include "conditioning/conditioner.h"
 #include "conditioning/prompt_input.h"
+#include "conditioning/prompt_templates.h"
+#include "conditioning/textual_inversion.h"
 #include "core/ggml_tensor_utils.h"
+#include "core/image_geometry.h"
+#include "core/image_tensor.h"
 
 #include "core/tensor_ggml.hpp"
 #include "core/util.h"
@@ -18,152 +24,12 @@
 #include "model/te/clip.hpp"
 #include "model/te/llada_image_te.hpp"
 #include "model/te/llm.hpp"
+#include "model/te/ltx_connector.hpp"
 #include "model/te/ming_image_te.hpp"
-#include "model/te/ph3_image_connector.hpp"
 #include "model/te/t5.hpp"
 #include "model_loader.h"
 #include "tokenizers/sensenova_u1_tokenizer.h"
 #include "tokenizers/tokenizer_config.h"
-
-struct SDCondition {
-    sd::Tensor<float> c_crossattn;
-    sd::Tensor<float> c_vector;
-    sd::Tensor<float> c_concat;
-    sd::Tensor<int32_t> c_t5_ids;
-    sd::Tensor<float> c_t5_weights;
-    sd::Tensor<int32_t> c_input_ids;
-    sd::Tensor<int32_t> c_position_ids;
-    sd::Tensor<int32_t> c_token_types;
-    sd::Tensor<int32_t> c_vinput_mask;
-    std::vector<std::pair<int, sd::Tensor<float>>> c_image_embeds;
-    std::vector<sd::Tensor<float>> c_ref_images;
-    std::vector<sd::Tensor<float>> c_ref_audios;
-    std::vector<MiniMaxH3ReferenceBlock> c_reference_blocks;
-
-    std::vector<sd::Tensor<float>> extra_c_crossattns;
-
-    SDCondition() = default;
-
-    SDCondition(sd::Tensor<float> c_crossattn,
-                sd::Tensor<float> c_vector,
-                sd::Tensor<float> c_concat)
-        : c_crossattn(std::move(c_crossattn)), c_vector(std::move(c_vector)), c_concat(std::move(c_concat)) {}
-
-    bool empty() const {
-        if (!c_crossattn.empty() || !c_vector.empty() || !c_concat.empty() ||
-            !c_t5_ids.empty() || !c_t5_weights.empty() ||
-            !c_input_ids.empty() || !c_position_ids.empty() ||
-            !c_token_types.empty() || !c_vinput_mask.empty()) {
-            return false;
-        }
-
-        for (const auto& image_embed : c_image_embeds) {
-            if (!image_embed.second.empty()) {
-                return false;
-            }
-        }
-
-        for (const auto& tensor : c_ref_images) {
-            if (!tensor.empty()) {
-                return false;
-            }
-        }
-
-        for (const auto& tensor : c_ref_audios) {
-            if (!tensor.empty()) {
-                return false;
-            }
-        }
-
-        for (const auto& tensor : extra_c_crossattns) {
-            if (!tensor.empty()) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-};
-
-enum class MiniMaxH3PresentationKind {
-    IMAGE,
-    VIDEO,
-    AUDIO,
-};
-
-struct MiniMaxH3PresentationItem {
-    MiniMaxH3PresentationKind kind = MiniMaxH3PresentationKind::IMAGE;
-    std::vector<sd::Tensor<float>> frames;
-    std::vector<float> timestamps;
-};
-
-static inline sd::Tensor<float> apply_token_weights(sd::Tensor<float> hidden_states,
-                                                    const std::vector<float>& weights) {
-    if (hidden_states.empty()) {
-        return hidden_states;
-    }
-
-    bool all_one = true;
-    for (float weight : weights) {
-        if (weight != 1.0f) {
-            all_one = false;
-            break;
-        }
-    }
-    if (all_one) {
-        return hidden_states;
-    }
-
-    if (hidden_states.dim() == 1) {
-        hidden_states.unsqueeze_(1);
-    }
-
-    GGML_ASSERT(static_cast<size_t>(hidden_states.shape()[1]) == weights.size());
-
-    float original_mean = hidden_states.mean();
-    auto chunk_weights  = sd::Tensor<float>::from_vector(weights);
-    chunk_weights.reshape_({1, static_cast<int64_t>(weights.size())});
-    hidden_states *= chunk_weights;
-    float new_mean = hidden_states.mean();
-    if (std::isfinite(original_mean) && std::isfinite(new_mean) && new_mean != 0.0f) {
-        hidden_states *= (original_mean / new_mean);
-    }
-
-    return hidden_states;
-}
-
-struct ConditionerParams {
-    std::string text;
-    const sd::PromptInput* prompt_input                                 = nullptr;
-    int clip_skip                                                       = -1;
-    int width                                                           = -1;
-    int height                                                          = -1;
-    bool zero_out_masked                                                = false;
-    const std::vector<sd::Tensor<float>>* ref_images                    = nullptr;  // for qwen image edit
-    const std::vector<MiniMaxH3PresentationItem>* minimax_h3_references = nullptr;
-    RefImageParams ref_image_params;
-};
-
-struct Conditioner {
-    virtual int resolve_clip_skip(int) const { return 0; }
-    virtual bool supports_prompt_images() const { return false; }
-    virtual ~Conditioner() = default;
-
-public:
-    virtual SDCondition get_learned_condition(int n_threads,
-                                              const ConditionerParams& conditioner_params) = 0;
-    virtual void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors)           = 0;
-    virtual void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops) {}
-    virtual void set_max_graph_vram_bytes(size_t max_vram_bytes) {}
-    virtual void set_runtime_backends(const std::vector<ggml_backend_t>& backends) {}
-    virtual void set_graph_cut_layer_split_enabled(bool enabled) {}
-    virtual void set_graph_cut_layer_split_backend_vram_limits(const std::vector<size_t>& limits) {}
-    virtual void get_layer_split_param_tensors(std::map<std::string, ggml_tensor*>& tensors) {}
-    virtual void set_flash_attention_enabled(bool enabled) = 0;
-    virtual void set_scale_overrides(float linear_scale, float attn_scale) {}
-    virtual void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) {}
-    virtual void runner_end() {}
-};
 
 // ldm.modules.encoders.modules.FrozenCLIPEmbedder
 // Ref: https://github.com/AUTOMATIC1111/stable-diffusion-webui/blob/cad87bf4e3e0b0a759afa94e933527c3123d59bc/modules/sd_hijack_clip.py#L283
@@ -246,10 +112,10 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
         }
     }
 
-    void set_flash_attention_enabled(bool enabled) override {
-        text_model->set_flash_attention_enabled(enabled);
+    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
+        visit(*text_model);
         if (sd_version_is_sdxl(version)) {
-            text_model2->set_flash_attention_enabled(enabled);
+            visit(*text_model2);
         }
     }
 
@@ -310,30 +176,8 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
         ggml_type embd2_type = text_model2 ? text_model2->model.get_token_embed_weight()->type : embd_type;
         int64_t hidden_size  = text_model->model.hidden_size;
         int64_t hidden_size2 = text_model2 ? text_model2->model.hidden_size : 0;
-        auto on_load         = [&](const TensorStorage& tensor_storage, ggml_tensor** dst_tensor) {
-            if (tensor_storage.ne[0] == hidden_size) {
-                embd = ggml_new_tensor_2d(embd_ctx.get(), embd_type, hidden_size, tensor_storage.n_dims > 1 ? tensor_storage.ne[1] : 1);
-                if (embd == nullptr) {
-                    return false;
-                }
-                *dst_tensor = embd;
-            } else if (text_model2) {
-                if (tensor_storage.ne[0] == hidden_size2) {
-                    embd2 = ggml_new_tensor_2d(embd_ctx.get(), embd2_type, hidden_size2, tensor_storage.n_dims > 1 ? tensor_storage.ne[1] : 1);
-                    if (embd2 == nullptr) {
-                        return false;
-                    }
-                    *dst_tensor = embd2;
-                } else {
-                    LOG_VERBOSE("embedding skipped, wrong hidden size, got %i, expected %i or %i", tensor_storage.ne[0], hidden_size, hidden_size2);
-                }
-            } else {
-                LOG_VERBOSE("embedding skipped, wrong hidden size, got %i, expected %i", tensor_storage.ne[0], hidden_size);
-            }
-            return true;
-        };
-        model_loader.set_n_threads(1);
-        if (!model_loader.load_tensors(on_load)) {
+        if (!sd::read_textual_inversion(model_loader, embd_ctx.get(), hidden_size, hidden_size2,
+                                        embd_type, embd2_type, embd, embd2)) {
             LOG_ERROR("embedding '%s' failed", embd_name.c_str());
             return false;
         }
@@ -397,9 +241,14 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
     }
 
     std::pair<std::vector<int>, std::vector<float>> tokenize(std::string text,
-                                                             size_t min_length          = 0,
-                                                             size_t max_length          = 0,
-                                                             bool allow_overflow_expand = true) {
+                                                             size_t min_length                     = 0,
+                                                             size_t max_length                     = 0,
+                                                             bool allow_overflow_expand            = true,
+                                                             const sd::PromptInput* input          = nullptr,
+                                                             const sd::TextualInversion* inversion = nullptr) {
+        sd::PromptInputTemplate prompt_template(input);
+        if (input)
+            text = prompt_template.text;
         auto parsed_attention = parse_prompt_attention(text);
 
         {
@@ -438,7 +287,20 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
             }
 
             std::vector<int> curr_tokens;
-            if (!tokenizer->encode(curr_text, curr_tokens, on_new_token_cb)) {
+            if (inversion) {
+                for (const auto& part : prompt_template.expand(curr_text)) {
+                    if (part.type == sd::PromptPart::Type::TEXT) {
+                        std::vector<int> text_tokens;
+                        if (!tokenizer->encode(part.content, text_tokens))
+                            return {};
+                        curr_tokens.insert(curr_tokens.end(), text_tokens.begin(), text_tokens.end());
+                    } else if (part.type == sd::PromptPart::Type::EMBEDDING) {
+                        const auto& range = inversion->token_ranges.at(part.content);
+                        for (int i = range.first; i < range.second; ++i)
+                            curr_tokens.push_back(text_model->model.vocab_size + i);
+                    }
+                }
+            } else if (!tokenizer->encode(curr_text, curr_tokens, on_new_token_cb)) {
                 return {};
             }
             tokens.insert(tokens.end(), curr_tokens.begin(), curr_tokens.end());
@@ -461,7 +323,8 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                              int clip_skip,
                                              int width,
                                              int height,
-                                             bool zero_out_masked = false) {
+                                             bool zero_out_masked                  = false,
+                                             const sd::TextualInversion* inversion = nullptr) {
         int64_t t0 = ggml_time_ms();
         sd::Tensor<float> hidden_states;  // [n_token, hidden_size] or [n_token, hidden_size + hidden_size2]
         sd::Tensor<float> pooled;
@@ -501,8 +364,11 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                                                max_token_idx,
                                                                false,
                                                                clip_skip,
-                                                               false);
-                GGML_ASSERT(!chunk_hidden_states.empty());
+                                                               false,
+                                                               inversion ? &inversion->first : nullptr);
+                if (chunk_hidden_states.empty()) {
+                    return {};
+                }
                 if (sd_version_is_sdxl(version)) {
                     auto chunk_hidden_states2 = text_model2->compute(n_threads,
                                                                      input_ids2,
@@ -511,8 +377,11 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                                                      max_token_idx,
                                                                      false,
                                                                      clip_skip,
-                                                                     false);
-                    GGML_ASSERT(!chunk_hidden_states2.empty());
+                                                                     false,
+                                                                     inversion ? &inversion->second : nullptr);
+                    if (chunk_hidden_states2.empty()) {
+                        return {};
+                    }
                     chunk_hidden_states = sd::ops::concat(chunk_hidden_states, chunk_hidden_states2, 0);
 
                     if (chunk_idx == 0) {
@@ -523,14 +392,17 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                                       max_token_idx,
                                                       true,
                                                       clip_skip,
-                                                      false);
-                        GGML_ASSERT(!pooled.empty());
+                                                      false,
+                                                      inversion ? &inversion->second : nullptr);
+                        if (pooled.empty()) {
+                            return {};
+                        }
                     }
                 }
                 int64_t t1 = ggml_time_ms();
                 LOG_VERBOSE("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
 
-                chunk_hidden_states = apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
+                chunk_hidden_states = sd::apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
 
                 if (zero_out_masked) {
                     chunk_hidden_states.fill_(0.0f);
@@ -579,7 +451,11 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
 
     SDCondition get_learned_condition(int n_threads,
                                       const ConditionerParams& conditioner_params) override {
-        auto tokens_and_weights = tokenize(conditioner_params.text, text_model->model.n_token, text_model->model.n_token, true);
+        const auto* inversion = conditioner_params.textual_inversion.get();
+        if (inversion)
+            conditioner_params.textual_inversion->load(text_model->model.hidden_size, text_model2 ? text_model2->model.hidden_size : 0);
+        auto tokens_and_weights = tokenize(conditioner_params.text, text_model->model.n_token, text_model->model.n_token, true,
+                                           inversion ? conditioner_params.prompt_input : nullptr, inversion);
         if (tokens_and_weights.first.empty()) {
             return {};
         }
@@ -591,7 +467,7 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                             conditioner_params.clip_skip,
                                             conditioner_params.width,
                                             conditioner_params.height,
-                                            conditioner_params.zero_out_masked);
+                                            conditioner_params.zero_out_masked, inversion);
     }
 };
 
@@ -764,15 +640,15 @@ struct SD3CLIPEmbedder : public Conditioner {
         }
     }
 
-    void set_flash_attention_enabled(bool enabled) override {
+    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
         if (clip_l) {
-            clip_l->set_flash_attention_enabled(enabled);
+            visit(*clip_l);
         }
         if (clip_g) {
-            clip_g->set_flash_attention_enabled(enabled);
+            visit(*clip_g);
         }
         if (t5) {
-            t5->set_flash_attention_enabled(enabled);
+            visit(*t5);
         }
     }
 
@@ -959,8 +835,9 @@ struct SD3CLIPEmbedder : public Conditioner {
                                                         false,
                                                         clip_skip,
                                                         false);
-                GGML_ASSERT(!chunk_hidden_states_l.empty());
-                chunk_hidden_states_l = ::apply_token_weights(std::move(chunk_hidden_states_l), chunk_weights);
+                if (chunk_hidden_states_l.empty())
+                    return {};
+                chunk_hidden_states_l = sd::apply_token_weights(std::move(chunk_hidden_states_l), chunk_weights);
 
                 if (chunk_idx == 0) {
                     auto it       = std::find(chunk_tokens.begin(), chunk_tokens.end(), clip_l_tokenizer->EOS_TOKEN_ID);
@@ -973,7 +850,8 @@ struct SD3CLIPEmbedder : public Conditioner {
                                                     true,
                                                     clip_skip,
                                                     false);
-                    GGML_ASSERT(!pooled_l.empty());
+                    if (pooled_l.empty())
+                        return {};
                 }
             } else {
                 chunk_hidden_states_l = sd::Tensor<float>::zeros({768, static_cast<int64_t>(chunk_len), 1});
@@ -1002,8 +880,9 @@ struct SD3CLIPEmbedder : public Conditioner {
                                                         false,
                                                         clip_skip,
                                                         false);
-                GGML_ASSERT(!chunk_hidden_states_g.empty());
-                chunk_hidden_states_g = ::apply_token_weights(std::move(chunk_hidden_states_g), chunk_weights);
+                if (chunk_hidden_states_g.empty())
+                    return {};
+                chunk_hidden_states_g = sd::apply_token_weights(std::move(chunk_hidden_states_g), chunk_weights);
 
                 if (chunk_idx == 0) {
                     auto it       = std::find(chunk_tokens.begin(), chunk_tokens.end(), clip_g_tokenizer->EOS_TOKEN_ID);
@@ -1016,7 +895,8 @@ struct SD3CLIPEmbedder : public Conditioner {
                                                     true,
                                                     clip_skip,
                                                     false);
-                    GGML_ASSERT(!pooled_g.empty());
+                    if (pooled_g.empty())
+                        return {};
                 }
             } else {
                 chunk_hidden_states_g = sd::Tensor<float>::zeros({1280, static_cast<int64_t>(chunk_len), 1});
@@ -1039,8 +919,9 @@ struct SD3CLIPEmbedder : public Conditioner {
                                                      input_ids,
                                                      sd::Tensor<float>(),
                                                      false);
-                GGML_ASSERT(!chunk_hidden_states_t5.empty());
-                chunk_hidden_states_t5 = ::apply_token_weights(std::move(chunk_hidden_states_t5), chunk_weights);
+                if (chunk_hidden_states_t5.empty())
+                    return {};
+                chunk_hidden_states_t5 = sd::apply_token_weights(std::move(chunk_hidden_states_t5), chunk_weights);
             } else {
                 chunk_hidden_states_t5 = sd::Tensor<float>::zeros({4096, static_cast<int64_t>(chunk_len), 1});
             }
@@ -1063,7 +944,7 @@ struct SD3CLIPEmbedder : public Conditioner {
             }
 
             int64_t t1 = ggml_time_ms();
-            LOG_VERBOSE("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
+            LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
             if (zero_out_masked) {
                 chunk_hidden_states.fill_(0.0f);
             }
@@ -1190,12 +1071,12 @@ struct FluxCLIPEmbedder : public Conditioner {
         }
     }
 
-    void set_flash_attention_enabled(bool enabled) override {
+    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
         if (clip_l) {
-            clip_l->set_flash_attention_enabled(enabled);
+            visit(*clip_l);
         }
         if (t5) {
-            t5->set_flash_attention_enabled(enabled);
+            visit(*t5);
         }
     }
 
@@ -1354,7 +1235,7 @@ struct FluxCLIPEmbedder : public Conditioner {
                     LOG_ERROR("Flux T5 encoding failed at chunk %d/%zu", chunk_idx + 1, chunk_count);
                     return {};
                 }
-                chunk_hidden_states = ::apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
+                chunk_hidden_states = sd::apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
                 if (zero_out_masked) {
                     chunk_hidden_states.fill_(0.0f);
                 }
@@ -1363,7 +1244,7 @@ struct FluxCLIPEmbedder : public Conditioner {
             }
 
             int64_t t1 = ggml_time_ms();
-            LOG_VERBOSE("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
+            LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
             if (!hidden_states.empty()) {
                 hidden_states = sd::ops::concat(hidden_states, chunk_hidden_states, 1);
             } else {
@@ -1475,9 +1356,9 @@ struct T5CLIPEmbedder : public Conditioner {
         }
     }
 
-    void set_flash_attention_enabled(bool enabled) override {
+    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
         if (t5) {
-            t5->set_flash_attention_enabled(enabled);
+            visit(*t5);
         }
     }
 
@@ -1597,8 +1478,9 @@ struct T5CLIPEmbedder : public Conditioner {
                                                    input_ids,
                                                    t5_attn_mask_chunk,
                                                    false);
-            GGML_ASSERT(!chunk_hidden_states.empty());
-            chunk_hidden_states = apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
+            if (chunk_hidden_states.empty())
+                return {};
+            chunk_hidden_states = sd::apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
 
             if (zero_out_masked) {
                 auto chunk_mask_tensor = sd::Tensor<float>::from_vector(chunk_mask)
@@ -1607,7 +1489,7 @@ struct T5CLIPEmbedder : public Conditioner {
             }
 
             int64_t t1 = ggml_time_ms();
-            LOG_VERBOSE("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
+            LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
 
             if (!hidden_states.empty()) {
                 hidden_states = sd::ops::concat(hidden_states, chunk_hidden_states, 1);
@@ -1695,9 +1577,9 @@ struct MiniT2IConditioner : public Conditioner {
         }
     }
 
-    void set_flash_attention_enabled(bool enabled) override {
+    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
         if (t5) {
-            t5->set_flash_attention_enabled(enabled);
+            visit(*t5);
         }
     }
 
@@ -1732,14 +1614,8 @@ struct MiniT2IConditioner : public Conditioner {
         if (!tokenizer.encode(conditioner_params.text, tokens)) {
             return {};
         }
-        if (tokens.size() > prompt_length) {
-            tokens.resize(prompt_length);
-        }
-        std::vector<float> mask(tokens.size(), 1.0f);
-        while (tokens.size() < prompt_length) {
-            tokens.push_back(tokenizer.PAD_TOKEN_ID);
-            mask.push_back(0.0f);
-        }
+        std::vector<float> mask;
+        tokenizer.pad_tokens(tokens, nullptr, &mask, prompt_length, prompt_length, false);
 
         sd::Tensor<int32_t> input_ids({static_cast<int64_t>(tokens.size())}, tokens);
         std::vector<float> t5_mask(mask.size(), 0.0f);
@@ -1750,7 +1626,8 @@ struct MiniT2IConditioner : public Conditioner {
                                                       input_ids,
                                                       sd::Tensor<float>::from_vector(t5_mask),
                                                       false);
-        GGML_ASSERT(!hidden_states.empty());
+        if (hidden_states.empty())
+            return {};
         result.c_crossattn = std::move(hidden_states);
         result.c_vector    = sd::Tensor<float>::from_vector(mask);
         return result;
@@ -1758,6 +1635,8 @@ struct MiniT2IConditioner : public Conditioner {
 };
 
 struct SenseNovaU1Conditioner : public Conditioner {
+    bool supports_prompt_formatting() const override { return true; }
+
     static constexpr size_t kMaxPromptTokens = 12288;
     SenseNovaU1Tokenizer tokenizer;
 
@@ -1765,41 +1644,11 @@ struct SenseNovaU1Conditioner : public Conditioner {
         SD_UNUSED(tensors);
     }
 
-    void set_flash_attention_enabled(bool enabled) override {
-        SD_UNUSED(enabled);
-    }
+    void for_each_runner(const std::function<void(GGMLRunner&)>&) override {}
 
-    static std::string build_query(const std::string& text, bool is_negative) {
-        static const std::string kSystemMessage =
-            "You are an image generation and editing assistant that accurately understands and executes user intent.\n\n"
-            "You support two modes:\n\n1. Think Mode:\nIf the task requires reasoning, you MUST start with a "
-            "<think></think> block. Put all reasoning inside the block using plain text. DO NOT include any image tags. "
-            "Keep it reasonable and directly useful for producing the final image.\n\n2. Non-Think Mode:\nIf no reasoning "
-            "is needed, directly produce the final image.\n\nTask Types:\n\nA. Text-to-Image Generation:\n- Generate a "
-            "high-quality image based on the user's description.\n- Ensure visual clarity, semantic consistency, and "
-            "completeness.\n- DO NOT introduce elements that contradict or override the user's intent.\n\nB. Image Editing:\n"
-            "- Use the provided image(s) as input or reference for modification or transformation.\n- The result can be an "
-            "edited image or a new image based on the reference(s).\n- Preserve all unspecified attributes unless explicitly "
-            "changed.\n\nGeneral Rules:\n- For any visible text in the image, follow the language specified for the rendered "
-            "text in the user's description, not the language of the prompt. If no language is specified, use the user's input "
-            "language.";
-
-        std::string query;
-        if (!is_negative) {
-            query += "<|im_start|>system\n";
-            query += kSystemMessage;
-            query += "<|im_end|>\n";
-        }
-        query += "<|im_start|>user\n";
-        query += text;
-        query += "<|im_end|>\n<|im_start|>assistant\n";
-        query += is_negative ? "<img>" : "<think>\n\n</think>\n\n<img>";
-        return query;
-    }
-
-    SDCondition tokenize_condition(const std::string& text, bool is_negative) {
+    SDCondition tokenize_condition(const std::string& text) {
         std::vector<int> tokens;
-        if (!tokenizer.encode(build_query(text, is_negative), tokens)) {
+        if (!tokenizer.encode(text, tokens)) {
             return {};
         }
         if (tokens.empty() || tokens.size() > kMaxPromptTokens) {
@@ -1817,15 +1666,14 @@ struct SenseNovaU1Conditioner : public Conditioner {
     SDCondition get_learned_condition(int n_threads,
                                       const ConditionerParams& conditioner_params) override {
         SD_UNUSED(n_threads);
-        return tokenize_condition(conditioner_params.text, false);
-    }
-
-    SDCondition get_unconditional_condition(const std::string& text) {
-        return tokenize_condition(text, true);
+        return tokenize_condition(conditioner_params.raw ? conditioner_params.text
+                                                         : sd::prompt_templates::sensenova_u1(conditioner_params.text, conditioner_params.system_prompt));
     }
 };
 
 struct AnimaConditioner : public Conditioner {
+    bool supports_prompt_formatting() const override { return true; }
+
     std::shared_ptr<Tokenizer> qwen_tokenizer;
     T5UniGramTokenizer t5_tokenizer;
     std::shared_ptr<LLM::LLMRunner> llm;
@@ -1874,8 +1722,8 @@ struct AnimaConditioner : public Conditioner {
         llm->get_param_tensors(tensors, "text_encoders.llm");
     }
 
-    void set_flash_attention_enabled(bool enabled) override {
-        llm->set_flash_attention_enabled(enabled);
+    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
+        visit(*llm);
     }
 
     void set_scale_overrides(float linear_scale, float attn_scale) override {
@@ -1890,8 +1738,8 @@ struct AnimaConditioner : public Conditioner {
         llm->runner_end();
     }
 
-    std::tuple<std::vector<int>, std::vector<float>, std::vector<int>, std::vector<float>> tokenize(std::string text) {
-        auto parsed_attention = parse_prompt_attention(text);
+    std::tuple<std::vector<int>, std::vector<float>, std::vector<int>, std::vector<float>> tokenize(std::string text, bool raw = false, const std::optional<std::string>& system = std::nullopt) {
+        auto parsed_attention = raw ? std::vector<std::pair<std::string, float>>{{text, 1.f}} : parse_prompt_attention(text);
 
         {
             std::stringstream ss;
@@ -1908,6 +1756,11 @@ struct AnimaConditioner : public Conditioner {
         std::vector<int> t5_tokens;
         std::vector<float> t5_weights;
 
+        if (!raw && system && !system->empty()) {
+            if (!qwen_tokenizer->encode(sd::prompt_templates::with_system("", system), qwen_tokens))
+                return {};
+            qwen_weights.assign(qwen_tokens.size(), 1.f);
+        }
         for (const auto& item : parsed_attention) {
             const std::string& curr_text = item.first;
             std::vector<int> curr_tokens;
@@ -1942,7 +1795,7 @@ struct AnimaConditioner : public Conditioner {
                                       const ConditionerParams& conditioner_params) override {
         int64_t t0 = ggml_time_ms();
 
-        auto tokenized     = tokenize(conditioner_params.text);
+        auto tokenized     = tokenize(conditioner_params.text, conditioner_params.raw, conditioner_params.system_prompt);
         auto& qwen_tokens  = std::get<0>(tokenized);
         auto& qwen_weights = std::get<1>(tokenized);
         auto& t5_tokens    = std::get<2>(tokenized);
@@ -1960,13 +1813,14 @@ struct AnimaConditioner : public Conditioner {
                                           {},
                                           false,
                                           false);
-        GGML_ASSERT(!hidden_states.empty());
-        hidden_states         = apply_token_weights(std::move(hidden_states), qwen_weights);
+        if (hidden_states.empty())
+            return {};
+        hidden_states         = sd::apply_token_weights(std::move(hidden_states), qwen_weights);
         auto t5_ids_tensor    = sd::Tensor<int32_t>::from_vector(t5_tokens);
         auto t5_weight_tensor = sd::Tensor<float>::from_vector(t5_weights);
 
         int64_t t1 = ggml_time_ms();
-        LOG_VERBOSE("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
+        LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
 
         SDCondition result;
         result.c_crossattn  = std::move(hidden_states);
@@ -1976,1519 +1830,12 @@ struct AnimaConditioner : public Conditioner {
     }
 };
 
-struct LLMEmbedder : public Conditioner {
-    SDVersion version;
-    std::shared_ptr<Tokenizer> tokenizer;
-    std::shared_ptr<LLM::LLMRunner> llm;
-    std::shared_ptr<T5Runner> byt5;
-    std::shared_ptr<PH3ImageTextConnectorRunner> ph3_connector;
-
-    bool supports_prompt_images() const override {
-        return llm->supports_prompt_images();
-    }
-
-    LLMEmbedder(ggml_backend_t backend,
-                const String2TensorStorage& tensor_storage_map      = {},
-                SDVersion version                                   = VERSION_QWEN_IMAGE,
-                const std::string prefix                            = "",
-                bool enable_vision                                  = false,
-                std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
-                const TokenizerConfig& tokenizers                   = {})
-        : version(version) {
-        if (!tokenizers.has(TokenizerConfig::MAIN)) {
-            if (sd_version_is_lens(version)) {
-                throw std::runtime_error("Lens requires an external GPT-OSS tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
-            }
-            if (sd_version_is_pid(version)) {
-                throw std::runtime_error("PiD requires an external Gemma 2 tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
-            }
-            if (version == VERSION_MOSS_IMAGE) {
-                throw std::runtime_error("MOSS-Image requires the official Qwen3.5 tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
-            }
-        }
-        LLM::LLMArch arch = LLM::LLMArch::QWEN2_5_VL;
-        if (version == VERSION_FLUX2) {
-            arch = LLM::LLMArch::MISTRAL_SMALL_3_2;
-        } else if (sd_version_is_ernie_image(version)) {
-            arch = LLM::LLMArch::MINISTRAL_3_3B;
-        } else if (sd_version_is_lens(version)) {
-            arch = LLM::LLMArch::GPT_OSS_20B;
-        } else if (sd_version_is_pid(version)) {
-            arch = LLM::LLMArch::GEMMA2_2B;
-        } else if (version == VERSION_FIBO2 ||
-                   version == VERSION_QWEN_IMAGE_2_1 ||
-                   sd_version_is_flux3(version) ||
-                   sd_version_is_lingbot_video(version) ||
-                   sd_version_is_ideogram4(version) ||
-                   sd_version_is_boogu_image(version) ||
-                   sd_version_is_sefi_image(version) ||
-                   sd_version_is_krea2(version) ||
-                   sd_version_is_minimax_h3(version) ||
-                   sd_version_is_mage_flow(version) ||
-                   version == VERSION_IRIS) {
-            arch = LLM::LLMArch::QWEN3_VL;
-        } else if (sd_version_is_z_image(version) || sd_version_is_z_image_l2p(version) || version == VERSION_OVIS_IMAGE || version == VERSION_FLUX2_KLEIN) {
-            arch = LLM::LLMArch::QWEN3;
-        } else if (version == VERSION_MOSS_IMAGE) {
-            arch = LLM::LLMArch::QWEN3_5;
-        }
-        if (arch == LLM::LLMArch::QWEN2_5_VL || arch == LLM::LLMArch::QWEN3_VL || arch == LLM::LLMArch::QWEN3_5) {
-            for (const auto& entry : tensor_storage_map) {
-                if (starts_with(entry.first, "text_encoders.llm.visual.")) {
-                    enable_vision = true;
-                    break;
-                }
-            }
-        }
-        llm = std::make_shared<LLM::LLMRunner>(arch,
-                                               backend,
-                                               tensor_storage_map,
-                                               "text_encoders.llm",
-                                               enable_vision,
-                                               weight_manager);
-        if (sd_version_is_minimax_h3(version)) {
-            const bool has_ph3_connector = tensor_storage_map.count(std::string(PH3ImageTextConnectorRunner::prefix) + ".proj.weight") != 0;
-            if (has_ph3_connector) {
-                if (llm->config.num_layers != 36 || llm->config.hidden_size != 2560) {
-                    throw std::runtime_error("The P-H3-Image text connector requires the Qwen3-VL-4B text encoder");
-                }
-                ph3_connector = std::make_shared<PH3ImageTextConnectorRunner>(backend, tensor_storage_map, weight_manager);
-            } else if (llm->config.hidden_size == 2560) {
-                throw std::runtime_error(
-                    sd_format("%s with Qwen3-VL-4B requires the P-H3-Image text connector; "
-                              "pass it with --embeddings-connectors or use the MiniMax-H3 Qwen3-VL-32B text encoder",
-                              sd_version_name(version)));
-            } else if (llm->config.hidden_size != 5120 || (llm->config.num_layers != 50 && llm->config.num_layers != 64)) {
-                throw std::runtime_error(
-                    sd_format("%s requires the MiniMax-H3 Qwen3-VL-32B text encoder or Qwen3-VL-4B with the P-H3-Image text connector",
-                              sd_version_name(version)));
-            }
-        }
-        int pad_id = 151643;
-        if (arch == LLM::LLMArch::MISTRAL_SMALL_3_2 || arch == LLM::LLMArch::MINISTRAL_3_3B) {
-            pad_id = 11;
-        } else if (arch == LLM::LLMArch::GPT_OSS_20B) {
-            pad_id = 199999;
-        } else if (arch == LLM::LLMArch::GEMMA2_2B) {
-            pad_id = 0;
-        } else if (arch == LLM::LLMArch::QWEN3_5) {
-            pad_id = 248044;
-        }
-        tokenizer = tokenizers.create(TokenizerConfig::MAIN, llm->config.vocab_size, pad_id);
-        if (!tokenizer) {
-            if (arch == LLM::LLMArch::MISTRAL_SMALL_3_2 || arch == LLM::LLMArch::MINISTRAL_3_3B) {
-                tokenizer = std::make_shared<MistralTokenizer>();
-            } else {
-                tokenizer = std::make_shared<Qwen2Tokenizer>();
-            }
-        }
-        if (sd_version_is_hunyuan_video(version)) {
-            const std::string byt5_prefix = "text_encoders.t5xxl.transformer";
-            for (const auto& [name, _] : tensor_storage_map) {
-                if (starts_with(name, byt5_prefix + ".")) {
-                    byt5 = std::make_shared<T5Runner>(backend,
-                                                      tensor_storage_map,
-                                                      byt5_prefix,
-                                                      false,
-                                                      weight_manager);
-                    break;
-                }
-            }
-        }
-    }
-
-    void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
-        llm->get_param_tensors(tensors, "text_encoders.llm");
-        if (ph3_connector) {
-            ph3_connector->get_param_tensors(tensors);
-        }
-        if (byt5) {
-            byt5->get_param_tensors(tensors, "text_encoders.t5xxl.transformer");
-        }
-    }
-
-    void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops) override {
-        llm->get_param_tensor_ops(tensor_ops);
-    }
-
-    void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
-        llm->set_max_graph_vram_bytes(max_vram_bytes);
-        if (ph3_connector) {
-            ph3_connector->set_max_graph_vram_bytes(max_vram_bytes);
-        }
-        if (byt5) {
-            byt5->set_max_graph_vram_bytes(max_vram_bytes);
-        }
-    }
-
-    void set_runtime_backends(const std::vector<ggml_backend_t>& backends) override {
-        llm->set_runtime_backends(backends);
-        if (ph3_connector) {
-            ph3_connector->set_runtime_backends(backends);
-        }
-        if (byt5) {
-            byt5->set_runtime_backends(backends);
-        }
-    }
-
-    void set_graph_cut_layer_split_enabled(bool enabled) override {
-        if (llm) {
-            llm->set_graph_cut_layer_split_enabled(enabled);
-        }
-        if (byt5) {
-            byt5->set_graph_cut_layer_split_enabled(enabled);
-        }
-    }
-
-    void set_graph_cut_layer_split_backend_vram_limits(const std::vector<size_t>& limits) override {
-        if (llm) {
-            llm->set_graph_cut_layer_split_backend_vram_limits(limits);
-        }
-        if (byt5) {
-            byt5->set_graph_cut_layer_split_backend_vram_limits(limits);
-        }
-    }
-
-    void get_layer_split_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
-        llm->get_param_tensors(tensors, "text_encoders.llm");
-        if (byt5) {
-            byt5->get_param_tensors(tensors, "text_encoders.t5xxl.transformer");
-        }
-    }
-
-    void set_flash_attention_enabled(bool enabled) override {
-        llm->set_flash_attention_enabled(enabled);
-        if (ph3_connector) {
-            ph3_connector->set_flash_attention_enabled(enabled);
-        }
-        if (byt5) {
-            byt5->set_flash_attention_enabled(enabled);
-        }
-    }
-
-    void set_scale_overrides(float linear_scale, float attn_scale) override {
-        llm->set_scale_overrides(linear_scale, attn_scale);
-        if (ph3_connector) {
-            ph3_connector->set_scale_overrides(linear_scale, attn_scale);
-        }
-        if (byt5) {
-            byt5->set_scale_overrides(linear_scale, attn_scale);
-        }
-    }
-
-    void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
-        if (ph3_connector) {
-            ph3_connector->set_weight_adapter(adapter);
-        }
-        if (llm) {
-            llm->set_weight_adapter(adapter);
-        }
-        if (byt5) {
-            byt5->set_weight_adapter(adapter);
-        }
-    }
-
-    void runner_end() override {
-        if (ph3_connector) {
-            ph3_connector->runner_end();
-        }
-        if (llm) {
-            llm->runner_end();
-        }
-        if (byt5) {
-            byt5->runner_end();
-        }
-    }
-
-    static std::vector<std::pair<std::string, float>> parse_text_attention(const std::string& text,
-                                                                           const std::pair<int, int>& attn_range,
-                                                                           bool spell_quotes) {
-        std::vector<std::pair<std::string, float>> parsed_attention;
-        if (attn_range.first >= 0 && attn_range.second > 0) {
-            if (attn_range.first > 0) {
-                parsed_attention.emplace_back(text.substr(0, attn_range.first), 1.f);
-            }
-            if (attn_range.second - attn_range.first > 0) {
-                auto new_parsed_attention = parse_prompt_attention(text.substr(attn_range.first, attn_range.second - attn_range.first));
-                if (spell_quotes) {
-                    new_parsed_attention = split_quotation_attention(new_parsed_attention);
-                }
-                parsed_attention.insert(parsed_attention.end(),
-                                        new_parsed_attention.begin(),
-                                        new_parsed_attention.end());
-            }
-            if (attn_range.second < text.size()) {
-                parsed_attention.emplace_back(text.substr(attn_range.second), 1.f);
-            }
-        } else {
-            parsed_attention.emplace_back(text, 1.f);
-        }
-
-        return parsed_attention;
-    }
-
-    std::tuple<std::vector<int>, std::vector<float>, std::vector<float>> tokenize(std::string text,
-                                                                                  const std::pair<int, int>& attn_range,
-                                                                                  size_t min_length                                                  = 0,
-                                                                                  size_t max_length                                                  = 100000000,
-                                                                                  bool spell_quotes                                                  = false,
-                                                                                  const std::string& suffix                                          = "",
-                                                                                  const std::vector<std::pair<int, sd::Tensor<float>>>& image_embeds = {}) {
-        auto parsed_attention = parse_text_attention(text, attn_range, spell_quotes);
-
-        {
-            std::stringstream ss;
-            ss << "[";
-            for (const auto& item : parsed_attention) {
-                ss << "['" << item.first << "', " << item.second << "], ";
-            }
-            ss << "]";
-            LOG_VERBOSE("parse '%s' to %s", escape_newlines(text).c_str(), escape_newlines(ss.str()).c_str());
-        }
-
-        std::vector<int> tokens;
-        std::vector<float> weights;
-        for (const auto& item : parsed_attention) {
-            const std::string& curr_text = item.first;
-            float curr_weight            = item.second;
-            std::vector<int> curr_tokens;
-            if (!tokenizer->encode(curr_text, curr_tokens, nullptr)) {
-                return {};
-            }
-            tokens.insert(tokens.end(), curr_tokens.begin(), curr_tokens.end());
-            weights.insert(weights.end(), curr_tokens.size(), curr_weight);
-        }
-
-        for (const auto& image_embed : image_embeds) {
-            const int index     = image_embed.first;
-            const int64_t count = image_embed.second.shape()[1];
-            if (index < 0 || static_cast<size_t>(index) >= tokens.size() || count < 1) {
-                LOG_ERROR("Invalid reference image token range");
-                return {};
-            }
-            const int token    = tokens[index];
-            const float weight = weights[index];
-            tokens.insert(tokens.begin() + index, count - 1, token);
-            weights.insert(weights.begin() + index, count - 1, weight);
-        }
-
-        if (!suffix.empty()) {
-            std::vector<int> suffix_tokens;
-            if (!tokenizer->encode(suffix, suffix_tokens) || suffix_tokens.size() >= max_length) {
-                return {};
-            }
-            // Reserve the assistant-turn marker before truncating the caption.
-            if (tokens.size() > max_length - suffix_tokens.size()) {
-                tokens.resize(max_length - suffix_tokens.size());
-                weights.resize(tokens.size());
-            }
-            tokens.insert(tokens.end(), suffix_tokens.begin(), suffix_tokens.end());
-            weights.insert(weights.end(), suffix_tokens.size(), 1.f);
-        }
-
-        if (sd_version_is_flux3(version)) {
-            min_length = std::min(max_length, ((tokens.size() + 79) / 80) * 80);
-        }
-        std::vector<float> mask;
-        tokenizer->pad_tokens(tokens, &weights, &mask, min_length, max_length);
-
-        // Keep masks and weights in expanded coordinates, but only look up one token per image.
-        for (auto it = image_embeds.rbegin(); it != image_embeds.rend(); ++it) {
-            const int64_t begin = it->first;
-            const int64_t end   = begin + it->second.shape()[1];
-            if (begin < 0 || end > static_cast<int64_t>(tokens.size())) {
-                LOG_ERROR("Reference image exceeds the tokenized context");
-                return {};
-            }
-            tokens.erase(tokens.begin() + begin + 1, tokens.begin() + end);
-        }
-
-        // for (int i = 0; i < tokens.size(); i++) {
-        //     std::cout << tokens[i] << ":" << weights[i] << ", " << i << std::endl;
-        // }
-        // std::cout << std::endl;
-
-        return {tokens, weights, mask};
-    }
-
-    bool prepare_prompt_tokens(int n_threads,
-                               const sd::PromptInputTemplate& input_template,
-                               const std::string& prompt,
-                               const std::pair<int, int>& attn_range,
-                               int min_length,
-                               int max_length,
-                               bool spell_quotes,
-                               const std::string& suffix,
-                               const LLM::ImageEmbeds& images,
-                               const LLM::DeepStackImageEmbeds& deepstack,
-                               const std::vector<LLM::ImageGrid>& grids,
-                               LLM::PromptTokens& result) {
-        sd::PromptInput input;
-        auto text = parse_text_attention(prompt, attn_range, spell_quotes);
-        text.emplace_back(suffix, 1.f);
-        for (const auto& span : text) {
-            auto parts = input_template.expand(span.first, span.second);
-            input.insert(input.end(), std::make_move_iterator(parts.begin()), std::make_move_iterator(parts.end()));
-        }
-        max_length = std::min(max_length, static_cast<int>(llm->config.max_position_embeddings));
-        if (!llm->prepare_prompt(n_threads, *tokenizer, input, max_length, result, images, deepstack, grids)) {
-            return false;
-        }
-        auto expanded = result.tokens;
-        for (const auto& image : result.image_embeds) {
-            expanded.insert(expanded.begin() + image.first, image.second.shape()[1] - 1, expanded[image.first]);
-        }
-        if (sd_version_is_flux3(version)) {
-            min_length = std::min(max_length, ((result.expanded_length + 79) / 80) * 80);
-        }
-        tokenizer->pad_tokens(expanded, &result.weights, &result.mask, min_length, max_length);
-        const int leading_padding = static_cast<int>(std::find(result.mask.begin(), result.mask.end(), 1.f) - result.mask.begin());
-        for (auto& image : result.image_embeds) {
-            image.first += leading_padding;
-        }
-        for (auto& layer : result.deepstack_image_embeds) {
-            for (auto& image : layer) {
-                image.first += leading_padding;
-            }
-        }
-        for (auto& grid : result.image_grids) {
-            grid.index += leading_padding;
-        }
-        for (auto it = result.image_embeds.rbegin(); it != result.image_embeds.rend(); ++it) {
-            expanded.erase(expanded.begin() + it->first + 1, expanded.begin() + it->first + it->second.shape()[1]);
-        }
-        result.tokens          = std::move(expanded);
-        result.expanded_length = static_cast<int>(result.weights.size());
-        return true;
-    }
-
-    sd::Tensor<float> encode_prompt(int n_threads,
-                                    const std::string prompt,
-                                    const std::pair<int, int>& prompt_attn_range,
-                                    int min_length,
-                                    int hidden_states_min_length,
-                                    const std::vector<std::pair<int, sd::Tensor<float>>>& image_embeds,
-                                    const std::set<int>& out_layers,
-                                    int prompt_template_encode_start_idx,
-                                    bool spell_quotes                                       = false,
-                                    int max_length                                          = 100000000,
-                                    const LLM::DeepStackImageEmbeds& deepstack_image_embeds = {},
-                                    const std::vector<LLM::ImageGrid>& image_grids          = {},
-                                    const std::string& prompt_suffix                        = "",
-                                    sd::Tensor<float>* output_mask                          = nullptr,
-                                    const sd::PromptInputTemplate* input_template           = nullptr,
-                                    LLM::PromptTokens* output_prompt_tokens                 = nullptr) {
-        LLM::PromptTokens prepared;
-        if (input_template != nullptr &&
-            !prepare_prompt_tokens(n_threads, *input_template, prompt, prompt_attn_range, min_length, max_length,
-                                   spell_quotes, prompt_suffix, image_embeds, deepstack_image_embeds, image_grids, prepared)) {
-            return {};
-        }
-        auto tokens_weights_mask = input_template == nullptr
-                                       ? tokenize(prompt, prompt_attn_range, min_length, max_length, spell_quotes, prompt_suffix, image_embeds)
-                                       : std::make_tuple(prepared.tokens, prepared.weights, prepared.mask);
-        auto& tokens             = std::get<0>(tokens_weights_mask);
-        auto& weights            = std::get<1>(tokens_weights_mask);
-        auto& mask               = std::get<2>(tokens_weights_mask);
-
-        if (tokens.empty()) {
-            return {};
-        }
-
-        sd::Tensor<int32_t> input_ids({static_cast<int64_t>(tokens.size())}, tokens);
-        sd::Tensor<float> attention_mask;
-        if (!mask.empty()) {
-            attention_mask                     = sd::Tensor<float>({static_cast<int64_t>(mask.size()), static_cast<int64_t>(mask.size())});
-            const float masked_attention_value = -std::numeric_limits<float>::max() / 4.0f;
-            for (size_t i1 = 0; i1 < mask.size(); ++i1) {
-                for (size_t i0 = 0; i0 < mask.size(); ++i0) {
-                    float value = 0.0f;
-                    if (mask[i0] == 0.0f) {
-                        value += masked_attention_value;
-                    }
-                    if (i0 > i1) {
-                        value += masked_attention_value;
-                    }
-                    attention_mask[static_cast<int64_t>(i0 + mask.size() * i1)] = value;
-                }
-            }
-        }
-
-        sd::Tensor<int32_t> position_ids;
-        if (sd_version_is_flux3(version)) {
-            position_ids = sd::Tensor<int32_t>::zeros({static_cast<int64_t>(weights.size() * 4)});
-            if (input_template != nullptr) {
-                position_ids.values() = LLM::LLMRunner::build_position_ids(llm->config, weights.size(), prepared.image_grids);
-            }
-            for (size_t axis = 0; axis < 4; ++axis) {
-                for (size_t i = 0; i < weights.size(); ++i) {
-                    position_ids[axis * weights.size() + i] = mask[i] == 0.f ? 1 : (input_template == nullptr ? static_cast<int32_t>(i) : position_ids[axis * weights.size() + i]);
-                }
-            }
-        }
-        auto hidden_states = llm->compute(n_threads,
-                                          input_ids,
-                                          attention_mask,
-                                          input_template == nullptr ? image_embeds : prepared.image_embeds,
-                                          out_layers,
-                                          false,
-                                          false,
-                                          input_template == nullptr ? deepstack_image_embeds : prepared.deepstack_image_embeds,
-                                          input_template == nullptr ? image_grids : prepared.image_grids,
-                                          position_ids);
-        if (hidden_states.empty()) {
-            LOG_ERROR("LLM prompt encoding failed");
-            return {};
-        }
-        if (ph3_connector) {
-            hidden_states = ph3_connector->compute(n_threads, hidden_states);
-            if (hidden_states.empty()) {
-                return {};
-            }
-        }
-        hidden_states = apply_token_weights(std::move(hidden_states), weights);
-        GGML_ASSERT(hidden_states.shape()[1] > prompt_template_encode_start_idx);
-
-        int64_t zero_pad_len = 0;
-        if (hidden_states_min_length > 0) {
-            if (hidden_states.shape()[1] - prompt_template_encode_start_idx < hidden_states_min_length) {
-                zero_pad_len = hidden_states_min_length - hidden_states.shape()[1] + prompt_template_encode_start_idx;
-            }
-        }
-
-        sd::Tensor<float> new_hidden_states = sd::ops::slice(hidden_states,
-                                                             1,
-                                                             prompt_template_encode_start_idx,
-                                                             hidden_states.shape()[1]);
-        if (zero_pad_len > 0) {
-            auto pad_shape    = new_hidden_states.shape();
-            pad_shape[1]      = zero_pad_len;
-            new_hidden_states = sd::ops::concat(new_hidden_states,
-                                                sd::Tensor<float>::zeros(std::move(pad_shape)),
-                                                1);
-        }
-
-        if (output_mask != nullptr) {
-            *output_mask = sd::Tensor<float>::zeros({new_hidden_states.shape()[1]});
-            for (size_t i = prompt_template_encode_start_idx; i < mask.size(); ++i) {
-                output_mask->data()[i - prompt_template_encode_start_idx] = mask[i];
-            }
-        }
-        if (output_prompt_tokens != nullptr && input_template != nullptr) {
-            *output_prompt_tokens = std::move(prepared);
-        }
-        return new_hidden_states;
-    }
-
-    void resize_image_dims(int height, int width, int& h_bar, int& w_bar, int factor, int min_size, int max_size, RefImageResizeMode mode) {
-        if (min_size > 0 && min_size == max_size) {
-            if (mode == RefImageResizeMode::AREA) {
-                double beta = std::sqrt(static_cast<double>(min_size) / (static_cast<double>(height) * width));
-                h_bar       = std::max(static_cast<int>(factor),
-                                       static_cast<int>(std::round(height * beta / factor)) * static_cast<int>(factor));
-                w_bar       = std::max(static_cast<int>(factor),
-                                       static_cast<int>(std::round(width * beta / factor)) * static_cast<int>(factor));
-            } else if (mode == RefImageResizeMode::LONGEST_SIDE) {
-                int current_max_side = std::max(height, width);
-                double beta          = static_cast<double>(min_size) / current_max_side;
-                h_bar                = std::max(static_cast<int>(factor),
-                                                static_cast<int>(std::round(height * beta / factor)) * static_cast<int>(factor));
-                w_bar                = std::max(static_cast<int>(factor),
-                                                static_cast<int>(std::round(width * beta / factor)) * static_cast<int>(factor));
-            }
-            return;
-        }
-
-        if (mode == RefImageResizeMode::AREA) {
-            double current_area = static_cast<double>(h_bar) * w_bar;
-            if (max_size > 0 && current_area > max_size) {
-                double beta = std::sqrt((static_cast<double>(height) * width) / static_cast<double>(max_size));
-                h_bar       = std::max(static_cast<int>(factor),
-                                       static_cast<int>(std::floor(height / beta / factor)) * static_cast<int>(factor));
-                w_bar       = std::max(static_cast<int>(factor),
-                                       static_cast<int>(std::floor(width / beta / factor)) * static_cast<int>(factor));
-            } else if (min_size > 0 && current_area < min_size) {
-                double beta = std::sqrt(static_cast<double>(min_size) / (static_cast<double>(height) * width));
-                h_bar       = static_cast<int>(std::ceil(height * beta / factor)) * static_cast<int>(factor);
-                w_bar       = static_cast<int>(std::ceil(width * beta / factor)) * static_cast<int>(factor);
-            }
-        } else if (mode == RefImageResizeMode::LONGEST_SIDE) {
-            int current_max_side = std::max(height, width);
-            if (max_size > 0 && current_max_side > max_size) {
-                double beta = static_cast<double>(max_size) / current_max_side;
-                h_bar       = std::max(static_cast<int>(factor),
-                                       static_cast<int>(std::floor(height * beta / factor)) * static_cast<int>(factor));
-                w_bar       = std::max(static_cast<int>(factor),
-                                       static_cast<int>(std::floor(width * beta / factor)) * static_cast<int>(factor));
-            } else if (min_size > 0 && current_max_side < min_size) {
-                double beta = static_cast<double>(min_size) / current_max_side;
-                h_bar       = static_cast<int>(std::ceil(height * beta / factor)) * static_cast<int>(factor);
-                w_bar       = static_cast<int>(std::ceil(width * beta / factor)) * static_cast<int>(factor);
-            }
-        }
-    }
-
-    bool expand_vision_marker(const std::string& prompt,
-                              size_t& marker_start,
-                              std::vector<sd::Tensor<float>> outputs,
-                              int grid_h,
-                              int grid_w,
-                              std::vector<std::pair<int, sd::Tensor<float>>>& image_embeds,
-                              LLM::DeepStackImageEmbeds& deepstack_image_embeds,
-                              std::vector<LLM::ImageGrid>& image_grids,
-                              int max_length = std::numeric_limits<int>::max()) {
-        if (outputs.empty()) {
-            return false;
-        }
-        const std::string placeholder = "<|image_pad|>";
-        size_t position               = prompt.find(placeholder, marker_start);
-        if (position == std::string::npos) {
-            LOG_ERROR("Reference image marker is missing");
-            return false;
-        }
-        std::vector<int> prefix_tokens;
-        if (!tokenizer->encode(prompt.substr(0, position), prefix_tokens, nullptr)) {
-            return false;
-        }
-        int index = static_cast<int>(prefix_tokens.size());
-        for (const auto& image_embed : image_embeds) {
-            index += static_cast<int>(image_embed.second.shape()[1]) - 1;
-        }
-        int count = static_cast<int>(outputs[0].shape()[1]);
-        if (index > max_length || count > max_length - index) {
-            LOG_ERROR("Reference images exceed the %d-token context", max_length);
-            return false;
-        }
-        if (deepstack_image_embeds.empty()) {
-            deepstack_image_embeds.resize(outputs.size() - 1);
-        }
-        GGML_ASSERT(deepstack_image_embeds.size() == outputs.size() - 1);
-        image_embeds.emplace_back(index, std::move(outputs[0]));
-        for (size_t layer = 1; layer < outputs.size(); ++layer) {
-            deepstack_image_embeds[layer - 1].emplace_back(index, std::move(outputs[layer]));
-        }
-        image_grids.push_back({index, count, grid_h, grid_w});
-        marker_start = position + placeholder.size();
-        return true;
-    }
-
-    SDCondition get_learned_condition(int n_threads,
-                                      const ConditionerParams& params) override {
-        ConditionerParams conditioner_params = params;
-        sd::PromptInputTemplate input_template(params.prompt_input);
-        if (params.prompt_input != nullptr) {
-            if (!supports_prompt_images()) {
-                LOG_ERROR("This conditioner does not support inline prompt images");
-                return {};
-            }
-            conditioner_params.text = input_template.text;
-        }
-        std::string prompt;
-        std::pair<int, int> prompt_attn_range;
-        std::vector<std::string> extra_prompts;
-        std::vector<std::pair<int, int>> extra_prompts_attn_range;
-        std::vector<std::pair<int, sd::Tensor<float>>> image_embeds;
-        LLM::DeepStackImageEmbeds deepstack_image_embeds;
-        std::vector<LLM::ImageGrid> image_grids;
-        int prompt_template_encode_start_idx = 34;
-        int min_length                       = 0;  // pad tokens
-        int max_length                       = 100000000;
-        int hidden_states_min_length         = 0;  // zero pad hidden_states
-        bool spell_quotes                    = false;
-        std::set<int> out_layers;
-        std::string prompt_suffix;
-        sd::Tensor<float> text_mask;
-
-        int64_t t0                     = ggml_time_ms();
-        RefImageResizeMode resize_mode = conditioner_params.ref_image_params.vlm_resize_mode;
-
-        if (sd_version_is_minimax_h3(version)) {
-            prompt_template_encode_start_idx = 0;
-            // The final tap is normalized; LLMRunner exposes it at num_layers + 1.
-            out_layers        = ph3_connector ? std::set<int>{13, 19, 25, 31, 37} : std::set<int>{50};
-            prompt_attn_range = {0, 0};
-
-            if (llm->enable_vision) {
-                const int patch_size = llm->config.vision.patch_size;
-                const int factor     = patch_size * llm->config.vision.spatial_merge_size;
-
-                auto resize_for_vision = [&](const sd::Tensor<float>& image) {
-                    int height = static_cast<int>(image.shape()[1]);
-                    int width  = static_cast<int>(image.shape()[0]);
-                    int h_bar  = std::max(factor, static_cast<int>(std::round(static_cast<double>(height) / factor)) * factor);
-                    int w_bar  = std::max(factor, static_cast<int>(std::round(static_cast<double>(width) / factor)) * factor);
-                    resize_image_dims(height,
-                                      width,
-                                      h_bar,
-                                      w_bar,
-                                      factor,
-                                      3136,
-                                      12845056,
-                                      RefImageResizeMode::AREA);
-                    auto resized = sd::ops::interpolate(
-                        image,
-                        std::vector<int64_t>{w_bar, h_bar, image.shape()[2], image.shape()[3]});
-                    for (int64_t i = 0; i < resized.numel(); ++i) {
-                        resized[i] = std::clamp(resized[i], 0.f, 1.f) * 2.f - 1.f;
-                    }
-                    return resized;
-                };
-
-                auto add_vision_outputs = [&](std::vector<sd::Tensor<float>> image_outputs,
-                                              int grid_h,
-                                              int grid_w) {
-                    GGML_ASSERT(image_outputs.size() == 4);
-                    prompt += "<|vision_start|>";
-                    size_t marker_start = prompt.size();
-                    prompt += "<|image_pad|><|vision_end|>";
-                    return expand_vision_marker(prompt, marker_start, std::move(image_outputs), grid_h, grid_w,
-                                                image_embeds, deepstack_image_embeds, image_grids);
-                };
-
-                const auto* references = conditioner_params.minimax_h3_references;
-                if (references != nullptr && !references->empty()) {
-                    int picture_index = 0;
-                    int video_index   = 0;
-                    int audio_index   = 0;
-                    for (const auto& item : *references) {
-                        if (item.kind == MiniMaxH3PresentationKind::AUDIO) {
-                            prompt += "<Audio " + std::to_string(++audio_index) + ">: ";
-                            continue;
-                        }
-                        if (item.kind == MiniMaxH3PresentationKind::IMAGE) {
-                            GGML_ASSERT(item.frames.size() == 1);
-                            auto resized = resize_for_vision(item.frames[0]);
-                            prompt += "<Picture " + std::to_string(++picture_index) + ">: ";
-                            if (!add_vision_outputs(llm->encode_image_outputs(n_threads,
-                                                                              resized,
-                                                                              false),
-                                                    static_cast<int>(resized.shape()[1]) / patch_size,
-                                                    static_cast<int>(resized.shape()[0]) / patch_size)) {
-                                return {};
-                            }
-                            continue;
-                        }
-
-                        GGML_ASSERT(!item.frames.empty());
-                        prompt += "<Video " + std::to_string(++video_index) + ">: ";
-                        for (size_t frame = 0; frame < item.frames.size(); frame += 2) {
-                            size_t next = std::min(frame + 1, item.frames.size() - 1);
-                            float t0    = frame < item.timestamps.size() ? item.timestamps[frame] : frame / 2.f;
-                            float t1    = next < item.timestamps.size() ? item.timestamps[next] : next / 2.f;
-                            std::ostringstream timestamp;
-                            timestamp << '<' << std::fixed << std::setprecision(1) << (t0 + t1) * 0.5f << " seconds>";
-                            prompt += timestamp.str();
-
-                            auto first  = resize_for_vision(item.frames[frame]);
-                            auto second = resize_for_vision(item.frames[next]);
-                            if (first.shape()[0] != second.shape()[0] || first.shape()[1] != second.shape()[1]) {
-                                second = sd::ops::interpolate(second,
-                                                              std::vector<int64_t>{first.shape()[0],
-                                                                                   first.shape()[1],
-                                                                                   second.shape()[2],
-                                                                                   second.shape()[3]});
-                            }
-                            auto pair = sd::ops::concat(first.unsqueeze(2), second.unsqueeze(2), 2);
-                            if (!add_vision_outputs(llm->encode_video_block_outputs(n_threads,
-                                                                                    pair,
-                                                                                    false),
-                                                    static_cast<int>(first.shape()[1]) / patch_size,
-                                                    static_cast<int>(first.shape()[0]) / patch_size)) {
-                                return {};
-                            }
-                        }
-                    }
-                } else if (conditioner_params.ref_images != nullptr) {
-                    for (size_t i = 0; i < conditioner_params.ref_images->size(); ++i) {
-                        auto resized = resize_for_vision((*conditioner_params.ref_images)[i]);
-                        prompt += version == VERSION_MINIMAX_H3_IMAGE
-                                      ? "Picture " + std::to_string(i + 1) + ": "
-                                      : "<Picture " + std::to_string(i + 1) + ">: ";
-                        if (!add_vision_outputs(llm->encode_image_outputs(n_threads,
-                                                                          resized,
-                                                                          false),
-                                                static_cast<int>(resized.shape()[1]) / patch_size,
-                                                static_cast<int>(resized.shape()[0]) / patch_size)) {
-                            return {};
-                        }
-                    }
-                }
-            }
-            auto text = conditioner_params.text;
-            if (version == VERSION_P_H3_IMAGE && !image_embeds.empty()) {
-                // Preserve explicit picture targets and structured briefs from the upstream upsampler.
-                static const std::regex verbatim(R"(^\s*(Edit <Picture \d+>|subject_definitions:))");
-                if (!std::regex_search(text, verbatim)) {
-                    text = "Edit <Picture 1>. " + text;
-                } else {
-                    text = trim(text);
-                }
-            }
-            prompt += text;
-        } else if (sd_version_is_hunyuan_video(version)) {
-            prompt_template_encode_start_idx = 98;
-            out_layers                       = {26};
-
-            prompt =
-                "<|im_start|>system\nYou are a helpful assistant. Describe the video by detailing the following aspects:\n"
-                "1. The main content and theme of the video.\n"
-                "2. The color, shape, size, texture, quantity, text, and spatial relationships of the objects.\n"
-                "3. Actions, events, behaviors temporal relationships, physical movement changes of the objects.\n"
-                "4. background environment, light, style and atmosphere.\n"
-                "5. camera angles, movements, and transitions used in the video.<|im_end|>\n"
-                "<|im_start|>user\n";
-
-            prompt_attn_range.first = static_cast<int>(prompt.size());
-            prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-            prompt += "<|im_end|>\n<|im_start|>assistant\n";
-        } else if (sd_version_is_lingbot_video(version)) {
-            const int pad_token = 151643;
-            const std::string prompt_prefix =
-                "<|im_start|>system\nGiven a user input that may include a text prompt alone, "
-                "a text prompt with an image reference, or a text prompt with a video reference "
-                "or a video reference alone, generate an \"Enhanced prompt\" that provides detailed "
-                "visual descriptions suitable for video generation. Evaluate the level of detail "
-                "in the user's input: if it is simple, enrich it by adding specifics about colors, "
-                "shapes, sizes, textures, lighting, motion dynamics, camera movement, temporal "
-                "progression, and spatial relationships to create vivid, concrete, and temporally "
-                "coherent scenes to create vivid and concrete scenes. Please generate only the "
-                "enhanced description for the prompt below and avoid including any additional "
-                "commentary or evaluations:<|im_end|>\n<|im_start|>user\n";
-
-            std::vector<int> prefix_tokens;
-            if (!tokenizer->encode(prompt_prefix, prefix_tokens, nullptr)) {
-                return {};
-            }
-            prompt_template_encode_start_idx = 0;
-            for (int token : prefix_tokens) {
-                if (token != pad_token) {
-                    prompt_template_encode_start_idx++;
-                }
-            }
-            LOG_VERBOSE("prompt_template_encode_start_idx %d", prompt_template_encode_start_idx);
-
-            prompt = prompt_prefix;
-            if (llm->enable_vision && conditioner_params.ref_images != nullptr && !conditioner_params.ref_images->empty()) {
-                LOG_INFO("LingBotVideoI2VPipeline");
-                const std::string placeholder = "<|image_pad|>";
-                std::string img_prompt;
-
-                for (int i = 0; i < conditioner_params.ref_images->size(); i++) {
-                    const auto& image = (*conditioner_params.ref_images)[i];
-                    const int factor  = llm->config.vision.patch_size * llm->config.vision.spatial_merge_size;
-                    int height        = static_cast<int>(image.shape()[1]);
-                    int width         = static_cast<int>(image.shape()[0]);
-
-                    int min_pixels = conditioner_params.ref_image_params.vlm_min_size;
-                    if (min_pixels <= 0) {
-                        if (resize_mode == RefImageResizeMode::AREA) {
-                            min_pixels = static_cast<int>(4 * factor * factor);
-                        } else {
-                            min_pixels = static_cast<int>(2 * factor);
-                        }
-                    }
-                    int max_pixels = conditioner_params.ref_image_params.vlm_max_size;
-                    if (max_pixels <= 0) {
-                        if (resize_mode == RefImageResizeMode::AREA) {
-                            max_pixels = static_cast<int>(16384 * factor * factor);
-                        } else {
-                            max_pixels = static_cast<int>(128 * factor);
-                        }
-                    }
-
-                    int h_bar = std::max(factor, static_cast<int>(std::round(static_cast<double>(height) / factor) * factor));
-                    int w_bar = std::max(factor, static_cast<int>(std::round(static_cast<double>(width) / factor) * factor));
-
-                    if (std::max(height, width) > 200 * std::min(height, width)) {
-                        LOG_WARN("LingBotVideo image aspect ratio is very large: %dx%d", width, height);
-                    }
-
-                    resize_image_dims(height, width, h_bar, w_bar, factor, min_pixels, max_pixels, resize_mode);
-
-                    LOG_VERBOSE("resize LingBotVideo ref image %d from %dx%d to %dx%d", i, height, width, h_bar, w_bar);
-                    auto resized_image = clip_preprocess(image, w_bar, h_bar);
-                    auto image_embed   = llm->encode_image(n_threads, resized_image, false);
-                    GGML_ASSERT(!image_embed.empty());
-
-                    std::string image_prefix = prompt + img_prompt + "<|vision_start|>";
-                    std::vector<int> prefix_tokens;
-                    if (!tokenizer->encode(image_prefix, prefix_tokens, nullptr)) {
-                        return {};
-                    }
-                    int image_embed_idx = static_cast<int>(prefix_tokens.size());
-                    for (const auto& previous_image : image_embeds) {
-                        image_embed_idx += static_cast<int>(previous_image.second.shape()[1]) - 1;
-                    }
-                    image_embeds.emplace_back(image_embed_idx, image_embed);
-
-                    img_prompt += "<|vision_start|>";
-                    img_prompt += placeholder;
-                    img_prompt += "<|vision_end|>";
-                }
-                prompt += img_prompt;
-            }
-
-            prompt += conditioner_params.text;
-            prompt_attn_range = {0, 0};
-            prompt += "<|im_end|>\n<|im_start|>assistant\n";
-        } else if (version == VERSION_QWEN_IMAGE_2_1) {
-            if (!llm->enable_vision && conditioner_params.ref_images != nullptr && !conditioner_params.ref_images->empty()) {
-                LOG_ERROR("Qwen Image 2.1 editing requires Qwen3-VL vision weights; provide --llm_vision or a combined encoder");
-                return {};
-            }
-            prompt = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
-            std::vector<int> system_tokens;
-            if (!tokenizer->encode(prompt, system_tokens, nullptr)) {
-                return {};
-            }
-            prompt_template_encode_start_idx = static_cast<int>(system_tokens.size());
-            out_layers                       = {static_cast<int>(llm->config.num_layers)};
-            prompt += "<|im_start|>user\n";
-            if (llm->enable_vision && conditioner_params.ref_images != nullptr) {
-                for (size_t i = 0; i < conditioner_params.ref_images->size(); ++i) {
-                    const auto& image = (*conditioner_params.ref_images)[i];
-                    int64_t width     = image.shape()[0];
-                    int64_t height    = image.shape()[1];
-                    int64_t pixels    = width * height;
-                    if (width % 32 != 0 || height % 32 != 0) {
-                        LOG_ERROR("Qwen Image 2.1 reference dimensions must be multiples of 32");
-                        return {};
-                    }
-                    auto rgb = sd::Tensor<float>({width, height, 3, 1});
-                    for (int64_t p = 0; p < pixels; ++p) {
-                        float alpha = image.shape()[2] == 4 ? image[p + 3 * pixels] : 1.f;
-                        for (int c = 0; c < 3; ++c) {
-                            rgb[p + c * pixels] = 2.f * (image[p + c * pixels] * alpha + 1.f - alpha) - 1.f;
-                        }
-                    }
-                    auto outputs = llm->encode_image_outputs(n_threads, rgb, false);
-                    if (outputs.empty()) {
-                        return {};
-                    }
-                    prompt += (i == 0 ? "" : " ") + std::string("<image") + std::to_string(i + 1) + "><|vision_start|>";
-                    size_t marker_start = prompt.size();
-                    prompt += "<|image_pad|><|vision_end|>";
-                    if (!expand_vision_marker(prompt, marker_start, std::move(outputs),
-                                              static_cast<int>(height) / llm->config.vision.patch_size,
-                                              static_cast<int>(width) / llm->config.vision.patch_size,
-                                              image_embeds, deepstack_image_embeds, image_grids)) {
-                        return {};
-                    }
-                }
-            }
-            prompt_attn_range.first = static_cast<int>(prompt.size());
-            prompt += conditioner_params.text.empty() ? " " : conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-            prompt += "<|im_end|>\n<|im_start|>assistant\n";
-        } else if (sd_version_is_qwen_image(version) || sd_version_is_mage_flow(version)) {
-            if (llm->enable_vision && conditioner_params.ref_images != nullptr && !conditioner_params.ref_images->empty()) {
-                LOG_INFO("%s", sd_version_is_mage_flow(version) ? "MageFlowEditPipeline" : "QwenImageEditPlusPipeline");
-                prompt_template_encode_start_idx = 64;
-
-                int min_pixels = conditioner_params.ref_image_params.vlm_min_size;
-                if (min_pixels <= 0) {
-                    min_pixels = sd_version_is_mage_flow(version) ? -1 : 384;
-                    if (min_pixels > 0 && resize_mode == RefImageResizeMode::AREA) {
-                        min_pixels *= min_pixels;
-                    }
-                }
-                int max_pixels = conditioner_params.ref_image_params.vlm_max_size;
-                if (max_pixels <= 0) {
-                    max_pixels = sd_version_is_mage_flow(version) ? 384 : 560;
-                    if (resize_mode == RefImageResizeMode::AREA) {
-                        max_pixels *= max_pixels;
-                    }
-                }
-
-                prompt                  = "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate.<|im_end|>\n<|im_start|>user\n";
-                std::string placeholder = "<|image_pad|>";
-                std::string img_prompt;
-
-                for (int i = 0; i < conditioner_params.ref_images->size(); i++) {
-                    const auto& image = (*conditioner_params.ref_images)[i];
-                    const int factor  = llm->config.vision.patch_size * llm->config.vision.spatial_merge_size;
-                    int height        = static_cast<int>(image.shape()[1]);
-                    int width         = static_cast<int>(image.shape()[0]);
-                    int h_bar         = static_cast<int>(std::round(static_cast<double>(height) / factor) * factor);
-                    int w_bar         = static_cast<int>(std::round(static_cast<double>(width) / factor) * factor);
-
-                    resize_image_dims(height, width, h_bar, w_bar, factor, min_pixels, max_pixels, resize_mode);
-
-                    LOG_VERBOSE("resize conditioner ref image %d from %dx%d to %dx%d", i, height, width, h_bar, w_bar);
-
-                    auto resized_image = clip_preprocess(image, w_bar, h_bar);
-
-                    auto image_embed = llm->encode_image(n_threads, resized_image, false);
-                    GGML_ASSERT(!image_embed.empty());
-                    std::string image_prefix = prompt + img_prompt + (sd_version_is_mage_flow(version) ? "Image " : "Picture ") + std::to_string(i + 1) + ": <|vision_start|>";
-                    std::vector<int> prefix_tokens;
-                    if (!tokenizer->encode(image_prefix, prefix_tokens, nullptr)) {
-                        return {};
-                    }
-                    int image_embed_idx = static_cast<int>(prefix_tokens.size());
-                    for (const auto& previous_image : image_embeds) {
-                        image_embed_idx += static_cast<int>(previous_image.second.shape()[1]) - 1;
-                    }
-                    image_embeds.emplace_back(image_embed_idx, image_embed);
-
-                    img_prompt += (sd_version_is_mage_flow(version) ? "Image " : "Picture ") + std::to_string(i + 1) + ": <|vision_start|>";
-                    img_prompt += placeholder;
-                    img_prompt += "<|vision_end|>";
-                }
-
-                prompt += img_prompt;
-
-                prompt_attn_range.first = static_cast<int>(prompt.size());
-                prompt += conditioner_params.text;
-                prompt_attn_range.second = static_cast<int>(prompt.size());
-
-                prompt += "<|im_end|>\n<|im_start|>assistant\n";
-            } else {
-                prompt_template_encode_start_idx = 34;
-
-                prompt = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n";
-
-                prompt_attn_range.first = static_cast<int>(prompt.size());
-                prompt += conditioner_params.text;
-                prompt_attn_range.second = static_cast<int>(prompt.size());
-
-                prompt += "<|im_end|>\n<|im_start|>assistant\n";
-            }
-            if (sd_version_is_mage_flow(version)) {
-                max_length = 2048 + prompt_template_encode_start_idx;
-            }
-        } else if (sd_version_is_boogu_image(version)) {
-            prompt_template_encode_start_idx = 0;
-
-            const std::string t2i_system_prompt =
-                "You are a helpful assistant that generates high-quality images based on user instructions. The instructions are as follows.";
-            const std::string edit_system_prompt =
-                "Describe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate.";
-            const bool has_ref_images = llm->enable_vision && conditioner_params.ref_images != nullptr && !conditioner_params.ref_images->empty();
-            const bool text_empty     = conditioner_params.text.find_first_not_of(" \t\r\n") == std::string::npos;
-
-            if (has_ref_images) {
-                LOG_INFO("BooguImageEditPipeline");
-                const std::string prompt_prefix = "<|im_start|>system\n" + edit_system_prompt + "<|im_end|>\n<|im_start|>user\n";
-                std::string img_prompt;
-                const std::string placeholder = "<|image_pad|>";
-
-                int min_pixels = conditioner_params.ref_image_params.vlm_min_size;
-                if (min_pixels <= 0) {
-                    min_pixels = 384;
-                    if (resize_mode == RefImageResizeMode::AREA) {
-                        min_pixels *= min_pixels;
-                    }
-                }
-                int max_pixels = conditioner_params.ref_image_params.vlm_max_size;
-                if (max_pixels <= 0) {
-                    max_pixels = 384;
-                    if (resize_mode == RefImageResizeMode::AREA) {
-                        max_pixels *= max_pixels;
-                    }
-                }
-
-                for (int i = 0; i < conditioner_params.ref_images->size(); i++) {
-                    const auto& image = (*conditioner_params.ref_images)[i];
-                    const int factor  = llm->config.vision.patch_size * llm->config.vision.spatial_merge_size;
-                    int height        = static_cast<int>(image.shape()[1]);
-                    int width         = static_cast<int>(image.shape()[0]);
-
-                    int h_bar = std::max(factor,
-                                         static_cast<int>(std::round(static_cast<double>(height) / factor)) * factor);
-                    int w_bar = std::max(factor,
-                                         static_cast<int>(std::round(static_cast<double>(width) / factor)) * factor);
-
-                    resize_image_dims(height, width, h_bar, w_bar, factor, min_pixels, max_pixels, resize_mode);
-
-                    LOG_VERBOSE("resize conditioner ref image %d from %dx%d to %dx%d", i, height, width, h_bar, w_bar);
-
-                    auto resized_image = clip_preprocess(image, w_bar, h_bar);
-                    auto image_embed   = llm->encode_image(n_threads, resized_image, false);
-                    GGML_ASSERT(!image_embed.empty());
-
-                    std::string image_prefix = prompt_prefix + img_prompt + "<|vision_start|>";
-                    std::vector<int> prefix_tokens;
-                    if (!tokenizer->encode(image_prefix, prefix_tokens, nullptr)) {
-                        return {};
-                    }
-                    int image_embed_idx = static_cast<int>(prefix_tokens.size());
-                    for (const auto& previous_image : image_embeds) {
-                        image_embed_idx += static_cast<int>(previous_image.second.shape()[1]) - 1;
-                    }
-                    image_embeds.emplace_back(image_embed_idx, image_embed);
-
-                    img_prompt += "<|vision_start|>";
-                    img_prompt += placeholder;
-                    img_prompt += "<|vision_end|>";
-                }
-
-                prompt                  = prompt_prefix + img_prompt;
-                prompt_attn_range.first = static_cast<int>(prompt.size());
-                prompt += conditioner_params.text;
-                prompt_attn_range.second = static_cast<int>(prompt.size());
-                prompt += "<|im_end|>\n";
-            } else {
-                const std::string& system_prompt = text_empty ? edit_system_prompt : t2i_system_prompt;
-                prompt                           = "<|im_start|>system\n" + system_prompt + "<|im_end|>\n<|im_start|>user\n";
-                prompt_attn_range.first          = static_cast<int>(prompt.size());
-                prompt += conditioner_params.text;
-                prompt_attn_range.second = static_cast<int>(prompt.size());
-                prompt += "<|im_end|>\n";
-            }
-        } else if (sd_version_is_krea2(version)) {
-            prompt_template_encode_start_idx = 34;
-            out_layers                       = {2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35};
-
-            prompt = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n";
-            if (llm->enable_vision && conditioner_params.ref_images != nullptr && !conditioner_params.ref_images->empty()) {
-                std::string img_prompt        = "";
-                const std::string placeholder = "<|image_pad|>";
-                int min_pixels                = conditioner_params.ref_image_params.vlm_min_size;
-                if (min_pixels <= 0) {
-                    min_pixels = 384;
-                    if (resize_mode == RefImageResizeMode::AREA) {
-                        min_pixels *= min_pixels;
-                    }
-                }
-                int max_pixels = conditioner_params.ref_image_params.vlm_max_size;
-                if (max_pixels <= 0) {
-                    max_pixels = 1024;
-                    if (resize_mode == RefImageResizeMode::AREA) {
-                        max_pixels *= max_pixels;
-                    }
-                }
-
-                for (int i = 0; i < conditioner_params.ref_images->size(); i++) {
-                    const auto& image = (*conditioner_params.ref_images)[i];
-                    const int factor  = llm->config.vision.patch_size * llm->config.vision.spatial_merge_size;
-                    int height        = static_cast<int>(image.shape()[1]);
-                    int width         = static_cast<int>(image.shape()[0]);
-
-                    int h_bar = std::max(factor,
-                                         static_cast<int>(std::round(static_cast<double>(height) / factor)) * factor);
-                    int w_bar = std::max(factor,
-                                         static_cast<int>(std::round(static_cast<double>(width) / factor)) * factor);
-
-                    resize_image_dims(height, width, h_bar, w_bar, factor, min_pixels, max_pixels, resize_mode);
-
-                    LOG_VERBOSE("resize conditioner ref image %d from %dx%d to %dx%d", i, height, width, h_bar, w_bar);
-
-                    auto resized_image = clip_preprocess(image, w_bar, h_bar);
-                    auto image_embed   = llm->encode_image(n_threads, resized_image, false);
-                    GGML_ASSERT(!image_embed.empty());
-
-                    std::string image_prefix = prompt + img_prompt + "Picture " + std::to_string(i + 1) + ": <|vision_start|>";
-                    std::vector<int> prefix_tokens;
-                    if (!tokenizer->encode(image_prefix, prefix_tokens, nullptr)) {
-                        return {};
-                    }
-                    int image_embed_idx = static_cast<int>(prefix_tokens.size());
-                    for (const auto& previous_image : image_embeds) {
-                        image_embed_idx += static_cast<int>(previous_image.second.shape()[1]) - 1;
-                    }
-                    image_embeds.emplace_back(image_embed_idx, image_embed);
-
-                    img_prompt += "Picture " + std::to_string(i + 1) + ": <|vision_start|>";
-                    img_prompt += placeholder;
-                    img_prompt += "<|vision_end|>";
-                }
-                prompt += img_prompt;
-            }
-
-            prompt_attn_range.first = static_cast<int>(prompt.size());
-            prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-
-            prompt += "<|im_end|>\n<|im_start|>assistant\n";
-        } else if (sd_version_is_longcat(version)) {
-            spell_quotes = true;
-
-            if (llm->enable_vision && conditioner_params.ref_images != nullptr && !conditioner_params.ref_images->empty()) {
-                LOG_INFO("LongCatEditPipeline");
-                prompt_template_encode_start_idx = 67;
-                min_length                       = 512 + prompt_template_encode_start_idx;
-
-                int min_pixels = conditioner_params.ref_image_params.vlm_min_size;
-                if (min_pixels <= 0) {
-                    min_pixels = 384;
-                    if (resize_mode == RefImageResizeMode::AREA) {
-                        min_pixels *= min_pixels;
-                    }
-                }
-                int max_pixels = conditioner_params.ref_image_params.vlm_max_size;
-                if (max_pixels <= 0) {
-                    max_pixels = 560;
-                    if (resize_mode == RefImageResizeMode::AREA) {
-                        max_pixels *= max_pixels;
-                    }
-                }
-
-                prompt                  = "<|im_start|>system\nAs an image editing expert, first analyze the content and attributes of the input image(s). Then, based on the user's editing instructions, clearly and precisely determine how to modify the given image(s), ensuring that only the specified parts are altered and all other aspects remain consistent with the original(s).<|im_end|>\n<|im_start|>user\n";
-                std::string placeholder = "<|image_pad|>";
-                std::string img_prompt;
-
-                for (int i = 0; i < conditioner_params.ref_images->size(); i++) {
-                    const auto& image = (*conditioner_params.ref_images)[i];
-                    const int factor  = llm->config.vision.patch_size * llm->config.vision.spatial_merge_size;
-                    int height        = static_cast<int>(image.shape()[1]);
-                    int width         = static_cast<int>(image.shape()[0]);
-                    int h_bar         = static_cast<int>(std::round(static_cast<double>(height) / factor) * factor);
-                    int w_bar         = static_cast<int>(std::round(static_cast<double>(width) / factor) * factor);
-
-                    resize_image_dims(height, width, h_bar, w_bar, factor, min_pixels, max_pixels, resize_mode);
-
-                    LOG_VERBOSE("resize conditioner ref image %d from %dx%d to %dx%d", i, height, width, h_bar, w_bar);
-
-                    auto resized_image = clip_preprocess(image, w_bar, h_bar);
-                    auto image_embed   = llm->encode_image(n_threads, resized_image, false);
-                    GGML_ASSERT(!image_embed.empty());
-                    std::string image_prefix = prompt + img_prompt + "<|vision_start|>";
-                    std::vector<int> prefix_tokens;
-                    if (!tokenizer->encode(image_prefix, prefix_tokens, nullptr)) {
-                        return {};
-                    }
-                    int image_embed_idx = static_cast<int>(prefix_tokens.size());
-                    for (const auto& previous_image : image_embeds) {
-                        image_embed_idx += static_cast<int>(previous_image.second.shape()[1]) - 1;
-                    }
-                    image_embeds.emplace_back(image_embed_idx, image_embed);
-
-                    img_prompt += "<|vision_start|>";
-                    img_prompt += placeholder;
-                    img_prompt += "<|vision_end|>";
-                }
-
-                prompt += img_prompt;
-            } else {
-                prompt_template_encode_start_idx = 36;
-                min_length                       = 512 + prompt_template_encode_start_idx;
-
-                prompt = "<|im_start|>system\nAs an image captioning expert, generate a descriptive text prompt based on an image content, suitable for input to a text-to-image model.<|im_end|>\n<|im_start|>user\n";
-            }
-
-            prompt_attn_range.first = static_cast<int>(prompt.size());
-            prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-
-            prompt += "<|im_end|>\n<|im_start|>assistant\n";
-        } else if (version == VERSION_FLUX2) {
-            prompt_template_encode_start_idx = 0;
-            hidden_states_min_length         = 512;
-            out_layers                       = {10, 20, 30};
-
-            prompt = "[SYSTEM_PROMPT]You are an AI that reasons about image descriptions. You give structured responses focusing on object relationships, object\nattribution and actions without speculation.[/SYSTEM_PROMPT][INST]";
-
-            prompt_attn_range.first = static_cast<int>(prompt.size());
-            prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-
-            prompt += "[/INST]";
-        } else if (sd_version_is_ideogram4(version)) {
-            prompt_template_encode_start_idx = 0;
-            out_layers                       = {1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 36};
-
-            prompt = "<|im_start|>user\n";
-            prompt += conditioner_params.text;
-            prompt += "<|im_end|>\n<|im_start|>assistant\n";
-            prompt_attn_range = {0, 0};
-        } else if (sd_version_is_ernie_image(version)) {
-            prompt_template_encode_start_idx = 0;
-            out_layers                       = {25};  // -2
-
-            prompt_attn_range.first = 0;
-            prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-        } else if (sd_version_is_lens(version)) {
-            prompt_template_encode_start_idx = 97;
-            min_length                       = 0;
-            max_length                       = 512;
-            out_layers                       = {6, 12, 18, 24};
-
-            prompt =
-                "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\n"
-                "Knowledge cutoff: 2024-06\n"
-                "Current date: 2026-05-26\n"  // fix for current date
-                "\n"
-                "Reasoning: medium\n"
-                "\n"
-                "# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>developer<|message|># Instructions\n"
-                "\n"
-                "Describe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background.\n"
-                "\n"
-                "<|end|><|start|>user<|message|>";
-
-            prompt_attn_range.first = static_cast<int>(prompt.size());
-            prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-
-            prompt += "<|end|><|start|>assistant<|channel|>analysis<|message|>Need to generate one image according to the description.<|end|><|start|>assistant<|channel|>final<|message|>";
-        } else if (sd_version_is_z_image(version) || sd_version_is_z_image_l2p(version)) {
-            prompt_template_encode_start_idx = 0;
-            out_layers                       = {35};  // -2
-            if (conditioner_params.ref_images != nullptr && !conditioner_params.ref_images->empty()) {
-                LOG_ERROR("Z-Image currently does not support reference-image conditioning");
-                return {};
-            }
-            if (conditioner_params.ref_images != nullptr && !conditioner_params.ref_images->empty()) {
-                LOG_INFO("ZImageOmniPipeline");
-                prompt = "<|im_start|>user\n<|vision_start|>";
-                for (int i = 0; i < conditioner_params.ref_images->size() - 1; i++) {
-                    extra_prompts.push_back("<|vision_end|><|vision_start|>");
-                }
-                extra_prompts.push_back("<|vision_end|>" + conditioner_params.text + "<|im_end|>\n<|im_start|>assistant\n<|vision_start|>");
-                extra_prompts.push_back("<|vision_end|><|im_end|>");
-            } else {
-                prompt = "<|im_start|>user\n";
-
-                prompt_attn_range.first = static_cast<int>(prompt.size());
-                prompt += conditioner_params.text;
-                prompt_attn_range.second = static_cast<int>(prompt.size());
-
-                prompt += "<|im_end|>\n<|im_start|>assistant\n";
-            }
-        } else if (version == VERSION_MOSS_IMAGE) {
-            prompt_template_encode_start_idx = 0;
-            max_length                       = 4096;
-            prompt                           = "<|im_start|>user\n" + conditioner_params.text + "<|im_end|>\n<|im_start|>assistant\n<think>\n";
-            prompt_attn_range                = {0, 0};
-        } else if (sd_version_is_flux3(version)) {
-            prompt_template_encode_start_idx = 0;
-            max_length                       = 4096;
-            out_layers                       = {4, 8, 12, 16, 20, 24, 28, 32};
-            prompt                           = "<|im_start|>user\n";
-            prompt_attn_range.first          = static_cast<int>(prompt.size());
-            prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-            prompt += "<|im_end|>\n<|im_start|>assistant\n";
-        } else if (version == VERSION_FLUX2_KLEIN) {
-            prompt_template_encode_start_idx = 0;
-            min_length                       = 512;
-            out_layers                       = {9, 18, 27};
-
-            prompt = "<|im_start|>user\n";
-
-            prompt_attn_range.first = static_cast<int>(prompt.size());
-            prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-
-            prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-        } else if (sd_version_is_sefi_image(version)) {
-            prompt_template_encode_start_idx = 0;
-            min_length                       = 1024;
-            out_layers                       = {9, 18, 27};
-
-            prompt = "<|im_start|>user\n";
-
-            prompt_attn_range.first = static_cast<int>(prompt.size());
-            prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-
-            prompt += "<|im_end|>\n<|im_start|>assistant\n";
-        } else if (version == VERSION_OVIS_IMAGE) {
-            prompt_template_encode_start_idx = 28;
-            min_length                       = prompt_template_encode_start_idx + 256;
-
-            prompt = "<|im_start|>user\nDescribe the image by detailing the color, quantity, text, shape, size, texture, spatial relationships of the objects and background:";
-
-            prompt_attn_range.first = static_cast<int>(prompt.size());
-            prompt += " " + conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-
-            prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-        } else if (sd_version_is_pid(version)) {
-            constexpr int pixeldit_max_length = 300;
-            const std::string chi_prompt =
-                "Given a user prompt, generate an \"Enhanced prompt\" that provides detailed visual descriptions suitable for image generation. Evaluate the level of detail in the user prompt:\n"
-                "- If the prompt is simple, focus on adding specifics about colors, shapes, sizes, textures, and spatial relationships to create vivid and concrete scenes.\n"
-                "- If the prompt is already detailed, refine and enhance the existing details slightly without overcomplicating.\n"
-                "Here are examples of how to transform or refine prompts:\n"
-                "- User Prompt: A cat sleeping -> Enhanced: A small, fluffy white cat curled up in a round shape, sleeping peacefully on a warm sunny windowsill, surrounded by pots of blooming red flowers.\n"
-                "- User Prompt: A busy city street -> Enhanced: A bustling city street scene at dusk, featuring glowing street lamps, a diverse crowd of people in colorful clothing, and a double-decker bus passing by towering glass skyscrapers.\n"
-                "Please generate only the enhanced description for the prompt below and avoid including any additional commentary or evaluations:\n"
-                "User Prompt: ";
-            auto chi_tokens = std::get<0>(tokenize(chi_prompt, {0, 0}));
-            if (chi_tokens.empty()) {
-                return {};
-            }
-            size_t num_chi_tokens = chi_tokens.size();
-            max_length            = (int)num_chi_tokens + pixeldit_max_length - 2;
-            min_length            = max_length;
-
-            prompt_attn_range.first = static_cast<int>(prompt.size());
-            prompt += " " + conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-
-            auto hidden_states = encode_prompt(n_threads,
-                                               prompt,
-                                               prompt_attn_range,
-                                               min_length,
-                                               0,
-                                               image_embeds,
-                                               out_layers,
-                                               0,
-                                               false,
-                                               max_length);
-            if (hidden_states.empty()) {
-                return {};
-            }
-
-            if (hidden_states.shape()[1] > pixeldit_max_length) {
-                auto bos      = sd::ops::slice(hidden_states, 1, 0, 1);
-                auto tail     = sd::ops::slice(hidden_states,
-                                               1,
-                                               hidden_states.shape()[1] - (pixeldit_max_length - 1),
-                                               hidden_states.shape()[1]);
-                hidden_states = sd::ops::concat(bos, tail, 1);
-            }
-
-            int64_t t1 = ggml_time_ms();
-            LOG_VERBOSE("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
-
-            SDCondition result;
-            result.c_crossattn = std::move(hidden_states);
-            return result;
-        } else if (version == VERSION_IRIS) {
-            prompt =
-                "<|im_start|>system\n"
-                "Describe the image by detailing the color, shape, size, texture, quantity, text, spatial "
-                "relationships of the objects and background:<|im_end|>\n<|im_start|>user\n";
-            auto prefix_tokens = std::get<0>(tokenize(prompt, {0, 0}));
-            if (prefix_tokens.empty()) {
-                return {};
-            }
-            prompt_template_encode_start_idx = static_cast<int>(prefix_tokens.size());
-            hidden_states_min_length         = 300;
-            max_length                       = prompt_template_encode_start_idx + hidden_states_min_length;
-            out_layers                       = {2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35};
-            prompt_attn_range.first          = static_cast<int>(prompt.size());
-            prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
-            prompt_suffix            = "<|im_end|>\n<|im_start|>assistant\n";
-        } else {
-            GGML_ABORT("unknown version %d", version);
-        }
-
-        LLM::PromptTokens prompt_tokens;
-        auto hidden_states = encode_prompt(n_threads,
-                                           prompt,
-                                           prompt_attn_range,
-                                           min_length,
-                                           hidden_states_min_length,
-                                           image_embeds,
-                                           out_layers,
-                                           prompt_template_encode_start_idx,
-                                           spell_quotes,
-                                           max_length,
-                                           deepstack_image_embeds,
-                                           image_grids,
-                                           prompt_suffix,
-                                           version == VERSION_IRIS ? &text_mask : nullptr,
-                                           params.prompt_input == nullptr ? nullptr : &input_template,
-                                           &prompt_tokens);
-        if (hidden_states.empty()) {
-            return {};
-        }
-        std::vector<sd::Tensor<float>> extra_hidden_states_vec;
-        if (sd_version_is_hunyuan_video(version) && byt5) {
-            std::vector<std::string> quoted_texts;
-            auto collect_quoted = [&](const std::string& open, const std::string& close) {
-                size_t begin = 0;
-                while ((begin = conditioner_params.text.find(open, begin)) != std::string::npos) {
-                    size_t content_begin = begin + open.size();
-                    size_t end           = conditioner_params.text.find(close, content_begin);
-                    if (end == std::string::npos) {
-                        break;
-                    }
-                    quoted_texts.push_back(conditioner_params.text.substr(content_begin, end - content_begin));
-                    begin = end + close.size();
-                }
-            };
-            collect_quoted("\"", "\"");
-            collect_quoted("\xE2\x80\x98", "\xE2\x80\x99");
-            collect_quoted("\xE2\x80\x9C", "\xE2\x80\x9D");
-
-            if (!quoted_texts.empty()) {
-                std::string byt5_text;
-                for (const auto& text : quoted_texts) {
-                    byt5_text += "Text \"" + text + "\". ";
-                }
-                std::vector<int> tokens;
-                tokens.reserve(byt5_text.size() + 1);
-                for (unsigned char byte : byt5_text) {
-                    tokens.push_back(static_cast<int>(byte) + 3);
-                }
-                tokens.push_back(1);
-                sd::Tensor<int32_t> input_ids({static_cast<int64_t>(tokens.size())}, tokens);
-                auto byt5_hidden_states = byt5->compute(n_threads,
-                                                        input_ids,
-                                                        sd::Tensor<float>(),
-                                                        false);
-                GGML_ASSERT(!byt5_hidden_states.empty());
-                extra_hidden_states_vec.push_back(std::move(byt5_hidden_states));
-            }
-        }
-        for (int i = 0; i < extra_prompts.size(); i++) {
-            auto extra_hidden_states = encode_prompt(n_threads,
-                                                     extra_prompts[i],
-                                                     extra_prompts_attn_range[i],
-                                                     min_length,
-                                                     hidden_states_min_length,
-                                                     image_embeds,
-                                                     out_layers,
-                                                     prompt_template_encode_start_idx,
-                                                     spell_quotes,
-                                                     max_length);
-            if (extra_hidden_states.empty()) {
-                return {};
-            }
-            extra_hidden_states_vec.push_back(std::move(extra_hidden_states));
-        }
-
-        int64_t t1 = ggml_time_ms();
-        LOG_VERBOSE("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
-        SDCondition result;
-        result.c_crossattn        = std::move(hidden_states);
-        result.extra_c_crossattns = std::move(extra_hidden_states_vec);
-        result.c_vector           = std::move(text_mask);
-        if (version == VERSION_QWEN_IMAGE_2_1) {
-            auto slots             = sd::Tensor<int32_t>::zeros({result.c_crossattn.shape()[1]});
-            const auto& references = params.prompt_input == nullptr ? image_embeds : prompt_tokens.image_embeds;
-            for (size_t i = 0; i < image_embeds.size(); ++i) {
-                int64_t begin = references[i].first - prompt_template_encode_start_idx;
-                int64_t end   = begin + references[i].second.shape()[1];
-                if (begin < 0 || end > slots.numel()) {
-                    LOG_ERROR("Qwen Image 2.1 image slots exceed the encoded prompt");
-                    return {};
-                }
-                for (int64_t j = begin; j < end; ++j) {
-                    slots[j] = static_cast<int32_t>(i + 1);
-                }
-            }
-            result.c_token_types = std::move(slots);
-        }
-        if (sd_version_is_minimax_h3(version)) {
-            std::vector<int32_t> tags(static_cast<size_t>(result.c_crossattn.shape()[1]), 1);
-            const auto& images = params.prompt_input == nullptr ? image_embeds : prompt_tokens.image_embeds;
-            for (const auto& [index, image_embed] : images) {
-                int64_t begin = std::max<int64_t>(0, index - 1);
-                int64_t end   = std::min<int64_t>(static_cast<int64_t>(tags.size()),
-                                                  index + image_embed.shape()[1] + 1);
-                std::fill(tags.begin() + begin, tags.begin() + end, 0);
-            }
-            int64_t tag_count    = static_cast<int64_t>(tags.size());
-            result.c_token_types = sd::Tensor<int32_t>({tag_count}, std::move(tags));
-        }
-
-        return result;
-    }
-};
-
 struct MingImageEmbedder : public Conditioner {
+    bool supports_prompt_formatting() const override { return true; }
+
     std::shared_ptr<Tokenizer> tokenizer;
     std::shared_ptr<MingImageTE::MingImageTextRunner> text_model;
-    const std::string prefix = "text_encoders.llm";
+    const std::string prefix = "text_encoders";
 
     MingImageEmbedder(ggml_backend_t backend, const String2TensorStorage& tensors, std::shared_ptr<RunnerWeightManager> weight_manager, const TokenizerConfig& tokenizers) {
         if (!tokenizers.has(TokenizerConfig::MAIN)) {
@@ -3507,7 +1854,7 @@ struct MingImageEmbedder : public Conditioner {
     void get_layer_split_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
         text_model->get_param_tensors(tensors, prefix);
     }
-    void set_flash_attention_enabled(bool enabled) override { text_model->set_flash_attention_enabled(enabled); }
+    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override { visit(*text_model); }
     void set_max_graph_vram_bytes(size_t bytes) override { text_model->set_max_graph_vram_bytes(bytes); }
     void set_runtime_backends(const std::vector<ggml_backend_t>& backends) override { text_model->set_runtime_backends(backends); }
     void set_graph_cut_layer_split_enabled(bool enabled) override { text_model->set_graph_cut_layer_split_enabled(enabled); }
@@ -3521,12 +1868,9 @@ struct MingImageEmbedder : public Conditioner {
             LOG_ERROR("Ming-Image currently supports text-to-image only");
             return {};
         }
-        std::string prompt =
-            "<role>SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off<|role_end|>"
-            "<role>HUMAN</role>" +
-            input.text + "<|role_end|><role>ASSISTANT</role>";
+        std::string prompt = sd::prompt_templates::ming_image(input.text, input.system_prompt, input.raw);
         std::vector<int> tokens;
-        if (!tokenizer->encode(prompt, tokens, nullptr)) {
+        if (!tokenizer->encode(prompt, tokens, nullptr) || tokens.empty()) {
             return {};
         }
         if (tokens.size() + 258 > 32768) {
@@ -3619,6 +1963,9 @@ struct LTXAVTextProjectionRunner : public GGMLRunner {
 // input, and the backbone's final hidden states are projected to the denoiser's caption dim.
 // Ref: LLaDAImagePipeline._encode_text.
 struct LLaDAImageEmbedder : public Conditioner {
+    bool supports_prompt_formatting() const override { return true; }
+    size_t max_reference_images() const override { return sigvq ? 1 : 0; }
+
     std::shared_ptr<Tokenizer> tokenizer;
     std::shared_ptr<LLM::LLMRunner> llm;
     std::shared_ptr<LLaDAImageTE::QueryFormerRunner> query_former;
@@ -3633,9 +1980,9 @@ struct LLaDAImageEmbedder : public Conditioner {
     LLaDAImageEmbedder(ggml_backend_t backend,
                        const String2TensorStorage& tensor_storage_map      = {},
                        const std::string& llm_prefix                       = "text_encoders.llm",
-                       const std::string& query_former_prefix              = "queryformer",
-                       const std::string& text_projection_prefix           = "text_projection",
-                       const std::string& sigvq_prefix                     = "sigvq",
+                       const std::string& query_former_prefix              = "text_encoders.connector.queryformer",
+                       const std::string& text_projection_prefix           = "text_encoders.connector.text_projection",
+                       const std::string& sigvq_prefix                     = "text_encoders.connector.sigvq",
                        std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
                        const TokenizerConfig& tokenizers                   = {})
         : llm_prefix(llm_prefix),
@@ -3687,12 +2034,12 @@ struct LLaDAImageEmbedder : public Conditioner {
         llm->get_param_tensor_ops(tensor_ops);
     }
 
-    void set_flash_attention_enabled(bool enabled) override {
-        llm->set_flash_attention_enabled(enabled);
-        query_former->set_flash_attention_enabled(enabled);
-        text_projection->set_flash_attention_enabled(enabled);
+    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
+        visit(*llm);
+        visit(*query_former);
+        visit(*text_projection);
         if (sigvq != nullptr) {
-            sigvq->set_flash_attention_enabled(enabled);
+            visit(*sigvq);
         }
     }
 
@@ -3748,19 +2095,10 @@ struct LLaDAImageEmbedder : public Conditioner {
             return {};
         }
 
-        std::string text = conditioner_params.text;
-        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
-            text.erase(text.begin());
-        }
-        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
-            text.pop_back();
-        }
-        std::string prompt = text.empty()
-                                 ? "<role>HUMAN</role> Generate an image.\n<role>ASSISTANT</role>\n<IMAGE1>"
-                                 : "<role>HUMAN</role> Generate an image: " + text + "\n<role>ASSISTANT</role>\n<IMAGE1>";
+        std::string prompt = sd::prompt_templates::llada_image(conditioner_params.text, conditioner_params.system_prompt, conditioner_params.raw);
 
         std::vector<int> tokens;
-        if (!tokenizer->encode(prompt, tokens, nullptr)) {
+        if (!tokenizer->encode(prompt, tokens, nullptr) || tokens.empty()) {
             return {};
         }
         int64_t n_text = static_cast<int64_t>(tokens.size());
@@ -3821,6 +2159,8 @@ struct LLaDAImageEmbedder : public Conditioner {
 };
 
 struct LTXAVEmbedder : public Conditioner {
+    bool supports_prompt_formatting() const override { return true; }
+
     static constexpr int64_t kHiddenSize = 3840;
     static constexpr int64_t kNumStates  = 49;
     static constexpr int64_t kMinLength  = 1024;
@@ -3828,6 +2168,7 @@ struct LTXAVEmbedder : public Conditioner {
     std::shared_ptr<Tokenizer> tokenizer;
     std::shared_ptr<LLM::LLMRunner> llm;
     std::shared_ptr<LTXAVTextProjectionRunner> projector;
+    std::shared_ptr<LTXV::LTXConditioningRunner> connectors;
     std::string projector_prefix;
     bool dual_projection = false;
 
@@ -3851,7 +2192,7 @@ struct LTXAVEmbedder : public Conditioner {
     LTXAVEmbedder(ggml_backend_t backend,
                   const String2TensorStorage& tensor_storage_map      = {},
                   const std::string& llm_prefix                       = "text_encoders.llm",
-                  const std::string& projector_prefix                 = "text_embedding_projection",
+                  const std::string& projector_prefix                 = "text_encoders.connector.text_embedding_projection",
                   std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
                   const TokenizerConfig& tokenizers                   = {})
         : projector_prefix(projector_prefix) {
@@ -3872,56 +2213,71 @@ struct LTXAVEmbedder : public Conditioner {
                                                                       tensor_storage_map,
                                                                       projector_prefix,
                                                                       weight_manager);
+        connectors      = std::make_shared<LTXV::LTXConditioningRunner>(backend, tensor_storage_map, weight_manager, projector_prefix);
     }
 
     void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
         llm->get_param_tensors(tensors, "text_encoders.llm");
         projector->get_param_tensors(tensors, projector_prefix);
+        connectors->model.get_param_tensors(tensors, LTXV::LTXConditioningRunner::prefix);
     }
 
     void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops) override {
         llm->get_param_tensor_ops(tensor_ops);
+        projector->model.get_param_tensor_ops(tensor_ops);
+        connectors->model.get_param_tensor_ops(tensor_ops);
     }
 
-    void set_flash_attention_enabled(bool enabled) override {
-        llm->set_flash_attention_enabled(enabled);
-        projector->set_flash_attention_enabled(enabled);
+    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
+        visit(*llm);
+        visit(*projector);
+        visit(*connectors);
     }
 
     void set_scale_overrides(float linear_scale, float attn_scale) override {
         llm->set_scale_overrides(linear_scale, attn_scale);
         projector->set_scale_overrides(linear_scale, attn_scale);
+        connectors->set_scale_overrides(linear_scale, attn_scale);
     }
 
     void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
         llm->set_max_graph_vram_bytes(max_vram_bytes);
         projector->set_max_graph_vram_bytes(max_vram_bytes);
+        connectors->set_max_graph_vram_bytes(max_vram_bytes);
     }
 
     void set_runtime_backends(const std::vector<ggml_backend_t>& backends) override {
         llm->set_runtime_backends(backends);
+        projector->set_runtime_backends(backends);
+        connectors->set_runtime_backends(backends);
     }
 
     void set_graph_cut_layer_split_enabled(bool enabled) override {
         llm->set_graph_cut_layer_split_enabled(enabled);
+        projector->set_graph_cut_layer_split_enabled(enabled);
+        connectors->set_graph_cut_layer_split_enabled(enabled);
     }
 
     void set_graph_cut_layer_split_backend_vram_limits(const std::vector<size_t>& limits) override {
         llm->set_graph_cut_layer_split_backend_vram_limits(limits);
+        projector->set_graph_cut_layer_split_backend_vram_limits(limits);
+        connectors->set_graph_cut_layer_split_backend_vram_limits(limits);
     }
 
     void get_layer_split_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
-        llm->get_param_tensors(tensors, "text_encoders.llm");
+        get_param_tensors(tensors);
     }
 
     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
         llm->set_weight_adapter(adapter);
         projector->set_weight_adapter(adapter);
+        connectors->set_weight_adapter(adapter);
     }
 
     void runner_end() override {
         llm->runner_end();
         projector->runner_end();
+        connectors->runner_end();
     }
 
     std::tuple<std::vector<int>, std::vector<float>, std::vector<float>> tokenize(std::string text,
@@ -3975,13 +2331,14 @@ struct LTXAVEmbedder : public Conditioner {
         if (!mask.empty()) {
             const float mask_min = std::numeric_limits<float>::lowest() / 4.0f;
             attention_mask       = sd::Tensor<float>({static_cast<int64_t>(mask.size()), static_cast<int64_t>(mask.size())});
+            // Fully masked padding queries become all -inf after Flash Attention's F16 cast.
             for (size_t i1 = 0; i1 < mask.size(); ++i1) {
                 for (size_t i0 = 0; i0 < mask.size(); ++i0) {
                     float value = 0.0f;
-                    if (mask[i0] == 0.0f) {
+                    if (mask[i1] != 0.0f && mask[i0] == 0.0f) {
                         value += mask_min;
                     }
-                    if (i0 > i1) {
+                    if (mask[i1] != 0.0f && i0 > i1) {
                         value += mask_min;
                     }
                     attention_mask[static_cast<int64_t>(i0 + mask.size() * i1)] = value;
@@ -3996,8 +2353,9 @@ struct LTXAVEmbedder : public Conditioner {
                                           {},
                                           true,
                                           false);
-        GGML_ASSERT(!hidden_states.empty());
-        hidden_states = apply_token_weights(std::move(hidden_states), weights);
+        if (hidden_states.empty())
+            return {};
+        hidden_states = sd::apply_token_weights(std::move(hidden_states), weights);
 
         int64_t valid_tokens = 0;
         for (float value : mask) {
@@ -4061,22 +2419,29 @@ struct LTXAVEmbedder : public Conditioner {
                                       const ConditionerParams& conditioner_params) override {
         int64_t t0 = ggml_time_ms();
 
-        std::string prompt;
+        std::string prompt = conditioner_params.raw ? std::string{} : sd::prompt_templates::with_system("", conditioner_params.system_prompt, sd::prompt_templates::RoleFormat::Gemma);
         std::pair<int, int> prompt_attn_range;
         prompt_attn_range.first = static_cast<int>(prompt.size());
         prompt += conditioner_params.text;
         prompt_attn_range.second = static_cast<int>(prompt.size());
 
+        if (conditioner_params.raw)
+            prompt_attn_range = {0, 0};
         auto hidden_states = encode_prompt(n_threads, prompt, prompt_attn_range);
         if (hidden_states.empty()) {
             return {};
         }
 
+        auto prepared = connectors->compute(n_threads, hidden_states);
+        if (prepared.first.empty() || prepared.second.empty())
+            return {};
+
         int64_t t1 = ggml_time_ms();
         LOG_VERBOSE("computing LTXAV condition graph completed, taking %" PRId64 " ms", t1 - t0);
 
         SDCondition result;
-        result.c_crossattn = std::move(hidden_states);
+        result.c_crossattn = std::move(prepared.first);
+        result.extra_c_crossattns.push_back(std::move(prepared.second));
         return result;
     }
 };

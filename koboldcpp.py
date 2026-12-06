@@ -2912,6 +2912,12 @@ def sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filenam
         lora_cache   = 1 << 4 if imglora_cached else 0 # cache the preloaded LoRAs
         lora_apply_mode = lora_dynamic | lora_cache
 
+    # non-zero routes the model through the DGL shifted-timestep path
+    gend = gendefaults_parse_meta_field(args.gendefaults or '')
+    shifted_timestep = tryparseint(gend.get('shifted_timestep', None), None)
+    if shifted_timestep is None or shifted_timestep < 0 or shifted_timestep > 1000:
+        shifted_timestep = 0
+
     # None/"" means default value
     return {
         "model_filename": model_filename,
@@ -2937,6 +2943,7 @@ def sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filenam
         "img_hard_limit": args.sdclamped,
         "img_soft_limit": args.sdclampedsoft,
         "lora_apply_mode": lora_apply_mode,
+        "shifted_timestep": shifted_timestep,
         "loras": loras,
     }
 
@@ -3446,6 +3453,22 @@ def sd_generate(genparams):
     job_timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
 
     payload = sd_build_gen_payload(genparams)
+
+    # developer knobs for measuring preview decoding strategies
+    # preview_on_demand=True is the old behavior, which switches the preview
+    # callback on and off in the middle of the generation.
+    # With it off, the callback config stays fixed and the other two flags pick
+    # where the work happens:
+    #   resize+encode on callback: clamp and base64 in step_callback; the
+    #                              consumer only copies gendata.preview
+    #   resize on callback       : clamp in step_callback; base64 in the consumer
+    #   neither                  : copy raw frames in step_callback; clamp and
+    #                              base64 in the consumer
+    # (encode_on_callback implies resize_on_callback: encoding needs the
+    # clamped frames)
+    payload['preview_on_demand'] = False
+    payload['preview_resize_on_callback'] = True
+    payload['preview_encode_on_callback'] = True
 
     inputs = sd_generation_inputs()
     inputs.params_json = json.dumps(payload).encode("UTF-8")

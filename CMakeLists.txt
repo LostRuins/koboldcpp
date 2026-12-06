@@ -567,6 +567,20 @@ set(SDCPP_THIRDPARTY_SOURCES
     otherarch/sdcpp/thirdparty/utf8proc/utf8proc.c
     otherarch/sdcpp/thirdparty/zip.c)
 
+# api_templates.h is generated from the .dgl templates at configure time,
+# mirroring the upstream stable-diffusion.cpp CMakeLists.txt rule.
+# Same output as otherarch/sdcpp/api_templates_gen.sh.
+file(GLOB SDCPP_API_TEMPLATES CONFIGURE_DEPENDS "otherarch/sdcpp/src/api/templates/*.dgl")
+set(SD_API_TEMPLATE_CONTENT "#ifndef __SD_API_TEMPLATES_H__\n#define __SD_API_TEMPLATES_H__\n#include <map>\n#include <string>\n#include <string_view>\nnamespace sd::api::templates {\ninline const std::map<std::string, std::string_view> sources = {\n")
+foreach(SDCPP_API_TEMPLATE IN LISTS SDCPP_API_TEMPLATES)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SDCPP_API_TEMPLATE}")
+    get_filename_component(SDCPP_API_TEMPLATE_NAME "${SDCPP_API_TEMPLATE}" NAME_WE)
+    file(READ "${SDCPP_API_TEMPLATE}" SDCPP_API_TEMPLATE_TEXT)
+    string(APPEND SD_API_TEMPLATE_CONTENT "{\"${SDCPP_API_TEMPLATE_NAME}\", R\"SD_DGL(${SDCPP_API_TEMPLATE_TEXT})SD_DGL\"},\n")
+endforeach()
+string(APPEND SD_API_TEMPLATE_CONTENT "};\n}\n#endif\n")
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/generated/api_templates.h" CONTENT "${SD_API_TEMPLATE_CONTENT}")
+
 add_library(sdtype_adapter
             kcpp_src/model_file_probe.cpp
             kcpp_src/sdcpp_gguf_tokenizer.cpp
@@ -574,7 +588,7 @@ add_library(sdtype_adapter
             otherarch/sdcpp/sdtype_adapter.cpp
             ${SDCPP_SOURCES}
             ${SDCPP_THIRDPARTY_SOURCES})
-target_include_directories(sdtype_adapter PUBLIC . ./kcpp_src ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/sdcpp ./otherarch/sdcpp/include ./otherarch/sdcpp/src ./otherarch/sdcpp/examples ./otherarch/sdcpp/thirdparty/oniguruma ./otherarch/sdcpp/thirdparty/utf8proc ./tools ./common)
+target_include_directories(sdtype_adapter PUBLIC . ./kcpp_src ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./otherarch/sdcpp ./otherarch/sdcpp/include ./otherarch/sdcpp/src "${CMAKE_BINARY_DIR}/generated" ./otherarch/sdcpp/examples ./otherarch/sdcpp/thirdparty/oniguruma ./otherarch/sdcpp/thirdparty/utf8proc ./tools ./common)
 target_compile_definitions(sdtype_adapter PRIVATE ONIG_STATIC UTF8PROC_STATIC SD_USE_UPSTREAM_GGML)
 target_compile_features(sdtype_adapter PUBLIC cxx_std_17) # don't bump
 target_link_libraries(sdtype_adapter PRIVATE common2 ggml tinylibwebp ${LLAMA_EXTRA_LIBS})

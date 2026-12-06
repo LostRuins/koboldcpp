@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -24,26 +25,11 @@ protected:
     GGMLBlockMap blocks;
     ParameterMap params;
 
-    ggml_type get_type(const std::string& name, const String2TensorStorage& tensor_storage_map, ggml_type default_type) {
-        ggml_type wtype = default_type;
-        auto iter       = tensor_storage_map.find(name);
-        if (iter != tensor_storage_map.end()) {
-            const TensorStorage& tensor_storage = iter->second;
-            if (tensor_storage.expected_type != GGML_TYPE_COUNT) {
-                wtype = tensor_storage.expected_type;
-            } else {
-                wtype = tensor_storage.type;
-            }
-        }
-        return wtype;
-    }
+    static int64_t weight_scale_elements(const TensorStorage& storage, int64_t features, const std::string& name);
 
-    void init_blocks(ggml_context* ctx, const String2TensorStorage& tensor_storage_map = {}, const std::string prefix = "") {
-        for (auto& pair : blocks) {
-            auto& block = pair.second;
-            block->init(ctx, tensor_storage_map, prefix + pair.first);
-        }
-    }
+    ggml_type get_type(const std::string& name, const String2TensorStorage& tensor_storage_map, ggml_type default_type);
+
+    void init_blocks(ggml_context* ctx, const String2TensorStorage& tensor_storage_map = {}, const std::string prefix = "");
 
     virtual void init_params(ggml_context* ctx, const String2TensorStorage& tensor_storage_map = {}, const std::string prefix = "") {}
 
@@ -53,79 +39,21 @@ protected:
     }
 
 public:
-    void init(ggml_context* ctx, const String2TensorStorage& tensor_storage_map = {}, std::string prefix = "") {
-        if (prefix.size() > 0) {
-            prefix = prefix + ".";
-        }
-        init_params(ctx, tensor_storage_map, prefix);
-        init_blocks(ctx, tensor_storage_map, prefix);
-    }
+    void init(ggml_context* ctx, const String2TensorStorage& tensor_storage_map = {}, std::string prefix = "");
 
-    size_t get_params_num() {
-        size_t num_tensors = params.size();
-        for (auto& pair : blocks) {
-            auto& block = pair.second;
+    size_t get_params_num();
 
-            num_tensors += block->get_params_num();
-        }
-        return num_tensors;
-    };
+    size_t get_params_mem_size();
 
-    size_t get_params_mem_size() {
-        size_t mem_size = 0;
-        for (auto& pair : blocks) {
-            auto& block = pair.second;
+    void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors, std::string prefix = "");
 
-            mem_size += block->get_params_mem_size();
-        }
-
-        for (auto& pair : params) {
-            mem_size += ggml_nbytes(pair.second);
-        }
-
-        return mem_size;
-    }
-
-    void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors, std::string prefix = "") {
-        if (prefix.size() > 0) {
-            prefix = prefix + ".";
-        }
-        for (auto& pair : blocks) {
-            auto& block = pair.second;
-            block->get_param_tensors(tensors, prefix + pair.first);
-        }
-
-        for (auto& pair : params) {
-            ggml_tensor* param           = pair.second;
-            tensors[prefix + pair.first] = pair.second;
-            ggml_set_name(param, (prefix + pair.first).c_str());
-        }
-    }
-
-    void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops) {
-        for (auto& pair : blocks) {
-            pair.second->get_param_tensor_ops(tensor_ops);
-        }
-        for (auto& pair : params) {
-            enum ggml_op op = param_usage_op(pair.first);
-            if (op != GGML_OP_NONE) {
-                tensor_ops[pair.second] = op;
-            }
-        }
-    }
+    void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops);
 
     virtual std::string get_desc() {
         return "GGMLBlock";
     }
 
-    void get_all_blocks(std::vector<GGMLBlock*>& result) {
-        result.push_back(this);
-        for (auto& block_iter : blocks) {
-            if (block_iter.second) {
-                block_iter.second->get_all_blocks(result);
-            }
-        }
-    }
+    void get_all_blocks(std::vector<GGMLBlock*>& result);
 };
 
 class UnaryBlock : public GGMLBlock {
@@ -178,10 +106,9 @@ protected:
         const bool is_int8_tensorwise = weight_storage != tensor_storage_map.end() && weight_storage->second.is_int8_tensorwise;
         auto weight_scale_storage     = tensor_storage_map.find(prefix + "weight_scale");
         if (weight_scale_storage != tensor_storage_map.end()) {
-            const int64_t scale_nelements = weight_scale_storage->second.nelements();
-            GGML_ASSERT(scale_nelements == 1 || scale_nelements == out_features);
-            params["weight_scale"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
-            has_weight_scale       = true;
+            const int64_t scale_nelements = weight_scale_elements(weight_scale_storage->second, out_features, prefix + "weight_scale");
+            params["weight_scale"]        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
+            has_weight_scale              = true;
         }
         if (w4_convrot_kind == 2) {
             params["weight_codebook"]  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
@@ -251,10 +178,10 @@ public:
 #ifndef SD_USE_UPSTREAM_GGML
             if (w4_convrot_kind) {
                 out = ggml_ext_linear_w4_convrot(ctx, x, w,
-                                                 w4_convrot_kind == 2 ? params["weight_codebook"] : weight_scale,
-                                                 w4_convrot_kind == 2 ? params["weight_s_channel"] : nullptr,
-                                                 w4_convrot_kind == 2 ? params["weight_s_rel"] : nullptr,
-                                                 b, static_cast<SDW4Kind>(w4_convrot_kind), int8_convrot ? int8_convrot_group_size : 0, scale);
+                                                 w4_convrot_kind == 2 ? params["weight_s_channel"] : weight_scale,
+                                                 b, int8_convrot ? int8_convrot_group_size : 0, scale,
+                                                 w4_convrot_kind == 2 ? params["weight_codebook"] : nullptr,
+                                                 w4_convrot_kind == 2 ? params["weight_s_rel"] : nullptr);
             } else
 #endif
                 out = ggml_ext_linear_i8_tensorwise(ctx,
@@ -340,9 +267,8 @@ protected:
             GGML_ASSERT(wtype == GGML_TYPE_I8);
             auto scale_storage = tensor_storage_map.find(prefix + "weight_scale");
             GGML_ASSERT(scale_storage != tensor_storage_map.end());
-            const int64_t scale_nelements = scale_storage->second.nelements();
-            GGML_ASSERT(scale_nelements == 1 || scale_nelements == num_embeddings);
-            params["weight_scale"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
+            const int64_t scale_nelements = weight_scale_elements(scale_storage->second, num_embeddings, prefix + "weight_scale");
+            params["weight_scale"]        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
             if (weight_storage->second.int8_convrot) {
                 int8_convrot_group_size = weight_storage->second.int8_convrot_group_size;
                 int remainder           = int8_convrot_group_size;
@@ -478,8 +404,9 @@ public:
     }
 
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
-        ggml_tensor* w = params["weight"];
-        ggml_tensor* b = nullptr;
+        const float scale = ctx->conv_scale > 0.f ? ctx->conv_scale : this->scale;
+        ggml_tensor* w    = params["weight"];
+        ggml_tensor* b    = nullptr;
         if (bias) {
             b = params["bias"];
         }
@@ -565,8 +492,9 @@ public:
     }
 
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
-        ggml_tensor* w = params["weight"];
-        ggml_tensor* b = nullptr;
+        const float scale = ctx->conv_scale > 0.f ? ctx->conv_scale : this->scale;
+        ggml_tensor* w    = params["weight"];
+        ggml_tensor* b    = nullptr;
         if (bias) {
             b = params["bias"];
         }
