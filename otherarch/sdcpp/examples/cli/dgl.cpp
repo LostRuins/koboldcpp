@@ -241,7 +241,7 @@ public:
     }
 };
 
-int DGLModeParams::run(const SDContextParams& options, bool embed_metadata, const DGLPreviewOptions& preview) const {
+int DGLModeParams::run(const SDContextParams& options, bool embed_metadata, sd_generation_progress_cb_t callback, void* userdata, const sd_progress_options_t& progress) const {
     try {
         if (script_path.empty()) {
             const auto* catalog = sd_dgl_builtin_catalog();
@@ -295,10 +295,8 @@ int DGLModeParams::run(const SDContextParams& options, bool embed_metadata, cons
         check_dgl(raw_context != nullptr);
         std::unique_ptr<sd_dgl_ctx_t, decltype(&sd_dgl_ctx_free)> context(raw_context, sd_dgl_ctx_free);
         check_dgl(options.configure_dgl(context.get()));
-        if (preview.callback) {
-            // Decoder-based mode so the script's preview(decoder = ...) argument, not the host,
-            // selects between projection and decoding; tae and vae behave identically with a decoder.
-            check_dgl(sd_dgl_ctx_set_preview_callback(context.get(), preview.callback, "tae", preview.interval, preview.denoised, preview.noisy, preview.data) == SD_STATUS_OK);
+        if (callback) {
+            check_dgl(sd_dgl_ctx_set_progress_callback(context.get(), callback, userdata, &progress) == SD_STATUS_OK);
         }
         check_dgl(sd_dgl_ctx_set(context.get(), "embed_metadata", embed_metadata ? "on" : "off"));
         if (!max_ram.empty())

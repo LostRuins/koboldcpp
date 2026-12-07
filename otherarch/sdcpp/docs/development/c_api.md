@@ -58,7 +58,9 @@ copying tensor payloads. DGL outputs are adapted at the result boundary.
 Internal producers with an `sd::Tensor<T>` can
 move it directly into a handle. Video results keep per-frame tensors and assemble
 a contiguous video tensor only when requested. Cached assembly is synchronized.
-Preview tensors are independent snapshots and may be retained by callbacks.
+Generation shares the DGL context's progress registration and keeps one progress
+dispatcher across the DGL programs in a batch. Preview tensors in a sampling
+event are independent snapshots and may be retained by the callback.
 Results retain the exact compiled DGL source. WebUI conversion and media metadata
 embedding are separate from inference and never rebuild the execution program.
 `src/api/generation_metadata.cpp` parses the source once to produce image

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "core/util.h"
 #include "dgl/context.h"
 #include "dgl/models/detail_detector.h"
 #include "dgl/models/upscaler.h"

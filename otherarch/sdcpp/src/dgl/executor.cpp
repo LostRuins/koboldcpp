@@ -1,6 +1,7 @@
 #include "executor.h"
 #include "context.h"
 
+#include <chrono>
 #include <stdexcept>
 
 #include "core/util.h"
@@ -226,8 +227,9 @@ namespace sd::dgl {
                 if (operation.resource())
                     failure = SD_STATUS_LOAD_FAILED;
                 state_.events.check_cancelled();
-                Value value = operation.resource() ? (state_.plan ? state_.plan->load_resource(expr.get(), *bound.operation, args) : state_.context.load(*bound.operation, args, true))
-                                                   : operation.execute(args, state_);
+                const auto start = operation.log_duration ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                Value value      = operation.resource() ? (state_.plan ? state_.plan->load_resource(expr.get(), *bound.operation, args) : state_.context.load(*bound.operation, args, true))
+                                                        : operation.execute(args, state_);
                 if (operation.resource()) {
                     if (state_.plan)
                         state_.plan->resource_loaded(expr.get(), value);
@@ -239,6 +241,13 @@ namespace sd::dgl {
                                        : args.at(operation.output.same_type_as).type();
                 if (!accepts(output_type, value.type()))
                     throw std::runtime_error("built-in function '" + expr->name + "' returned the wrong type");
+                if (operation.log_duration) {
+                    const auto elapsed      = std::chrono::steady_clock::now() - start;
+                    const bool show_seconds = elapsed >= std::chrono::seconds(1);
+                    const double duration   = show_seconds ? std::chrono::duration<double>(elapsed).count()
+                                                           : std::chrono::duration<double, std::milli>(elapsed).count();
+                    LOG_INFO("%s completed in %.2f %s", bound.operation->first.c_str(), duration, show_seconds ? "s" : "ms");
+                }
                 return value;
             } catch (const std::bad_alloc&) {
                 throw;

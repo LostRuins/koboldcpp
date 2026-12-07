@@ -381,17 +381,6 @@ int32_t sd_get_num_physical_cores() {
     return n_threads > 0 ? (n_threads <= 4 ? n_threads : n_threads / 2) : 4;
 }
 
-static sd_progress_cb_t sd_progress_cb = nullptr;
-void* sd_progress_cb_data              = nullptr;
-
-static sd_preview_info_t sd_preview_info = {};
-static sd_preview_cb_t sd_preview_cb     = nullptr;
-static void* sd_preview_cb_data          = nullptr;
-preview_t sd_preview_mode                = PREVIEW_NONE;
-int sd_preview_interval                  = 1;
-bool sd_preview_denoised                 = true;
-bool sd_preview_noisy                    = false;
-
 static sd_graph_eval_callback_t sd_backend_eval_cb = nullptr;
 static void* sd_backend_eval_cb_data               = nullptr;
 
@@ -612,12 +601,13 @@ static void print_progress_line(int step, int steps, const std::string& speed_te
     fflush(stdout);  // for linux
 }
 
-void pretty_progress(int step, int steps, float time) {
-    if (sd_progress_cb) {
-        sd_progress_cb(step, steps, time, sd_progress_cb_data);
-        return;
-    }
-    pretty_console_progress(step, steps, time);
+static thread_local sd::ProgressScope::Callbacks progress_callbacks{};
+
+void report_tile_progress(int completed, int total, float seconds) {
+    if (progress_callbacks.tiles)
+        progress_callbacks.tiles(completed, total, seconds, progress_callbacks.data);
+    else
+        pretty_console_progress(completed, total, seconds);
 }
 
 void pretty_console_progress(int step, int steps, float time) {
@@ -651,41 +641,23 @@ void pretty_console_progress(int step, int steps, float time) {
     print_progress_line(step, steps, sd_format("%.2f%s", speed, unit), '=', true, remainder_text);
 }
 
-static thread_local void (*byte_progress_callback)(int, int, void*) = nullptr;
-static thread_local void* byte_progress_data                        = nullptr;
-static thread_local bool byte_progress_console                      = false;
-
-sd::ByteProgressConsoleScope::ByteProgressConsoleScope(bool enabled)
-    : previous_(byte_progress_console) {
-    byte_progress_console = enabled;
+sd::ProgressScope::ProgressScope(Callbacks callbacks)
+    : previous_(progress_callbacks) {
+    progress_callbacks = callbacks;
 }
 
-sd::ByteProgressConsoleScope::~ByteProgressConsoleScope() {
-    byte_progress_console = previous_;
-}
-
-sd::ByteProgressScope::ByteProgressScope(Callback callback, void* data)
-    : previous_callback_(byte_progress_callback), previous_data_(byte_progress_data) {
-    byte_progress_callback = callback;
-    byte_progress_data     = data;
-}
-
-sd::ByteProgressScope::~ByteProgressScope() {
-    byte_progress_callback = previous_callback_;
-    byte_progress_data     = previous_data_;
+sd::ProgressScope::~ProgressScope() {
+    progress_callbacks = previous_;
 }
 
 void pretty_bytes_progress(int step, int steps, uint64_t bytes_processed, float elapsed_seconds) {
-    if (byte_progress_callback) {
-        byte_progress_callback(step, steps, byte_progress_data);
-        if (!byte_progress_console)
-            return;
-    }
-    if (!byte_progress_console && sd_progress_cb) {
-        float time = elapsed_seconds / (step + 1e-6f);
-        sd_progress_cb(step, steps, time, sd_progress_cb_data);
-        return;
-    }
+    if (progress_callbacks.loading)
+        progress_callbacks.loading(step, steps, bytes_processed, elapsed_seconds, progress_callbacks.data);
+    else
+        pretty_console_bytes_progress(step, steps, bytes_processed, elapsed_seconds);
+}
+
+void pretty_console_bytes_progress(int step, int steps, uint64_t bytes_processed, float elapsed_seconds) {
     if (step == 0) {
         return;
     }
@@ -801,54 +773,9 @@ void sd_set_log_callback(sd_log_cb_t cb, void* data) {
     sd_log_cb      = cb;
     sd_log_cb_data = data;
 }
-void sd_set_progress_callback(sd_progress_cb_t cb, void* data) {
-    sd_progress_cb      = cb;
-    sd_progress_cb_data = data;
-}
-void sd_set_preview_callback_impl(sd_preview_cb_t cb, preview_t mode, int interval, bool denoised, bool noisy, void* data) {
-    sd_preview_info     = {};
-    sd_preview_cb       = cb;
-    sd_preview_cb_data  = data;
-    sd_preview_mode     = mode;
-    sd_preview_interval = interval;
-    sd_preview_denoised = denoised;
-    sd_preview_noisy    = noisy;
-}
-
 void sd_set_backend_eval_callback(sd_graph_eval_callback_t cb, void* data) {
     sd_backend_eval_cb      = cb;
     sd_backend_eval_cb_data = data;
-}
-
-void sd_begin_preview_pass(int total_steps) {
-    if (sd_preview_cb != nullptr) {
-        ++sd_preview_info.sample_pass;
-        sd_preview_info.total_steps = total_steps;
-    }
-}
-
-sd_preview_info_t sd_get_preview_info() {
-    return sd_preview_info;
-}
-
-sd_preview_cb_t sd_get_preview_callback() {
-    return sd_preview_cb;
-}
-void* sd_get_preview_callback_data() {
-    return sd_preview_cb_data;
-}
-
-preview_t sd_get_preview_mode() {
-    return sd_preview_mode;
-}
-int sd_get_preview_interval() {
-    return sd_preview_interval;
-}
-bool sd_should_preview_denoised() {
-    return sd_preview_denoised;
-}
-bool sd_should_preview_noisy() {
-    return sd_preview_noisy;
 }
 
 sd_graph_eval_callback_t sd_get_backend_eval_callback() {
@@ -857,13 +784,6 @@ sd_graph_eval_callback_t sd_get_backend_eval_callback() {
 
 void* sd_get_backend_eval_callback_data() {
     return sd_backend_eval_cb_data;
-}
-
-sd_progress_cb_t sd_get_progress_callback() {
-    return sd_progress_cb;
-}
-void* sd_get_progress_callback_data() {
-    return sd_progress_cb_data;
 }
 
 sd::Image tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) {

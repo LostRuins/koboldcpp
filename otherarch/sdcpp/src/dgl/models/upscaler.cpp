@@ -92,25 +92,18 @@ namespace sd::dgl::models {
 
     sd::Image ImageUpscaler::upscale(sd::Image input_image) {
         sd::ParallelScope tensor_scope(tensor_executor.get());
-        sd::Image upscaled_image = {0, 0, 0, nullptr};
-        const int scale          = get_scale();
-        int output_width         = (int)input_image.width * scale;
-        int output_height        = (int)input_image.height * scale;
+        const int scale   = get_scale();
+        int output_width  = (int)input_image.width * scale;
+        int output_height = (int)input_image.height * scale;
         LOG_INFO("upscaling from (%i x %i) to (%i x %i)",
                  input_image.width, input_image.height, output_width, output_height);
 
-        sd::Tensor<float> input_tensor = sd_image_to_tensor(input_image);
-        sd::Tensor<float> upscaled;
-        int64_t t0 = ggml_time_ms();
-        upscaled   = upscale_tensor(input_tensor);
+        auto input_tensor = sd_image_to_tensor(input_image);
+        auto upscaled     = upscale_tensor(input_tensor);
         if (upscaled.empty()) {
-            return upscaled_image;
+            return {};
         }
-        sd::Image upscaled_data = tensor_to_sd_image(upscaled);
-        int64_t t3              = ggml_time_ms();
-        LOG_INFO("input_image_tensor upscaled, taking %.2fs", (t3 - t0) / 1000.0f);
-        upscaled_image = upscaled_data;
-        return upscaled_image;
+        return tensor_to_sd_image(upscaled);
     }
 
 }  // namespace sd::dgl::models

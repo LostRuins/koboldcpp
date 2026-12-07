@@ -1,7 +1,6 @@
 #include "conditioning/llm_conditioner.h"
 
 #include <algorithm>
-#include <cinttypes>
 #include <cmath>
 #include <iomanip>
 #include <iterator>
@@ -711,8 +710,6 @@ struct LLMEmbedder : public Conditioner {
             return result;
         };
 
-        int64_t t0 = ggml_time_ms();
-
         if (sd_version_is_minimax_h3(version)) {
             prompt                           = system_prefix("");
             prompt_template_encode_start_idx = 0;
@@ -1397,9 +1394,6 @@ struct LLMEmbedder : public Conditioner {
                 hidden_states = sd::ops::concat(bos, tail, 1);
             }
 
-            int64_t t1 = ggml_time_ms();
-            LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
-
             SDCondition result;
             result.c_crossattn = std::move(hidden_states);
             return result;
@@ -1521,8 +1515,6 @@ struct LLMEmbedder : public Conditioner {
             extra_hidden_states_vec.push_back(std::move(extra_hidden_states));
         }
 
-        int64_t t1 = ggml_time_ms();
-        LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
         SDCondition result;
         result.c_crossattn        = std::move(hidden_states);
         result.extra_c_crossattns = std::move(extra_hidden_states_vec);

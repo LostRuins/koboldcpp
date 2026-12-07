@@ -18,14 +18,6 @@ using DGLScriptArgs = std::map<std::string, std::string, std::less<>>;
 
 void apply_dgl_args(std::string& source, const DGLScriptArgs& args);
 
-struct DGLPreviewOptions {
-    sd_dgl_preview_cb_t callback = nullptr;
-    int interval                 = 0;
-    bool denoised                = false;
-    bool noisy                   = false;
-    void* data                   = nullptr;
-};
-
 struct DGLModeParams {
     std::string script_path;
     std::string write_builtins_path;
@@ -41,7 +33,7 @@ struct DGLModeParams {
     ArgOptions get_options();
     bool has_options() const;
     bool validate() const;
-    int run(const SDContextParams& options, bool embed_metadata, const DGLPreviewOptions& preview) const;
+    int run(const SDContextParams& options, bool embed_metadata, sd_generation_progress_cb_t callback, void* userdata, const sd_progress_options_t& progress) const;
 };
 
 #endif  // __EXAMPLES_CLI_DGL_H__

@@ -59,6 +59,7 @@ namespace sd::dgl {
         std::function<PreparedResource(Values&)> prepare;
         ModelUse model_use = ModelUse::Automatic;
         std::optional<SDBackendModule> backend_module;
+        bool log_duration = false;
 
         bool resource() const { return bool(prepare); }
     };

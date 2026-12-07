@@ -36,7 +36,7 @@ namespace sd::dgl {
     }
 
     RunPlan::RunPlan(const Graph& graph, RunState& state)
-        : graph_(graph), state_(state), enabled_(state.context.auto_fit()), vae_preview_(state.events.preview_callback() && (state.events.callbacks().mode == PREVIEW_VAE || state.events.callbacks().mode == PREVIEW_TAE) && (state.events.callbacks().noisy || state.events.callbacks().denoised)) {
+        : graph_(graph), state_(state), enabled_(state.context.auto_fit()), vae_preview_(state.events.previews_enabled() && (state.events.callbacks().mode == PREVIEW_VAE || state.events.callbacks().mode == PREVIEW_TAE)) {
         if (graph.resources.empty())
             return;
         if (std::any_of(graph.resources.begin(), graph.resources.end(), [](const auto& call) {

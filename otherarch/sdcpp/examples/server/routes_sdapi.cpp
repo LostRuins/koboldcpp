@@ -483,19 +483,15 @@ struct SDAPIPreviewState {
 
 static SDAPIPreviewState g_preview;
 
-static void preview_callback(int step, int frame_count, const sd_tensor_t* const* tensors, bool is_noisy, void* data) {
-    std::vector<SDImage> views;
-    for (int i = 0; i < frame_count; ++i)
-        views.push_back(tensor_image_view(tensors[i]));
-    SDImage* frames = views.data();
-    (void)is_noisy;
-    (void)data;
-    if (frame_count <= 0 || frames == nullptr || frames[0].data == nullptr) {
+static void preview_progress(const sd_generation_progress_t* progress, void*) noexcept try {
+    if (strcmp(progress->stage, "sampling") != 0 || !progress->stage_data)
         return;
-    }
-
-    const SDImage& frame         = frames[0];
-    const sd_preview_info_t info = sd_get_preview_info();
+    const auto& sampling = *static_cast<const sd_sampling_progress_t*>(progress->stage_data);
+    if (sampling.denoised.frame_count == 0)
+        return;
+    const auto frame = tensor_image_view(sampling.denoised.frames[0]);
+    if (!frame.data)
+        return;
 
     auto image_bytes = encode_image_to_vector(EncodedImageFormat::JPEG,
                                               frame.data,
@@ -511,29 +507,36 @@ static void preview_callback(int step, int frame_count, const sd_tensor_t* const
     std::string b64 = base64_encode(image_bytes);
     std::lock_guard<std::mutex> lock(g_preview.mutex);
     g_preview.b64    = std::move(b64);
-    g_preview.step   = static_cast<int>(std::min<int64_t>(step < 0 ? -static_cast<int64_t>(step) : step,
-                                                          std::max(0, info.total_steps)));
-    g_preview.total  = std::max(0, info.total_steps);
-    g_preview.job_no = std::max(0, info.sample_pass - 1);
+    g_preview.step   = static_cast<int>(progress->completed);
+    g_preview.total  = static_cast<int>(progress->total);
+    g_preview.job_no = sampling.sample_pass - 1;
+} catch (const std::exception& error) {
+    LOG_WARN("could not update preview: %s", error.what());
 }
 
 struct SDAPIPreviewGuard {
-    SDAPIPreviewGuard(const std::string& id_task, const SDGenerationParams& params, const std::string& job_type, bool detailing = false) {
+    sd_ctx_t* ctx;
+
+    SDAPIPreviewGuard(sd_ctx_t* context, const std::string& id_task, const SDGenerationParams& params, const std::string& job_type, bool detailing = false)
+        : ctx(context) {
         std::lock_guard<std::mutex> lock(g_preview.mutex);
         g_preview.id_task  = id_task;
         g_preview.total    = 0;
         g_preview.job_type = job_type;
         g_preview.b64.clear();
-        g_preview.step   = 0;
-        g_preview.active = true;
+        g_preview.step = 0;
         // Each batch item has a base pass and, when enabled, a hires pass.
         g_preview.job_count = static_cast<int64_t>(std::max(1, params.batch_count.value_or(1))) * (params.hires_enabled.value_or(false) ? 2 : 1) + (detailing ? 1 : 0);
         g_preview.job_no    = 0;
-        sd_set_preview_callback(preview_callback, "proj", 1, true, false, nullptr);
+        const sd_progress_options_t options{true, {"proj", 1, true, false}};
+        if (sd_ctx_set_progress_callback(ctx, preview_progress, nullptr, &options) != SD_STATUS_OK)
+            throw std::runtime_error(sd_get_last_error());
+        g_preview.active = true;
     }
 
     void begin_detailing() {
-        sd_set_preview_callback(nullptr, "none", 1, false, false, nullptr);
+        if (sd_ctx_set_progress_callback(ctx, nullptr, nullptr, nullptr) != SD_STATUS_OK)
+            throw std::runtime_error(sd_get_last_error());
         std::lock_guard<std::mutex> lock(g_preview.mutex);
         g_preview.job_type = "adetailer";
         g_preview.job_no   = static_cast<int>(g_preview.job_count - 1);
@@ -542,7 +545,8 @@ struct SDAPIPreviewGuard {
     }
 
     ~SDAPIPreviewGuard() {
-        sd_set_preview_callback(nullptr, "none", 1, false, false, nullptr);
+        if (sd_ctx_set_progress_callback(ctx, nullptr, nullptr, nullptr) != SD_STATUS_OK)
+            LOG_WARN("could not clear preview progress callback: %s", sd_get_last_error());
         std::lock_guard<std::mutex> lock(g_preview.mutex);
         g_preview.active = false;
         g_preview.b64.clear();
@@ -587,7 +591,7 @@ void register_sdapi_endpoints(httplib::Server& svr, ServerRuntime& rt) {
 
             {
                 const bool detailing = request.adetailer_enabled && !runtime->default_gen_params->ad_model_path.empty();
-                SDAPIPreviewGuard preview_guard(id_task, request.gen_params, img2img ? "img2img" : "txt2img", detailing);
+                SDAPIPreviewGuard preview_guard(runtime->sd_ctx, id_task, request.gen_params, img2img ? "img2img" : "txt2img", detailing);
                 generate_server_images(runtime->sd_ctx, request, results, error_message);
                 num_results = results.count();
                 if (detailing && !results.empty())

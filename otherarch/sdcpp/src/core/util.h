@@ -100,18 +100,6 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
 std::vector<std::pair<std::string, float>> split_quotation_attention(
     const std::vector<std::pair<std::string, float>>& parsed_attention);
 
-sd_progress_cb_t sd_get_progress_callback();
-void* sd_get_progress_callback_data();
-
-void sd_begin_preview_pass(int total_steps);
-sd_preview_cb_t sd_get_preview_callback();
-void* sd_get_preview_callback_data();
-void sd_set_preview_callback_impl(sd_preview_cb_t cb, preview_t mode, int interval, bool denoised, bool noisy, void* data);
-preview_t sd_get_preview_mode();
-int sd_get_preview_interval();
-bool sd_should_preview_denoised();
-bool sd_should_preview_noisy();
-
 sd_graph_eval_callback_t sd_get_backend_eval_callback();
 void* sd_get_backend_eval_callback_data();
 

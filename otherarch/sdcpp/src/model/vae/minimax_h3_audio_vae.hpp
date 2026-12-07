@@ -458,7 +458,6 @@ namespace MiniMaxH3 {
 
         sd::Tensor<float> encode(int n_threads,
                                  const sd::Tensor<float>& waveform) override {
-            int64_t t0     = ggml_time_ms();
             auto get_graph = [&]() -> ggml_cgraph* {
                 auto input      = make_input(waveform);
                 auto runner_ctx = get_context();
@@ -467,18 +466,11 @@ namespace MiniMaxH3 {
                 ggml_build_forward_expand(graph, latent);
                 return graph;
             };
-            auto result = restore_trailing_singleton_dims(
-                GGMLRunner::compute(get_graph, n_threads, false),
-                4);
-            int64_t t1 = ggml_time_ms();
-            LOG_INFO("MiniMax-H3 audio VAE encode completed, taking %.2fs",
-                     (t1 - t0) / 1000.f);
-            return result;
+            return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), 4);
         }
 
         sd::Tensor<float> decode(int n_threads,
                                  const sd::Tensor<float>& latent_tensor) override {
-            int64_t t0     = ggml_time_ms();
             auto get_graph = [&]() -> ggml_cgraph* {
                 auto latent     = make_input(latent_tensor);
                 auto runner_ctx = get_context();
@@ -487,13 +479,7 @@ namespace MiniMaxH3 {
                 ggml_build_forward_expand(graph, waveform);
                 return graph;
             };
-            auto result = restore_trailing_singleton_dims(
-                GGMLRunner::compute(get_graph, n_threads, false),
-                4);
-            int64_t t1 = ggml_time_ms();
-            LOG_INFO("MiniMax-H3 audio VAE decode completed, taking %.2fs",
-                     (t1 - t0) / 1000.f);
-            return result;
+            return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), 4);
         }
     };
 

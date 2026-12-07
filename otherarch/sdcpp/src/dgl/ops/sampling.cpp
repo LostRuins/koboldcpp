@@ -56,7 +56,6 @@ namespace sd::dgl::ops {
 
     Tensor<float> run_sample(const Tensor<float>& input, const std::vector<float>& sigmas, PredictionExecution& prediction_run, const SamplingSolver& solver, const SamplingOptions& options, RunEvents& events) {
         validate_mask(input, options);
-        const int64_t sampling_start = ggml_time_ms();
         LOG_INFO("sampling started: method=%s, steps=%zu", options.method.c_str(), sigmas.size() - 1);
         auto& model                  = prediction_run.dit();
         const auto& parameterization = prediction_run.parameterization();
@@ -96,7 +95,6 @@ namespace sd::dgl::ops {
         if (options.finish.value_or(false) && !terminal_zero)
             output = parameterization.finish(sigmas.back(), output);
         observation.end(output);
-        LOG_INFO("sampling completed, taking %.2fs", (ggml_time_ms() - sampling_start) / 1000.0);
         return output;
     }
 
