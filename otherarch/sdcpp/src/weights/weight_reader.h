@@ -25,7 +25,7 @@ namespace sd::weights {
 
     // Reads all targets, batching reads per file. Destinations with the same source receive the
     // same data from one read.
-    bool read_weights(const std::vector<ReadTarget>& targets);
+    bool read_weights(const std::vector<ReadTarget>& targets, bool log_progress = true);
 
     // Maps file-backed tensors in place; returns the mappings that keep them valid.
     std::vector<MmapTensorStore> map_weights(ModelLoader& loader,

@@ -1150,6 +1150,18 @@ std::vector<ggml_backend_buffer_t> ModelLoader::get_device_mmap_buffers() const 
     return buffers;
 }
 
+static bool file_has_mmap_buffer(const ModelFileData& file, ggml_backend_buffer_t buffer) {
+    return buffer && (buffer == file.mmbuffer.get() ||
+                      std::any_of(file.device_mmbuffers.begin(), file.device_mmbuffers.end(),
+                                  [buffer](const auto& entry) { return entry.second.get() == buffer; }));
+}
+
+bool ModelLoader::is_mmap_buffer(ggml_backend_buffer_t buffer) const {
+    return std::any_of(file_data.begin(), file_data.end(), [buffer](const ModelFileData& file) {
+        return file_has_mmap_buffer(file, buffer);
+    });
+}
+
 bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                                bool enable_mmap,
                                const std::set<std::string>* target_tensor_names,
@@ -1294,13 +1306,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         break;
                     }
 
-                    // skip mmapped tensors
-                    if (dst_tensor->buffer != nullptr && dst_tensor->buffer == fdata.mmbuffer.get()) {
-                        continue;
-                    }
-                    if (dst_tensor->buffer != nullptr &&
-                        std::any_of(fdata.device_mmbuffers.begin(), fdata.device_mmbuffers.end(),
-                                    [&](const auto& entry) { return entry.second.get() == dst_tensor->buffer; })) {
+                    if (file_has_mmap_buffer(fdata, dst_tensor->buffer)) {
                         continue;
                     }
 
@@ -1477,19 +1483,17 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
             });
         }
 
-        while (true) {
+        while (log_progress) {
             size_t current_idx = tensor_idx.load();
             if (current_idx >= tensors_to_process.size() || failed) {
                 break;
             }
             size_t curr_num       = total_tensors_processed + current_idx;
             float elapsed_seconds = (ggml_time_ms() - t_start) / 1000.0f;
-            if (log_progress && total_tensors_to_process > 0) {
-                pretty_bytes_progress(static_cast<int>(curr_num),
-                                      static_cast<int>(total_tensors_to_process),
-                                      bytes_processed.load(),
-                                      elapsed_seconds);
-            }
+            pretty_bytes_progress(static_cast<int>(curr_num),
+                                  static_cast<int>(total_tensors_to_process),
+                                  bytes_processed.load(),
+                                  elapsed_seconds);
             std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
         }
 

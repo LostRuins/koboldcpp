@@ -1,5 +1,6 @@
 #include "dgl/models/dit.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "conditioning/conditioner.h"
@@ -24,6 +25,18 @@ namespace sd::dgl::models {
     DiT::DiT(std::shared_ptr<ModelManager> manager, std::shared_ptr<SDBackendPool> backends)
         : Model(std::move(manager)),
           runtime_(*this, std::move(backends), ModelComponent::Diffusion, SDBackendModule::DIFFUSION, [this] { return build_runners(); }) {}
+
+    bool DiT::supports_batched_cfg() {
+#ifdef SD_USE_UPSTREAM_GGML
+        // Upstream SYCL group normalization only writes the first sample (#2510).
+        const auto backends = runtime_.backend_manager.runtime_backends(SDBackendModule::DIFFUSION);
+        return std::none_of(backends.begin(), backends.end(), [](ggml_backend_t backend) {
+            return sd_backend_is(backend, "SYCL");
+        });
+#else
+        return true;
+#endif
+    }
 
     int DiT::get_latent_channel() const {
         return find_model_definition(version())->geometry.latent_channels;

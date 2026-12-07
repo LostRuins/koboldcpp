@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <random>
 #include <regex>
@@ -158,10 +159,26 @@ struct SDCliParams {
         };
 
         auto on_preview_arg = [&](int argc, const char** argv, int index) {
-            if (++index >= argc) {
+            if (++index >= argc || argv[index][0] == '-') {
+                LOG_ERROR("--preview requires a value");
                 return -1;
             }
-            preview_method = argv[index];
+            std::string value      = argv[index];
+            const auto preview_end = std::end(previews_str);
+            if (std::find(std::begin(previews_str), preview_end, value) == preview_end) {
+                std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (value == "on" || value == "true" || value == "yes" || value == "1") {
+                    value = "on";
+                } else if (value == "off" || value == "false" || value == "no" || value == "0") {
+                    value = "off";
+                } else {
+                    LOG_ERROR("invalid value '%s' for --preview", argv[index]);
+                    return -1;
+                }
+            }
+            preview_method = value;
             return 1;
         };
 
@@ -186,7 +203,7 @@ struct SDCliParams {
              on_mode_arg},
             {"",
              "--preview",
-             std::string("preview method. must be one of the following [") + previews_str[0] + ", " + previews_str[1] + ", " + previews_str[2] + ", " + previews_str[3] + "] (default is " + previews_str[0] + ")",
+             std::string("preview method, one of [") + previews_str[0] + ", " + previews_str[1] + ", " + previews_str[2] + ", " + previews_str[3] + "] (default " + previews_str[0] + "). In DGL mode, use on to enable or off to disable.",
              on_preview_arg},
             {"-h",
              "--help",
@@ -367,9 +384,11 @@ void step_callback(int step, int frame_count, const sd_tensor_t* const* tensors,
             LOG_ERROR("save preview image to '%s' failed", path.u8string().c_str());
         }
     } else {
-        const int fps  = cli_params->preview_method == "proj" ? cli_params->preview_fps / 4 : cli_params->preview_fps;
-        auto path      = fs::u8path(cli_params->preview_path.empty() ? "preview.avi" : cli_params->preview_path);
-        auto extension = path.extension().u8string();
+        // DGL preview methods are selected in the script, so the --preview proj slowdown does not apply.
+        const bool proj_slowdown = cli_params->mode != DGL && cli_params->preview_method == "proj";
+        const int fps            = proj_slowdown ? cli_params->preview_fps / 4 : cli_params->preview_fps;
+        auto path                = fs::u8path(cli_params->preview_path.empty() ? "preview.avi" : cli_params->preview_path);
+        auto extension           = path.extension().u8string();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
         if (extension != ".avi" && extension != ".webm" && extension != ".webp" && extension != ".mp4")
             path.replace_extension(".avi");
@@ -377,6 +396,11 @@ void step_callback(int step, int frame_count, const sd_tensor_t* const* tensors,
             LOG_ERROR("save preview video to '%s' failed", path.u8string().c_str());
         }
     }
+}
+
+void dgl_step_callback(const sd_preview_info_t* info, int step, int frame_count, const sd_tensor_t* const* frames, bool is_noisy, void* data) {
+    (void)info;
+    step_callback(step, frame_count, frames, is_noisy, data);
 }
 
 static fs::path get_video_audio_sidecar_path(const SDCliParams& cli_params) {
@@ -551,7 +575,18 @@ int main(int argc, const char* argv[]) {
     parse_args(argc, argv, cli_params, ctx_params, gen_params);
 
     if (cli_params.mode == DGL) {
-        return cli_params.dgl.run(ctx_params, gen_params.embed_image_metadata);
+        DGLPreviewOptions preview;
+        if (cli_params.preview_method != previews_str[0] && cli_params.preview_method != "off") {
+            if (cli_params.preview_method != "on") {
+                LOG_WARN("DGL previews use the method selected by the script. Use --preview on to enable previews without this warning.");
+            }
+            preview.callback = dgl_step_callback;
+            preview.interval = cli_params.preview_interval;
+            preview.denoised = !cli_params.preview_noisy;
+            preview.noisy    = cli_params.preview_noisy;
+            preview.data     = &cli_params;
+        }
+        return cli_params.dgl.run(ctx_params, gen_params.embed_image_metadata, preview);
     }
 
     if (cli_params.mode == METADATA) {

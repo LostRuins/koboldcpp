@@ -2,7 +2,7 @@
 # docs/models/nucleus_image.md — Nucleus-Image
 
 var {
-    model_path = "../models/diffusion_models/Nucleus-Image-Q8_0.safetensors"
+    model_path = "../models/diffusion_models/Nucleus-Image-Q8_0.gguf"
     text_path = "../models/text_encoders/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
     vae_path = "../models/vae/qwen_image_vae.safetensors"
 

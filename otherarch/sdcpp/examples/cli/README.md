@@ -49,6 +49,17 @@ before execution at debug level (`--log-level debug`).
 
 Run a [DGL program](../../docs/dgl.md) with `sd-cli -M dgl --script program.dgl`.
 DGL mode accepts the same logging options and sends logs to stderr.
+
+DGL previews are off by default. Use `--preview on` (or `true`, `yes`, or
+`1`) to enable them, and `--preview off` (or `none`, `false`, `no`, or `0`)
+to disable them. Use `--preview-path`, `--preview-interval`, and
+`--preview-noisy` to configure the output.
+
+The script selects the preview method. Sampling uses projection by default,
+and `preview(decoder = ...)` uses the supplied decoder. Passing `proj`, `tae`,
+or `vae` to `--preview` enables previews and prints a warning that the script
+selects the method.
+
 See [Automatic DGL model downloads](#automatic-dgl-model-downloads) to fetch
 missing model files.
 

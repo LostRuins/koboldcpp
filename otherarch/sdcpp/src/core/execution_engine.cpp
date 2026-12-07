@@ -411,8 +411,8 @@ namespace sd {
         auto assign_nodes = [&](ggml_backend_sched_t scheduler, ggml_cgraph* copy) {
             pin_multi_device_nodes(scheduler, copy, graph);
         };
-        return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device(), [&](size_t bytes) {
-            return manager_ == nullptr || manager_->ensure_host_memory(bytes, task_.weights);
+        return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device(), [&](size_t bytes, bool require_available) {
+            return manager_ == nullptr || manager_->ensure_host_memory(bytes, task_.weights, 0, require_available);
         });
     }
 
@@ -563,10 +563,12 @@ namespace sd {
         if (!segmented) {
             full_measurement = measure(graph);
             if (full_measurement.buffers.empty()) {
-                last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
-                return false;
-            }
-            if (can_segment) {
+                if (!can_segment) {
+                    last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+                    return false;
+                }
+                segmented = true;
+            } else if (can_segment) {
                 // Planning headroom absorbs allocation estimate drift; execution keeps the normal limits.
                 constexpr size_t planning_headroom = 128ULL * 1024ULL * 1024ULL;
                 auto requests                      = memory_requests(full_measurement.buffers, session_.cache_.pending_bytes(graph));
@@ -722,17 +724,19 @@ namespace sd {
                 return fail_segment("output cache allocation");
             }
             new_cache_bytes         = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
-            auto ensure_host_memory = [&](size_t bytes) {
+            auto ensure_host_memory = [&](size_t bytes, bool require_available) {
                 size_t device_commit = 0;
 #ifdef _WIN32
-                for (const auto& size : measurement.buffers) {
-                    if (sd_backend_is(size.backend, "CUDA")) {
-                        const auto pending = size.bytes - std::min(size.bytes, session_.workspace_.bytes(size.backend));
-                        device_commit      = add_bytes(device_commit, pending);
+                if (!require_available) {
+                    for (const auto& size : measurement.buffers) {
+                        if (sd_backend_is(size.backend, "CUDA")) {
+                            const auto pending = size.bytes - std::min(size.bytes, session_.workspace_.bytes(size.backend));
+                            device_commit      = add_bytes(device_commit, pending);
+                        }
                     }
                 }
 #endif
-                return manager == nullptr || manager->ensure_host_memory(bytes, weights.params(index), device_commit);
+                return manager == nullptr || manager->ensure_host_memory(bytes, weights.params(index), device_commit, require_available);
             };
             if (!session_.workspace_.allocate(
                     segment_graph, measurement, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) { pin_multi_device_nodes(scheduler, current); }, ensure_host_memory)) {
@@ -965,8 +969,7 @@ namespace sd {
         if (available.fits(true)) {
             return true;
         }
-        if (sd_backend_is(request.compute_backend, "Vulkan") &&
-            available.required_budget_bytes <= available.available_budget_bytes) {
+        if (sd_backend_is(request.compute_backend, "Vulkan") && available.fits_budget()) {
             ggml_backend_synchronize(request.compute_backend);
             sd_backend_clear_buffer_cache(request.compute_backend);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
@@ -975,7 +978,7 @@ namespace sd {
                 if (available.fits(true)) {
                     return true;
                 }
-                if (available.required_budget_bytes > available.available_budget_bytes) {
+                if (!available.fits_budget()) {
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -984,18 +987,25 @@ namespace sd {
         if (request.quiet) {
             return false;
         }
-        available               = manager.inspect_compute_backend_capacity(request, required_params, DeviceMemoryCheck::Inspect,
-                                                                           !request.recoverable);
-        const auto device_bytes = available.available_device_bytes == SIZE_MAX
-                                      ? std::string("unknown")
-                                      : sd_format("%.2f MB", available.available_device_bytes / (1024.0 * 1024.0));
-        const auto budget_bytes = available.available_budget_bytes == SIZE_MAX
-                                      ? std::string("unlimited")
-                                      : sd_format("%.2f MB", available.available_budget_bytes / (1024.0 * 1024.0));
-        auto message            = sd_format("execution engine cannot make enough memory available on %s: need %.2f MB device / %.2f MB budget, available %s device / %s budget",
-                                            ggml_backend_name(request.compute_backend),
-                                            available.required_device_bytes / (1024.0 * 1024.0),
-                                            available.required_budget_bytes / (1024.0 * 1024.0), device_bytes.c_str(), budget_bytes.c_str());
+        available = manager.inspect_compute_backend_capacity(request, required_params, DeviceMemoryCheck::Inspect,
+                                                             !request.recoverable);
+        if (available.fits(true))
+            return true;
+        const bool budget_allows = available.fits_budget();
+        const auto device_bytes  = available.available_device_bytes == SIZE_MAX
+                                       ? std::string("unknown")
+                                       : sd_format("%.2f MB", available.available_device_bytes / (1024.0 * 1024.0));
+        const auto budget_bytes  = available.available_budget_bytes == SIZE_MAX
+                                       ? std::string("unlimited")
+                                       : sd_format("%.2f MB", available.available_budget_bytes / (1024.0 * 1024.0));
+        auto message             = sd_format("device memory precheck on %s: need %.2f MB device / %.2f MB budget, available %s device / %s budget",
+                                             ggml_backend_name(request.compute_backend),
+                                             available.required_device_bytes / (1024.0 * 1024.0),
+                                             available.required_budget_bytes / (1024.0 * 1024.0), device_bytes.c_str(), budget_bytes.c_str());
+        if (budget_allows) {
+            LOG_WARN("%s. Continuing with the backend allocation", message.c_str());
+            return true;
+        }
         if (request.recoverable)
             LOG_INFO("%s", message.c_str());
         else

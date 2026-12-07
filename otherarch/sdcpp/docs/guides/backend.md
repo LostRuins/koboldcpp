@@ -171,15 +171,20 @@ GiB", and with no budget set each device's free memory minus a 512 MiB margin
 is used. These resolved GPU budgets, including the safety margin, also drive
 the runner's graph-cut capacity checks.
 
-Runtime capacity checks also leave 512 MiB of currently free device memory for
-backend scratch buffers and pipelines, including with explicit backend assignments.
+Runtime capacity estimates reserve 512 MiB of free device memory for backend
+scratch buffers and pipelines, or 1 GiB on Windows with CUDA.
 They cap free-memory reports by the device's total memory minus tracked
-resident allocations. Vulkan reports exceeding total memory are rejected on
-discrete GPUs because its heap-budget subtraction can underflow. On integrated
+resident allocations. A Vulkan report exceeding total memory yields a zero
+estimate on discrete GPUs because its heap-budget subtraction can underflow. On integrated
 GPUs, a wrapped report triggers reclamation before the tracked estimate can be
 accepted, subject to the byte checks and configured budgets. Other backends use
-the cap instead of treating such reports as zero free memory. Failed checks log
-the reported free and total memory alongside tracked weight and runtime allocations.
+the cap instead of treating such reports as zero free memory. These estimates
+can trigger segmentation, buffer reclamation, or a switch to synchronous loading.
+Multi-GPU layer splitting can plan using the devices' total capacities when
+their current free memory does not leave room for the layout. Required
+allocations within the configured VRAM limit are attempted if the
+estimate still falls short. The warning includes the estimated budget and the
+tracked weight and runtime allocations.
 With `--mmap`, device-backed mappings count toward these budgets at their full
 mapped-file size, once per device buffer even when multiple parameter blocks
 share it. Mappings retained in the loader cache continue to count.
@@ -210,10 +215,9 @@ components to another GPU even when a split layout would fit; use
 For example, a diffusion model whose full weights exceed the main GPU's budget
 keeps the weights that fit on the GPU and stores the rest in RAM. Automatic graph
 segmentation then loads the required weights for each segment.
-`--disable-segmented-compute` still disables segmentation. Compute reserves are
-estimates. Actual segment weights, compute buffers and caches must still fit the
-runner's capacity checks, so not every resolution or frame count is guaranteed to
-fit, and auto-fit does not change a component to CPU computation solely because
+`--disable-segmented-compute` still disables segmentation. Actual segment weights,
+compute buffers and caches must fit in device memory and within any configured
+VRAM limit. Auto-fit does not change a component to CPU computation solely because
 its full weights exceed VRAM.
 If a VAE decode fails, decoding retries with spatial tiling even when `--auto-fit`
 is off; supported video decoders try temporal tiling first and can then add

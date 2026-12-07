@@ -3,9 +3,11 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
@@ -114,6 +116,18 @@ private:
     static Resource& resource_of(const TensorState& state) { return *static_cast<Resource*>(state.resource); }
     static Resource* resource_ptr(const TensorState& state) { return static_cast<Resource*>(state.resource); }
 
+    struct FilePrefetch {
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> context{nullptr, ggml_free};
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> host{nullptr, ggml_backend_buffer_free};
+        std::map<TensorState*, ggml_tensor*> tensors;
+        std::unique_ptr<ComputeStagingBlock> device;
+        sd::weights::PendingTransfer transfer;
+        size_t scratch_bytes = 0;
+        bool ready           = false;
+        std::future<bool> read;
+        ~FilePrefetch();
+    };
+
     struct PrefetchBlock {
         std::vector<TensorState*> states;
         ggml_backend_t compute_backend = nullptr;
@@ -124,6 +138,7 @@ private:
         // The storage epoch of each original when its upload was queued. A merge in place
         // afterwards leaves the uploaded bytes stale.
         std::map<const TensorState*, uint64_t> source_epochs;
+        std::unique_ptr<FilePrefetch> file;
     };
 
     struct RuntimeResidency {
@@ -144,6 +159,8 @@ private:
     // A batched merge needs its completed copies until the full request is ready again.
     const std::unordered_set<TensorState*>* lora_batch_spills_ = nullptr;
     sd::weights::WeightTransfer transfer_;
+    sd::weights::WeightTransfer file_transfer_;
+    std::mutex file_transfer_mutex_;
     std::map<std::pair<uintptr_t, ggml_backend_t>, RuntimeResidency> runtime_residencies_;
     std::unordered_set<uintptr_t> runtime_owners_;
     uint64_t residency_epoch_ = 0;
@@ -155,6 +172,14 @@ private:
 
     static const ggml_tensor* prefetch_source(const PrefetchBlock& block, const TensorState& state);
     bool populate_prefetch_block(PrefetchBlock& block, PrefetchBuffer* prefetch_buffer);
+    static std::unique_ptr<ComputeStagingBlock> allocate_prefetch_chunk(
+        ggml_backend_t backend,
+        const std::vector<TensorState*>& states,
+        PrefetchBuffer* prefetch_buffer = nullptr);
+    static void free_prefetch_staging(ComputeStagingBlock& block);
+    std::unique_ptr<FilePrefetch> prepare_file_prefetch(const WeightResidencyInfo& info);
+    static bool wait_file_prefetch(FilePrefetch& file);
+    const ggml_tensor* prefetched_file_tensor(uintptr_t owner, TensorState& state) const;
     void free_prefetch_block(PrefetchBlock& block);
     void protect_prefetched_states(std::unordered_set<TensorState*>& states) const;
     void clear_all_prefetched_params();
@@ -169,7 +194,7 @@ private:
     bool validate_tensor(const TensorState& state) const;
 
     // capacity_failure reports that device memory ran out; the caller then retries with less.
-    bool load_tensors_to_params_backend(const std::vector<TensorState*>& states, bool* capacity_failure = nullptr);
+    bool load_tensors_to_params_backend(const std::vector<TensorState*>& states, bool* capacity_failure = nullptr, uintptr_t prefetch_owner = 0);
     void reuse_shared_weights(std::vector<TensorState*>& need_load);
     static bool has_lora_int8_pair(const TensorState& state);
     static bool needs_lora_staging(const TensorState& state);
@@ -213,7 +238,7 @@ private:
     bool ready_for_compute(const TensorState& state) const;
     // Loads and stages the weights so the compute device can read them.
     // capacity_failure reports that staging ran out of device memory.
-    bool ensure_copies(const std::vector<TensorState*>& states, bool* capacity_failure = nullptr);
+    bool ensure_copies(const std::vector<TensorState*>& states, bool* capacity_failure = nullptr, uintptr_t prefetch_owner = 0);
     void release_unprepared(const std::vector<TensorState*>& states);
     // Returns the use epoch; 0 starts a new one.
     uint64_t lease_states(const std::vector<TensorState*>& states, uint64_t use_epoch = 0);
@@ -253,13 +278,17 @@ private:
     // reload: weights whose device reload size the plan needs, i.e. the request's weights.
     sd::weights::Snapshot residency_snapshot(const sd::weights::Request& plan, ggml_backend_t backend) const;
     bool fits_host_capacity(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) const;
-    bool ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation = true, size_t pending_device_commit = 0, bool optional = false, const sd::weights::PriorityLimit* limit = nullptr);
+    bool fits_host_capacity_after_prefetch_reclaim(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available);
+    enum class HostCapacityPolicy { Advisory,
+                                    Required,
+                                    Optional };
+    bool ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation = true, size_t pending_device_commit = 0, HostCapacityPolicy policy = HostCapacityPolicy::Advisory, const sd::weights::PriorityLimit* limit = nullptr);
     bool alloc_params_buffers(const std::vector<TensorState*>& states,
                               const std::vector<TensorState*>& required_states,
                               std::vector<ParamsStorageBlock*>& created_storage_blocks,
                               bool* capacity_failure = nullptr);
-    bool load_tensors(const std::vector<TensorState*>& states);
-    bool stage_tensors_to_compute_backend(const std::vector<TensorState*>& states, bool& capacity_failure);
+    bool load_tensors(const std::vector<TensorState*>& states, const std::vector<TensorState*>& need_alloc, uintptr_t prefetch_owner);
+    bool stage_tensors_to_compute_backend(const std::vector<TensorState*>& states, bool& capacity_failure, uintptr_t prefetch_owner);
     size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,
                                       bool missing_only) const;
     size_t compute_backend_resident_bytes(ggml_backend_t compute_backend) const;
@@ -414,8 +443,8 @@ public:
 
     bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors,
                                 ggml_backend_t compute_backend) override;
-    bool prepare_params(const std::vector<ggml_tensor*>& tensors) override;
-    bool ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit = 0) override;
+    bool prepare_params(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) override;
+    bool ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit = 0, bool require_available = false) override;
     void register_runtime_owner(uintptr_t owner_id) override;
     void remove_runtime_owner(uintptr_t owner_id) override;
     bool fits_compute_backend_capacity(const DeviceMemoryRequest& request,
@@ -449,16 +478,12 @@ public:
                                                    const std::vector<ggml_tensor*>& required_params,
                                                    const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
                                                    const std::vector<ggml_tensor*>& protected_params) const override;
-    WeightPrefetchResult prefetch_params(
-        uintptr_t owner_id,
-        const std::vector<ggml_tensor*>& tensors) override;
     WeightPrefetchResult prepare_prefetch_params(
         uintptr_t owner_id,
-        const std::vector<ggml_tensor*>& tensors,
+        const WeightResidencyInfo& info,
         PrefetchBuffer* prefetch_buffer = nullptr) override;
     void submit_prefetched_params(uintptr_t owner_id) override;
-    bool activate_prefetched_params(uintptr_t owner_id,
-                                    const std::vector<ggml_tensor*>& tensors) override;
+    void activate_prefetched_params(uintptr_t owner_id) override;
     void clear_prefetched_params(uintptr_t owner_id) override;
 };
 
@@ -550,7 +575,9 @@ public:
         return manager_->assign_compute_backend(tensors, backend);
     }
     ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const override { return manager_->resolve_param_tensor(tensor); }
-    bool prepare_params(const std::vector<ggml_tensor*>& tensors) override { return manager_->prepare_params(tensors); }
+    bool prepare_params(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) override {
+        return manager_->prepare_params(tensors, prefetch_owner);
+    }
     void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override {
         manager_->release_compute_backend_params(tensors);
     }
@@ -563,8 +590,8 @@ public:
     void update_runtime_residency(uintptr_t owner, ggml_backend_t backend, size_t bytes) override {
         manager_->update_runtime_residency(owner, backend, bytes);
     }
-    bool ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit = 0) override {
-        return manager_->ensure_host_memory(pending, protected_params, pending_device_commit);
+    bool ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit = 0, bool require_available = false) override {
+        return manager_->ensure_host_memory(pending, protected_params, pending_device_commit, require_available);
     }
     bool ensure_compute_backend_capacity(const DeviceMemoryRequest& request,
                                          const std::vector<ggml_tensor*>& required,
@@ -589,15 +616,17 @@ public:
         return manager_->plan_reclaim(request, required_params, preferred_eviction_order, protected_params);
     }
 
-    WeightPrefetchResult prefetch_params(uintptr_t owner, const std::vector<ggml_tensor*>& tensors) override {
-        return manager_->prefetch_params(owner, tensors);
+    WeightPrefetchResult prepare_prefetch_params(
+        uintptr_t owner,
+        const WeightResidencyInfo& info,
+        PrefetchBuffer* prefetch_buffer = nullptr) override {
+        return manager_->prepare_prefetch_params(owner, info, prefetch_buffer);
     }
-    WeightPrefetchResult prepare_prefetch_params(uintptr_t owner, const std::vector<ggml_tensor*>& tensors, PrefetchBuffer* prefetch_buffer) override {
-        return manager_->prepare_prefetch_params(owner, tensors, prefetch_buffer);
+    void submit_prefetched_params(uintptr_t owner) override {
+        manager_->submit_prefetched_params(owner);
     }
-    void submit_prefetched_params(uintptr_t owner) override { manager_->submit_prefetched_params(owner); }
-    bool activate_prefetched_params(uintptr_t owner, const std::vector<ggml_tensor*>& tensors) override {
-        return manager_->activate_prefetched_params(owner, tensors);
+    void activate_prefetched_params(uintptr_t owner) override {
+        manager_->activate_prefetched_params(owner);
     }
     void clear_prefetched_params(uintptr_t owner) override { manager_->clear_prefetched_params(owner); }
 };

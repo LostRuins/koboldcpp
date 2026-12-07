@@ -184,6 +184,26 @@ with its scale; otherwise it stages synchronously. An upload of an original
 records the original's merged version when it is queued, and activation drops
 the upload when a merge in place changed the original since.
 
+The segment pipeline can also read a bounded batch from the next segment's
+model files while the current segment runs. The batch uses available RAM
+within the weight budget, up to 256 MiB including reader scratch. The
+execution thread authorizes the file paths and allocates the buffers. The
+reader owns a snapshot of the source metadata and writes into temporary host
+tensors. With a pinned host buffer and enough device capacity, the reader
+queues an upload as soon as the batch is ready. Otherwise the next segment
+stages from the host tensors. Weights whose storage location is still
+undecided can also read ahead. Their first load uses the prefetched bytes
+after choosing a storage location through the normal residency policy. ZIP
+entries use the synchronous reader because a shared entry can decompress to
+more bytes than the requested tensor.
+
+The execution thread waits for the batch before activation and joins it
+before discarding buffers or invalidating its sources. A completed host batch
+can be discarded when normal weight preparation needs its RAM. Parameters
+bound to a file mapping read from that mapping. The prefetched tensors
+are ordinary compute copies with the original weight epoch. LoRA preparation
+applies the current adapter version as needed.
+
 Request options cover the other callers:
 
 | Option | Used by |

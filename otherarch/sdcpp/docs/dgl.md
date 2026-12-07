@@ -1864,14 +1864,16 @@ are released after use.
 
 `max_ram` caps allocated host weight buffers across the context, including
 pinned host buffers used by CUDA. Set it in GiB with `sd_dgl_ctx_set`.
-A value of `0` disables the explicit cap and keeps the system memory pressure
-check, which subtracts 1 GiB from the available RAM reported by the OS.
-On Windows, this also accounts for the remaining commit capacity, including
-CUDA weight staging, prefetch, and compute buffer allocations under WDDM. Device
-allocations reserve commit capacity without charging their size to physical RAM. Graph
-metadata allocations request space from the same memory manager and can reclaim
-idle weights before creating a scheduler. Temporary graph memory does not count
-against the host weight limit.
+A value of `0` disables the explicit cap. The memory manager uses the OS memory
+estimate with 1 GiB of headroom to choose weight placement, skip prefetch, and
+reclaim idle allocations. On Windows the estimate includes the current process's
+remaining commit and the pending commit for CUDA buffers under WDDM. If required
+weight or workspace buffers still exceed the estimate after reclamation, the
+manager warns and tries the allocation within any configured limit. Scheduler
+metadata still needs enough reported host memory because GGML can abort on
+allocation failure there. Graph measurement can fall back to smaller segments
+when segmentation is available. Temporary graph memory does not count against
+the host weight limit.
 For CPU execution, automatic placement checks weight storage against this cap
 and separately checks weights plus workspace against available system memory.
 Lowering the cap trims idle weights immediately. Before a new allocation,

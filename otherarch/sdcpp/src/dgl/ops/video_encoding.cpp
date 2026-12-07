@@ -14,12 +14,12 @@
 
 #ifdef SD_USE_WEBP
 #include <webp/decode.h>
+#include <webp/encode.h>
 #include <webp/mux.h>
 #endif
 
 #ifdef SD_USE_WEBM
 #include <mkvmuxer/mkvmuxer.h>
-#include <webp/encode.h>
 #endif
 
 namespace sd::dgl::ops {

@@ -15,7 +15,7 @@
 // copies and commits them. Allocation, reading, leases, merges and rollback share one lifecycle,
 // so the flow and its intermediate state stay inside ModelManager.
 
-bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors) {
+bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner) {
     if (tensors.empty())
         return true;
     std::vector<TensorState*> states;
@@ -77,7 +77,10 @@ bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors) {
 
     // Readable copies of every weight. Merged copies are as large as their originals, so when
     // these do not fit, merging in batches would not fit at the end either.
-    if (!ensure_copies(states)) {
+    const bool copies_ready = ensure_copies(states, nullptr, prefetch_owner);
+    if (prefetch_owner)
+        clear_prefetched_params(prefetch_owner);
+    if (!copies_ready) {
         release_unprepared(states);
         return false;
     }
@@ -308,13 +311,13 @@ bool ModelManager::ready_for_compute(const TensorState& state) const {
             (state.param_source() == ParamSource::Backend && state.compute_backend == state.params_backend()));
 }
 
-bool ModelManager::ensure_copies(const std::vector<TensorState*>& states, bool* capacity_failure) {
+bool ModelManager::ensure_copies(const std::vector<TensorState*>& states, bool* capacity_failure, uintptr_t prefetch_owner) {
     // Reclaims made for these weights may release some of them (reload bytes in the plan), so
     // loading repeats until a pass leaves every weight in place.
     for (int pass = 0; pass < 3; ++pass) {
         bool load_capacity = false, staging_capacity = false;
-        if (!load_tensors_to_params_backend(states, capacity_failure ? &load_capacity : nullptr) ||
-            !stage_tensors_to_compute_backend(states, staging_capacity) || !ensure_host_capacity(0, states)) {
+        if (!load_tensors_to_params_backend(states, capacity_failure ? &load_capacity : nullptr, prefetch_owner) ||
+            !stage_tensors_to_compute_backend(states, staging_capacity, prefetch_owner) || !ensure_host_capacity(0, states)) {
             if (capacity_failure)
                 *capacity_failure = load_capacity || staging_capacity;
             return false;

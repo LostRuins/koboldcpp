@@ -21,14 +21,15 @@ namespace sd::weights {
 enum class WeightPrefetchResult {
     Scheduled,
     ScheduledAfterCompute,
-    AlreadyResident,
     Unsupported,
-    Failed,
 };
 
 struct WeightResidencyInfo {
-    bool async_prefetch_supported                          = false;
-    size_t missing_bytes                                   = 0;
+    std::vector<ggml_tensor*> upload_params;
+    std::vector<ggml_tensor*> file_params;
+    std::vector<ggml_tensor*> file_upload_params;
+    size_t upload_bytes                                    = 0;
+    bool async_file_upload                                 = false;
     ggml_backend_buffer_type_t single_prefetch_buffer_type = nullptr;
 };
 
@@ -124,11 +125,14 @@ struct DeviceMemoryCapacity {
         requires_reclamation = overcommitted_bytes != 0;
     }
 
+    bool fits_budget() const {
+        return valid && !requires_reclamation && required_budget_bytes <= available_budget_bytes;
+    }
+
     bool fits(bool after_reclamation = false) const {
-        return valid && !requires_reclamation &&
+        return fits_budget() &&
                (after_reclamation || !wrapped_device_report) &&
-               required_device_bytes <= available_device_bytes &&
-               required_budget_bytes <= available_budget_bytes;
+               required_device_bytes <= available_device_bytes;
     }
 };
 
@@ -173,8 +177,8 @@ public:
     virtual bool segmented_compute_enabled() const = 0;
     virtual bool prefetch_enabled() const          = 0;
     virtual size_t context_vram_limit(ggml_backend_t) const { return 0; }
-    // Device bytes consume Windows commit without consuming physical host RAM.
-    virtual bool ensure_host_memory(size_t, const std::vector<ggml_tensor*>&, size_t = 0) { return true; }
+    // The scheduler may abort on host OOM. Buffer allocations can report failure.
+    virtual bool ensure_host_memory(size_t, const std::vector<ggml_tensor*>&, size_t = 0, bool = false) { return true; }
     virtual void register_runtime_owner(uintptr_t owner_id) = 0;
     virtual void remove_runtime_owner(uintptr_t owner_id)   = 0;
     // Capacity requests select their backend's weights; protection spans all backends.
@@ -184,8 +188,8 @@ public:
     virtual bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors,
                                         ggml_backend_t compute_backend)       = 0;
     virtual ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const { return nullptr; }
-    virtual bool prepare_params(const std::vector<ggml_tensor*>& tensors)                 = 0;
-    virtual void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors) = 0;
+    virtual bool prepare_params(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) = 0;
+    virtual void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors)               = 0;
     // Drops compute copies of weights whose params location is not the compute device.
     virtual void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors) = 0;
     virtual WeightResidencyInfo inspect_compute_backend_params(
@@ -216,19 +220,13 @@ public:
         const std::vector<ggml_tensor*>& protected_params) const { return {}; }
     // protected_params: weights of the request the action makes room for; nested reclaim keeps them.
     virtual bool evict_compute_backend_block(const WeightResidencyBlock& block, PrefetchBuffer* prefetch_buffer = nullptr, const std::vector<ggml_tensor*>* protected_params = nullptr) { return false; }
-    virtual WeightPrefetchResult prefetch_params(
-        uintptr_t owner_id,
-        const std::vector<ggml_tensor*>& tensors) = 0;
     virtual WeightPrefetchResult prepare_prefetch_params(
         uintptr_t owner_id,
-        const std::vector<ggml_tensor*>& tensors,
-        PrefetchBuffer* prefetch_buffer = nullptr) {
-        return prefetch_params(owner_id, tensors);
-    }
+        const WeightResidencyInfo& info,
+        PrefetchBuffer* prefetch_buffer) = 0;
     virtual void submit_prefetched_params(uintptr_t owner_id) {}
-    virtual bool activate_prefetched_params(uintptr_t owner_id,
-                                            const std::vector<ggml_tensor*>& tensors) = 0;
-    virtual void clear_prefetched_params(uintptr_t owner_id)                          = 0;
+    virtual void activate_prefetched_params(uintptr_t owner_id) = 0;
+    virtual void clear_prefetched_params(uintptr_t owner_id)    = 0;
 };
 
 // Transitional alias for model constructors that have not yet adopted the

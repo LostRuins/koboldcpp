@@ -522,6 +522,9 @@ namespace sd::dgl::ops {
                         return;
                 }
             }
+            if (!pos->dit().supports_batched_cfg())
+                return;
+
             const auto key = std::make_pair(pos, neg);
             auto packed    = resources.batched_conditions.find(key);
             if (packed == resources.batched_conditions.end()) {
