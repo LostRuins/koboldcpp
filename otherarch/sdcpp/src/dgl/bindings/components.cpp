@@ -23,7 +23,6 @@
 #include "dgl/ops/prompt.h"
 #include "dgl/ops/sampling.h"
 #include "dgl/ops/vae.h"
-#include "extensions/pulid_embedding.h"
 #include "model/vae/vae.hpp"
 #include "model_definition.h"
 #include "model_loader.h"
@@ -257,16 +256,6 @@ namespace sd::dgl {
         const auto& sigmas   = ops::sampling_schedule(sigma_tensor(args, "sigmas"));
         const auto options   = sigmas.size() == 1 ? ops::SamplingOptions{} : sampling_options(args, state.context);
         return tensor_value(ops::sample(input, sigmas, *predictor, rng, options, state.events));
-    }
-
-    Value execute_load_pulid_embedding(Values& args, RunState&) {
-        auto path = get_string(args, "path");
-        require_file_access(path, SD_DGL_FILE_READ);
-        auto result = load_pulid_id_embedding(path.c_str());
-        if (result.empty()) {
-            throw std::runtime_error("cannot load PuLID identity embedding");
-        }
-        return tensor_value(std::move(result));
     }
 
     Value execute_vae_to_dit_latents(Values& args, RunState&) {

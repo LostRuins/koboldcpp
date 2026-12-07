@@ -86,14 +86,14 @@ namespace Hunyuan {
 
             auto conv = std::dynamic_pointer_cast<Conv3d>(blocks["conv"]);
 
-            int pad_w = std::get<2>(kernel_size) / 2;
-            int pad_h = std::get<1>(kernel_size) / 2;
-            int pad_t = std::get<0>(kernel_size) - 1;
+            int pad_w   = std::get<2>(kernel_size) / 2;
+            int pad_h   = std::get<1>(kernel_size) / 2;
+            int pad_t   = std::get<0>(kernel_size) - 1;
             auto padded = ggml_ext_cont(ctx, x);
             if (pad_t > 0) {
-                auto input               = padded;
-                auto previous            = carry != nullptr && carry->is_continuation() ? carry->take() : nullptr;
-                const int64_t frames     = input->ne[2];
+                auto input                = padded;
+                auto previous             = carry != nullptr && carry->is_continuation() ? carry->take() : nullptr;
+                const int64_t frames      = input->ne[2];
                 const int64_t prev_frames = previous != nullptr ? previous->ne[2] : 0;
                 GGML_ASSERT(prev_frames <= pad_t);
                 const int64_t missing = pad_t - prev_frames;
@@ -118,7 +118,7 @@ namespace Hunyuan {
                         // Avoid retaining the padding buffer across decoder chunks.
                         const int64_t keep_first = std::min<int64_t>(missing, pad_t - frames);
                         const int64_t keep_prev  = pad_t - frames - keep_first;
-                        auto tail               = input;
+                        auto tail                = input;
                         if (keep_first > 0) {
                             tail = frames == 1 ? repeat_first(keep_first + 1)
                                                : ggml_concat(ctx->ggml_ctx, repeat_first(keep_first), tail, 2);

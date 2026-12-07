@@ -7,6 +7,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/dgl_model_sources.h"
+
 struct ArgOptions;
 struct SDContextParams;
 
@@ -24,6 +26,7 @@ struct DGLModeParams {
     bool check_only = false;
     std::optional<bool> run_once;
     bool list_builtins = false;
+    DGLModelSourceOptions download;
 
     ArgOptions get_options();
     bool has_options() const;

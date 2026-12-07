@@ -16,10 +16,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+// sddl.h needs the Windows types and macros declared above.
 #include <sddl.h>
 #else
-#include <cerrno>
 #include <sys/stat.h>
+#include <cerrno>
 #endif
 
 namespace sd::dgl::ops {
@@ -41,7 +43,7 @@ namespace sd::dgl::ops {
 #endif
             for (int attempt = 0; attempt < 32; ++attempt) {
                 directory_ = parent / (".dgl-ffmpeg-" + std::to_string(random()) + "-" + std::to_string(random()));
-                path_ = directory_ / "input.mov";
+                path_      = directory_ / "input.mov";
 #ifdef _WIN32
                 if (CreateDirectoryW(directory_.c_str(), &attributes))
                     return;
@@ -57,7 +59,7 @@ namespace sd::dgl::ops {
             throw std::runtime_error("cannot create a private FFmpeg temporary input directory");
         }
 
-        TemporaryMediaInput(const TemporaryMediaInput&) = delete;
+        TemporaryMediaInput(const TemporaryMediaInput&)            = delete;
         TemporaryMediaInput& operator=(const TemporaryMediaInput&) = delete;
         ~TemporaryMediaInput() {
             std::error_code ignored;

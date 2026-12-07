@@ -1,14 +1,25 @@
 #include "dgl.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
 #include "common/common.h"
 #include "stable-diffusion.h"
+
+#ifndef _WIN32
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 
 ArgOptions DGLModeParams::get_options() {
     ArgOptions options;
@@ -56,12 +67,14 @@ ArgOptions DGLModeParams::get_options() {
              return 2;
          }},
     };
+    download.add_options(options);
     return options;
 }
 
 bool DGLModeParams::has_options() const {
     return !script_path.empty() || !write_builtins_path.empty() || !check_builtins_path.empty() ||
-           !tensor_paths.empty() || !script_args.empty() || !max_ram.empty() || check_only || run_once.has_value() || list_builtins;
+           !tensor_paths.empty() || !script_args.empty() || !max_ram.empty() || check_only || run_once.has_value() ||
+           list_builtins || download.has_options();
 }
 
 bool DGLModeParams::validate() const {
@@ -78,6 +91,10 @@ bool DGLModeParams::validate() const {
         LOG_ERROR("--check, --run-once, --tensor and --max-ram require --script");
         return false;
     }
+    if (script_path.empty() && download.has_options()) {
+        LOG_ERROR("DGL download options require --script");
+        return false;
+    }
     return true;
 }
 
@@ -85,6 +102,144 @@ static void check_dgl(bool success) {
     if (!success)
         throw std::runtime_error(sd_dgl_error());
 }
+
+class DownloadDisplay {
+    using Clock = std::chrono::steady_clock;
+
+    struct SpeedSample {
+        Clock::time_point time{};
+        uint64_t bytes = 0;
+
+        double rate_since(const SpeedSample& earlier) const {
+            const double seconds = std::chrono::duration<double>(time - earlier.time).count();
+            return seconds > 0 ? (bytes - earlier.bytes) / seconds : 0.0;
+        }
+    };
+
+    static bool terminal() {
+#ifdef _WIN32
+        DWORD mode;
+        return GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode) != 0;
+#else
+        return isatty(fileno(stderr));
+#endif
+    }
+
+    static int terminal_columns() {
+#ifdef _WIN32
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        if (GetConsoleScreenBufferInfo(GetStdHandle(STD_ERROR_HANDLE), &info))
+            return info.srWindow.Right - info.srWindow.Left + 1;
+#else
+        winsize size{};
+        if (ioctl(fileno(stderr), TIOCGWINSZ, &size) == 0)
+            return size.ws_col;
+#endif
+        return 0;
+    }
+
+    const bool terminal_ = terminal();
+    int line_width_      = 0;
+    Clock::time_point last_update_{};
+    SpeedSample first_sample_;
+    SpeedSample last_transfer_;
+    std::deque<SpeedSample> recent_;
+
+    double transfer_rate(SpeedSample now, bool finished) {
+        if (recent_.empty()) {
+            first_sample_ = now;
+            recent_.push_back(now);
+        }
+        if (now.bytes > last_transfer_.bytes)
+            last_transfer_ = now;
+        if (finished)
+            return last_transfer_.rate_since(first_sample_);
+
+        const auto cutoff = now.time - std::chrono::seconds(1);
+        while (recent_.size() > 1 && recent_[1].time <= cutoff)
+            recent_.pop_front();
+        const double rate = now.rate_since(recent_.front());
+        if (now.time - recent_.back().time >= std::chrono::milliseconds(250))
+            recent_.push_back(now);
+        return rate;
+    }
+
+    static std::string download_eta(const sd::download::Progress& progress, double rate) {
+        if (progress.total <= 0 || !(rate > 0.0))
+            return " | ETA --";
+
+        const auto remaining  = std::max<int64_t>(0, progress.total - progress.completed);
+        const double estimate = std::ceil(remaining / rate);
+        if (estimate >= static_cast<double>(std::numeric_limits<long long>::max()))
+            return " | ETA --";
+        const auto seconds = static_cast<long long>(estimate);
+        char label[32];
+        if (seconds >= 3600)
+            std::snprintf(label, sizeof(label), " | ETA %lld:%02lld:%02lld", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        else
+            std::snprintf(label, sizeof(label), " | ETA %02lld:%02lld", seconds / 60, seconds % 60);
+        return label;
+    }
+
+public:
+    ~DownloadDisplay() { clear(); }
+
+    void clear() {
+        if (line_width_ > 0) {
+            std::fprintf(stderr, "\r%*s\r", line_width_, "");
+            std::fflush(stderr);
+            line_width_ = 0;
+        }
+    }
+
+    void update(const sd::download::Progress& progress) {
+        if (log_level > SD_LOG_INFO)
+            return;
+        const auto now            = Clock::now();
+        const bool finished       = progress.files_completed == progress.files_total;
+        const double rate         = transfer_rate({now, progress.transferred}, finished);
+        const bool known          = progress.total > 0 || finished;
+        const double fraction     = progress.total > 0
+                                        ? std::clamp(double(progress.completed) / double(progress.total), 0.0, 1.0)
+                                        : (finished ? 1.0 : 0.0);
+        const std::string percent = known ? std::to_string(static_cast<int>(fraction * 100)) + "%" : " --";
+        char amount[64];
+        constexpr double mib = 1024 * 1024;
+        if (progress.total > 0)
+            std::snprintf(amount, sizeof(amount), "%.1f/%.1f MiB", progress.completed / mib, progress.total / mib);
+        else
+            std::snprintf(amount, sizeof(amount), "%.1f MiB", progress.completed / mib);
+
+        char speed[32];
+        if (rate >= mib)
+            std::snprintf(speed, sizeof(speed), "%.1f MiB/s", rate / mib);
+        else
+            std::snprintf(speed, sizeof(speed), "%.1f KiB/s", rate / 1024.0);
+        const auto eta = finished ? std::string{} : download_eta(progress, rate);
+        char summary[160];
+        const int summary_width = std::snprintf(summary, sizeof(summary), "] %4s %s | %s%s%s (%zu/%zu files)",
+                                                percent.c_str(), amount, speed, finished ? " avg" : "", eta.c_str(),
+                                                progress.files_completed, progress.files_total);
+        constexpr char prefix[] = "Download [";
+        constexpr int max_width = 40;
+        const int columns       = terminal_ ? terminal_columns() : 0;
+        const int available     = columns > 0 ? columns - static_cast<int>(sizeof(prefix)) - summary_width : max_width;
+        const bool redraw       = terminal_ && available > 0;
+        if (!redraw && !finished && now - last_update_ < std::chrono::seconds(2))
+            return;
+        last_update_ = now;
+
+        const int width  = std::clamp(available, 0, max_width);
+        const int filled = static_cast<int>(fraction * width);
+        std::string bar(filled, '=');
+        bar.resize(width, ' ');
+        clear();
+        const bool same_line = redraw && !finished;
+        const int written    = std::fprintf(stderr, "%s%s%s%s", prefix, bar.c_str(), summary, same_line ? "" : "\n");
+        line_width_          = same_line ? written : 0;
+        std::fflush(stderr);
+    }
+};
 
 int DGLModeParams::run(const SDContextParams& options, bool embed_metadata) const {
     try {
@@ -118,10 +273,21 @@ int DGLModeParams::run(const SDContextParams& options, bool embed_metadata) cons
         std::string source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
         if (!script_args.empty())
             apply_dgl_args(source, script_args);
-        if (check_only) {
+        if (check_only || download.autodl.value_or(false))
             check_dgl(sd_dgl_check(source.c_str(), false) == SD_STATUS_OK);
+        if (check_only) {
             std::cout << "DGL syntax and types are valid. Models were not loaded.\n";
             return 0;
+        }
+        if (download.autodl.value_or(false)) {
+            DownloadDisplay display;
+            sd::download::Events events;
+            events.log = [&display](const std::string& message) {
+                display.clear();
+                LOG_INFO("%s", message.c_str());
+            };
+            events.progress = [&display](const sd::download::Progress& progress) { display.update(progress); };
+            DGLModelSources(download).prepare(source, events);
         }
         if (!options.register_rpc_devices())
             return 1;

@@ -79,7 +79,6 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `preview` | `decoder?: vae`, `circular_x?: bool = false`, `circular_y?: bool = false` | `sampling_observer` |
 | `pulid::apply` | `condition: dict`, `pulid: pulid`, `embedding: tensor`, `strength?: number = 1`, `start_sigma?: number`, `end_sigma?: number` | same type as `condition`<br>`pulid: pulid_bindings` |
 | `pulid::load` (resource) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `linear_type?: string = "auto"` | `pulid` |
-| `pulid::load_embedding` | `path: string` | `tensor` |
 | `regions::crop` | `image: tensor`, `regions: dict` | `list<tensor>` |
 | `regions::from_boxes` | `width: int`, `height: int`, `boxes: any` | `dict`<br>`boxes: tensor`<br>`height: int`<br>`width: int` |
 | `regions::paste` | `background: tensor`, `foregrounds: list<tensor>`, `regions: dict` | `tensor` |
@@ -220,3 +219,4 @@ Pass the ID as the component loader's `family` argument. The default is `"auto"`
 | `relayvsr` | RelayVSR |
 | `seedvr2` | SeedVR2 |
 | `kandinsky_imagesr` | Kandinsky ImageSR 2.0 |
+| `nucleus_image` | Nucleus-Image |

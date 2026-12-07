@@ -1111,7 +1111,7 @@ namespace MiniMaxH3 {
             }
         };
 
-        float cursor = static_cast<float>(text_len);
+        float cursor       = static_cast<float>(text_len);
         auto reference_end = [&](const MiniMaxH3ReferenceBlock& block, float start) {
             float end = block.kind == MiniMaxH3ReferenceKind::IMAGE ? start + 1.f : start;
             if (block.video_index >= 0 && block.kind != MiniMaxH3ReferenceKind::IMAGE) {
@@ -1195,9 +1195,9 @@ namespace MiniMaxH3 {
 
             if (block.kind != MiniMaxH3ReferenceKind::AUDIO) {
                 GGML_ASSERT(ref_video != nullptr);
-                auto axes       = condition_spatial_axes(*ref_video);
-                int64_t count   = ref_video->shape()[2] *
-                                  static_cast<int64_t>(axes.first.size() * axes.second.size());
+                auto axes     = condition_spatial_axes(*ref_video);
+                int64_t count = ref_video->shape()[2] *
+                                static_cast<int64_t>(axes.first.size() * axes.second.size());
                 append_video_positions(*ref_video, start);
                 layout.sequence_segments.push_back({row,
                                                     row + count,

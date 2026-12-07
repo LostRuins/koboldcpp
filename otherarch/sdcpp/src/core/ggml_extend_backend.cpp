@@ -483,6 +483,36 @@ static ggml_backend_t init_named_backend(const std::string& name) {
     return ggml_backend_init_by_name(resolved.c_str(), nullptr);
 }
 
+bool sd_device_memory(const char* device, size_t* free_bytes, size_t* total_bytes) {
+    if (device == nullptr || free_bytes == nullptr || total_bytes == nullptr) {
+        return false;
+    }
+#ifdef SD_USE_CUDA
+    // ggml's device discovery and memory query can leave another GPU selected
+    // on the calling thread.
+    CUcontext previous = nullptr;
+    if (cuCtxGetCurrent(&previous) != CUDA_SUCCESS) {
+        previous = nullptr;
+    }
+#endif
+    if (ggml_backend_dev_count() == 0) {
+        ggml_backend_load_all();
+    }
+    ggml_backend_dev_t dev = resolve_device_by_name(device);
+    if (dev != nullptr) {
+        *free_bytes  = 0;
+        *total_bytes = 0;
+        ggml_backend_dev_memory(dev, free_bytes, total_bytes);
+    }
+#ifdef SD_USE_CUDA
+    CUcontext current = nullptr;
+    if (cuCtxGetCurrent(&current) == CUDA_SUCCESS && current != previous) {
+        cuCtxSetCurrent(previous);
+    }
+#endif
+    return dev != nullptr;
+}
+
 bool sd_backend_is_cpu(ggml_backend_t backend) {
     if (backend == nullptr) {
         return false;

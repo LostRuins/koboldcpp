@@ -69,6 +69,7 @@ variant; a VAE or TAE selection must match that model.
 - [MiniMax-H3-Image](minimax_h3_image.md)
 - [MiniT2I](minit2i.md)
 - [MOSS-Image](moss_image.md)
+- [Nucleus-Image](nucleus_image.md)
 - [Ovis-Image](ovis_image.md)
 - [P-H3-Image](p_h3_image.md)
 - [PiD](pid.md)

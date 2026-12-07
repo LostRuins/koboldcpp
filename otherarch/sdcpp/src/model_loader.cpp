@@ -494,6 +494,12 @@ SDVersion ModelLoader::get_sd_version() const {
         return VERSION_MOSS_IMAGE;
     }
 
+    if (tensor_storage_map.count("model.diffusion_model.transformer_blocks.3.img_mlp.experts.gate_up_proj") &&
+        tensor_storage_map.count("model.diffusion_model.img_in.weight") &&
+        tensor_storage_map.count("model.diffusion_model.time_text_embed.timestep_embedder.linear_1.weight")) {
+        return VERSION_NUCLEUS_IMAGE;
+    }
+
     bool has_multiple_encoders = false;
     bool is_unet               = false;
 
@@ -1725,6 +1731,10 @@ bool ModelLoader::tensor_should_be_converted(const TensorStorage& tensor_storage
     if (type != GGML_TYPE_COUNT) {
         if (ggml_is_quantized(type) && tensor_storage.ne[0] % ggml_blck_size(type) != 0) {
             // Pass, do not convert
+        } else if (ggml_is_quantized(type) && tensor_storage.nelements() == tensor_storage.ne[0]) {
+            // Pass, do not convert. Single-row weights such as norm scales save almost no space when
+            // quantized, and each value scales a whole channel, so rounding errors do not average out.
+            // Checked by element count because GGUF loading drops trailing singleton dimensions.
         } else if (ends_with(name, ".bias")) {
             // Pass, do not convert
         } else if (ends_with(name, ".scale")) {

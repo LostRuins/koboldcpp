@@ -224,7 +224,7 @@ namespace sd::dgl::ops {
                 throw std::runtime_error("cannot configure FFmpeg standard streams");
             }
 #ifdef __APPLE__
-            auto env         = *_NSGetEnviron();
+            auto env = *_NSGetEnviron();
 #else
             auto env = environ;
 #endif

@@ -8,11 +8,11 @@ previews. Choose the file matching the base model.
 | Component | Weights and downloads | CLI option | Requirement |
 | --- | --- | --- | --- |
 | TAESD | [Safetensors weights](https://huggingface.co/madebyollin/taesd/blob/main/diffusion_pytorch_model.safetensors) | `--taesd` / `--tae` | For compatible SD 1.x models |
-| TAEHV for Wan 2.1 | [taew2_1.safetensors](https://github.com/madebyollin/taehv/blob/main/safetensors/taew2_1.safetensors) | `--taesd` / `--tae` | Qwen Image, Wan 2.1, and Wan 2.2 A14B |
+| TAEHV for Wan 2.1 | [taew2_1.safetensors](https://github.com/madebyollin/taehv/blob/main/safetensors/taew2_1.safetensors) | `--taesd` / `--tae` | Qwen Image, Anima, Wan 2.1, and Wan 2.2 A14B |
 | TAEHV for Wan 2.2 5B | [taew2_2.safetensors](https://github.com/madebyollin/taehv/blob/main/safetensors/taew2_2.safetensors) | `--taesd` / `--tae` | Wan 2.2 TI2V 5B only |
 | TAEQI2.1 | [taeqi2_1.safetensors](https://huggingface.co/madebyollin/taeqi2_1/blob/main/taeqi2_1.safetensors) | `--taesd` / `--tae` | Qwen Image 2.1, including RGBA |
 
-### Qwen-Image and wan (TAEHV)
+### TAEHV (Qwen Image, Anima, and Wan)
 
 [TAEHV](https://github.com/madebyollin/taehv) provides tiny autoencoders for the
 model families in the table. Replace `--vae PATH` with `--taesd PATH` using the

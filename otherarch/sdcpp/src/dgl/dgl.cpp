@@ -237,6 +237,15 @@ sd_status_t sd_dgl_check(const char* source, bool allow_tensor_inputs) {
     });
 }
 
+sd_status_t sd_dgl_check_inputs(const char* source, const sd_dgl_input_t* inputs, size_t input_count) {
+    return api_call([&] {
+        if (!source)
+            throw Error(SD_STATUS_INVALID_ARGUMENT, "source is required");
+        const auto kinds = input_kinds(inputs, input_count);
+        compile(source, operations(), true, &kinds);
+    });
+}
+
 sd_status_t sd_dgl_run(sd_dgl_ctx_t* ctx, const char* source, const sd_dgl_input_t* inputs, size_t input_count, sd_dgl_result_t** result_out) {
     if (result_out)
         *result_out = nullptr;

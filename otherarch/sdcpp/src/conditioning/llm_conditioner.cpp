@@ -86,6 +86,7 @@ struct LLMEmbedder : public Conditioner {
             arch = LLM::LLMArch::GEMMA2_2B;
         } else if (version == VERSION_FIBO2 ||
                    version == VERSION_QWEN_IMAGE_2_1 ||
+                   version == VERSION_NUCLEUS_IMAGE ||
                    sd_version_is_flux3(version) ||
                    sd_version_is_lingbot_video(version) ||
                    sd_version_is_ideogram4(version) ||
@@ -1290,6 +1291,17 @@ struct LLMEmbedder : public Conditioner {
             prompt += conditioner_params.text;
             prompt_attn_range.second = static_cast<int>(prompt.size());
             prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+        } else if (version == VERSION_NUCLEUS_IMAGE) {
+            prompt_template_encode_start_idx = 0;
+            out_layers                       = {static_cast<int>(llm->config.num_layers) - 7};  // -8
+
+            prompt = system_prefix("<|im_start|>system\nYou are an image generation assistant. Follow the user's prompt literally. Pay careful attention to spatial layout: objects described as on the left must appear on the left, on the right on the right. Match exact object counts and assign colors to the correct objects.<|im_end|>\n<|im_start|>user\n");
+
+            prompt_attn_range.first = static_cast<int>(prompt.size());
+            prompt += conditioner_params.text;
+            prompt_attn_range.second = static_cast<int>(prompt.size());
+
+            prompt += "<|im_end|>\n<|im_start|>assistant\n";
         } else if (sd_version_is_flux3(version)) {
             prompt_template_encode_start_idx = 0;
             max_length                       = 4096;

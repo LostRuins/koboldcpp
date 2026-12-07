@@ -49,12 +49,12 @@ struct SDCliParams {
     std::string preview_method = "none";
     int preview_interval       = 1;
     std::string preview_path;
-    int preview_fps            = 16;
-    bool preview_noisy         = false;
-    bool color                 = false;
-    bool metadata_raw          = false;
-    bool metadata_brief        = false;
-    bool metadata_all          = false;
+    int preview_fps     = 16;
+    bool preview_noisy  = false;
+    bool color          = false;
+    bool metadata_raw   = false;
+    bool metadata_brief = false;
+    bool metadata_all   = false;
 
     std::string imatrix_out;
     std::vector<std::string> imatrix_in;
@@ -727,20 +727,6 @@ int main(int argc, const char* argv[]) {
         }
     }
 
-    VideoInput control_video_input;
-    if (!gen_params.control_video_path.empty()) {
-        gen_params.control_frames.clear();
-        if (fs::is_directory(fs::u8path(gen_params.control_video_path))) {
-            if (!load_images_from_dir(gen_params.control_video_path,
-                                      gen_params.control_frames,
-                                      gen_params.video_frames.value_or(0)))
-                return 1;
-        } else if (!load_video_input(gen_params.control_video_path, gen_params.fps.value_or(16),
-                                     gen_params.video_frames.value_or(0), false, control_video_input)) {
-            return 1;
-        }
-    }
-
     // A single generation run needs no component cache; each model is released after its last use.
     if (cli_params.mode == VID_GEN || (cli_params.mode == IMG_GEN && gen_params.batch_count.value_or(1) <= 1))
         ctx_params.run_once = true;
@@ -782,6 +768,23 @@ int main(int argc, const char* argv[]) {
             results.adopt(generated);
             num_results = results.count();
         } else if (cli_params.mode == VID_GEN) {
+            VideoInput control_video_input;
+            if (!gen_params.control_video_path.empty()) {
+                // The model aligns the frame count (Wan turns 6 into 9), so read up to the count it generates.
+                const int frames = sd_ctx_get_video_frame_count(sd_ctx.get(), nullptr, gen_params.video_frames.value_or(6));
+                if (frames <= 0) {
+                    LOG_ERROR("invalid video frame count");
+                    return 1;
+                }
+                gen_params.control_frames.clear();
+                if (fs::is_directory(fs::u8path(gen_params.control_video_path))) {
+                    if (!load_images_from_dir(gen_params.control_video_path, gen_params.control_frames, frames))
+                        return 1;
+                } else if (!load_video_input(gen_params.control_video_path, gen_params.fps.value_or(16),
+                                             size_t(frames), false, control_video_input)) {
+                    return 1;
+                }
+            }
             SDOptPtr vid_gen_params = gen_params.to_video_opt();
             if (!vid_gen_params || !set_video_inputs(vid_gen_params.get(), reference_video_inputs, control_video_input.frames.get()))
                 return 1;

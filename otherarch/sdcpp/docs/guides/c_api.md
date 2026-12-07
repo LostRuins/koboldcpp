@@ -94,6 +94,11 @@ exposes frames through the same image accessors, optional audio through
 `sd_result_get_audio()`, and effective frame rate through `sd_result_get_fps()`.
 `sd_result_get_kind()` distinguishes image batches from videos. Video generation
 metadata is sequence-wide and is returned for every valid frame index.
+`sd_ctx_get_video_frame_count(ctx, model_options, frames)` returns the frame count
+a request of `frames` produces; Wan, for example, aligns 6 to 9. With `model_options`
+NULL it uses the context's model, otherwise it inspects those model options without
+changing the context. It returns 0 on error or when the count does not fit in an
+`int`. Use it to size `control_frames` or the `max_frames` of `sd_video_decode()`.
 
 All option names are aliases of the same opaque `sd_opt_t` type and share
 all `sd_opt_set_*()`, `sd_opt_unset()` and `sd_opt_free()` functions. The constructor
@@ -224,6 +229,16 @@ upscaler `frames`. Use `sd_opt_set_audios()` and `sd_opt_set_videos()` for lists
 whose items also carry sample-rate/FPS metadata. These setters retain all nested
 tensors. Freeing the caller's tensor handles or descriptor arrays does not
 invalidate configured options.
+
+`sd_video_decode(data, size, fps, max_frames, &frames, &samples, &sample_rate)`
+decodes a video held in memory as DGL `video::load` reads a file: AVI (RGB or
+MJPEG), animated WebP and independent-frame VP8 WebM are built in, and other
+formats use the [FFmpeg fallback](../dgl.md#ffmpeg-fallback) when it is available. `fps` 0 keeps the source rate, and
+fails when the input has no fixed rate, such as an animated WebP with uneven frame
+durations; `fps` is at most 1000000. `max_frames` 0 keeps every frame. The frames come back as one 4D tensor ready for
+`control_frames`. When `samples` is not NULL and the input has a soundtrack,
+it comes back as an F32 sample tensor with its rate in `sample_rate`. Free both
+with `sd_tensor_free()`.
 
 `sd_result_get_image()` returns a U8 image/frame tensor. `sd_result_get_audio()`
 returns sample-rate metadata and a F32 sample tensor. `sd_result_get_video()`

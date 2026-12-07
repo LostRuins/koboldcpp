@@ -124,6 +124,21 @@ SD_API const void* sd_tensor_data(const sd_tensor_t* tensor);
 // Failures use sd_get_last_error().
 SD_API bool sd_tensor_save(const sd_tensor_t* tensor, const char* path);
 
+// Decodes a video held in memory as the DGL video::load operation reads a file: AVI (RGB or
+// MJPEG), animated WebP and independent-frame VP8 WebM are built in, and other formats use
+// the FFmpeg fallback when it is available. fps is at most 1000000; 0 keeps the source
+// frame rate and fails when the input has no fixed rate. max_frames 0 keeps every frame.
+// frames_out receives U8 [3,W,H,T]. With samples_out, the soundtrack is returned as
+// F32 [C,N] with its rate in *sample_rate_out, or NULL when the input has none.
+// Free returned tensors with sd_tensor_free. Failures use sd_get_last_error().
+SD_API sd_status_t sd_video_decode(const void* data,
+                                   size_t size,
+                                   int fps,
+                                   size_t max_frames,
+                                   sd_tensor_t** frames_out,
+                                   sd_tensor_t** samples_out,
+                                   uint32_t* sample_rate_out);
+
 // Options
 
 typedef struct {
@@ -206,6 +221,10 @@ SD_API bool sd_ctx_supports_video_generation(const sd_ctx_t* sd_ctx);
 
 // Probes model metadata lazily; returns a static string, or "Unknown" on error.
 SD_API const char* sd_get_model_version_name(const sd_ctx_t* sd_ctx);
+// Returns the frame count a video request for `frames` produces (Wan, for example, aligns
+// 6 to 9), or 0 on error or when it does not fit in an int. model_options NULL uses the
+// context's model; otherwise those model options are inspected without changing the context.
+SD_API int sd_ctx_get_video_frame_count(sd_ctx_t* sd_ctx, const sd_ctx_opt_t* model_options, int frames);
 
 enum sd_cancel_mode_t {
     // Stop the current generation as soon as possible.
@@ -396,6 +415,10 @@ typedef struct {
 // Set allow_tensor_inputs to accept named tensor parameters in fn main(name, ...).
 SD_API sd_status_t sd_dgl_check(const char* source, bool allow_tensor_inputs);
 
+// Checks source with the same named bindings as sd_dgl_run, without a context,
+// copying input values, or loading models.
+SD_API sd_status_t sd_dgl_check_inputs(const char* source, const sd_dgl_input_t* inputs, size_t input_count);
+
 // Compiles source once per call, binds inputs and executes in the required context.
 // Supply every main parameter exactly once, or NULL, 0 for no inputs.
 // The run retains tensors and copies strings and byte inputs. Strings are
@@ -545,6 +568,11 @@ SD_API void disable_imatrix_collection(void);
 // assignment specs. Returns the number of bytes required, excluding the null
 // terminator. Passing nullptr or buffer_size 0 only queries the required size.
 SD_API size_t sd_list_devices(char* buffer, size_t buffer_size);
+// Report the free and total memory in bytes of the device named `device`, a
+// name from sd_list_devices such as CUDA0. The figures come from the backend
+// and may be estimates; both are zero when the backend has none available.
+// Returns false if the device is not found or a pointer is null.
+SD_API bool sd_device_memory(const char* device, size_t* free_bytes, size_t* total_bytes);
 
 // Register comma-separated RPC endpoints (host:port) before listing devices.
 // Repeated endpoints are safe; nullptr or an empty string is a no-op.

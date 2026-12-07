@@ -151,6 +151,15 @@ namespace sd::dgl {
         budgets_.clear();
         device_names_.clear();
         const auto& models = *state_.context.models;
+        ram_budget_        = models.available_ram_for_fit().weights;
+        // GPU budgets only steer modules computed on a GPU. Querying a GPU's memory creates its
+        // driver context, which holds VRAM, so CPU-only plans skip the query.
+        const bool uses_gpu = std::any_of(models_.begin(), models_.end(), [](const ModelEntry& entry) {
+            return std::any_of(entry.memory.compute_backends.begin(), entry.memory.compute_backends.end(),
+                               [](ggml_backend_t backend) { return !sd_backend_is_cpu(backend); });
+        });
+        if (!uses_gpu)
+            return;
         for (const auto& budget : sd::backend_fit::gpu_device_budgets(models.max_vram(), [&](auto device, auto free, auto total) {
                  return models.available_vram_for_fit(backends.existing_backend(device), free, total);
              })) {
@@ -158,7 +167,6 @@ namespace sd::dgl {
             budgets_[key]      = budget.bytes;
             device_names_[key] = budget.name;
         }
-        ram_budget_ = models.available_ram_for_fit().weights;
     }
 
     bool RunPlan::move_model(size_t index, const std::string& backend) {

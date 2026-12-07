@@ -94,7 +94,7 @@ fn main() {
   functions return `void`; using them in assignments, arguments, containers
   or returned expressions is a compile-time error.
 - Strings use JSON escaping. Comments start with `#` or `//`, on their own line
-  or after code. Only `# version: ...` is reserved for the file's version header.
+  or after code. Use `# version: ...` to declare the script version.
   Semicolons are optional. Lists use `[a, b]`. A dictionary (`dict`) groups
   named values using `{name = value, ...}`. Access a field with `dict_value.name`.
   A prompt condition contains the fields supplied by its encoder. Reading an
@@ -235,6 +235,18 @@ depends on a new capability or fix. Each complete C API entry template declares
 its own minimum, which also covers the helpers it includes. The rendered header
 is part of the source retained in `generation_info` and embedded in generation
 metadata when enabled.
+
+### Model sources
+
+A `# model-source:` comment in the script header records a model file's local
+`path` and download `url`. Use one comment per file. Write both values as
+double-quoted strings with DGL escapes and separate fields with commas. The
+optional `sha256` field is an unquoted 64-digit hexadecimal SHA-256 digest.
+
+Declarations with a digest can be used for automatic downloads. See the
+[SD 1.5 example](dgl/sd/sd1-5-txt2img.dgl),
+[CLI usage](../examples/cli/README.md#automatic-dgl-model-downloads), and
+[server setup](../examples/server/README.md#dgl-model-downloads).
 
 ### Built-in functions
 
@@ -1512,7 +1524,9 @@ fn main() {
   `start_sigma` and `end_sigma` bounds.
   [Classic and Plus use different vision inputs](models/ip_adapter.md#dgl).
 - [PuLID](dgl/pulid/pulid-flux1-schnell.dgl) loads the attention weights with
-  `pulid::load` and the precomputed identity with `pulid::load_embedding`.
+  `pulid::load` and the precomputed `.npy` identity with `tensor::load`.
+  See [PuLID embedding preparation](models/pulid.md#prepare-the-identity-embedding)
+  for converting existing `.pulidembd` files.
   `pulid::apply(condition, pulid, embedding)` binds an identity to one
   predictor branch. Set its `strength` and optional `start_sigma` and
   `end_sigma` bounds.
@@ -1667,7 +1681,6 @@ argument order, defaults and result fields are unchanged:
 | `encode_photomaker_prompt` | `photomaker::encode_prompt` |
 | `apply_photomaker` | `photomaker::apply` |
 | `load_pulid` | `pulid::load` |
-| `load_pulid_embedding` | `pulid::load_embedding` |
 | `apply_pulid` | `pulid::apply` |
 | `load_animatediff` | `animatediff::load` |
 | `apply_animatediff` | `animatediff::apply` |
@@ -1737,7 +1750,9 @@ systems, string bindings can carry native path bytes, including paths that
 cannot be written as UTF-8 source literals. Byte bindings copy the buffers
 into DGL-owned storage, including embedded zero bytes.
 A null byte pointer is valid for an empty buffer. Use `sd_dgl_check` for
-standalone scripts or scripts with tensor parameters.
+standalone scripts or scripts with tensor parameters. Use `sd_dgl_check_inputs`
+to validate source against the names and kinds in an input array before running
+the script. This check needs no context and does not copy input values.
 
 ```c
 /* bytes and length describe an encoded image read by the host. */

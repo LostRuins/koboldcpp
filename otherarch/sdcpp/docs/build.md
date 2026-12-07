@@ -87,6 +87,22 @@ cmake .. -DSD_USE_SYSTEM_WEBP=ON -DSD_USE_SYSTEM_WEBM=ON
 cmake --build . --config Release
 ```
 
+## OpenSSL support
+
+`SD_OPENSSL` defaults to `ON`. CMake detects the OpenSSL 3 development libraries
+and enables DGL HTTPS downloads in `sd-cli` and `sd-server` when available.
+Install OpenSSL before configuring, or set `OPENSSL_ROOT_DIR` if it is in a
+custom location. If OpenSSL is unavailable, CMake warns and builds both
+executables with local model support. Use `-DSD_OPENSSL=OFF` to skip detection.
+
+Windows and macOS release builds use `-DSD_BUILD_BORINGSSL=ON` to fetch and
+statically link BoringSSL. This option needs CMake 3.22 or newer and applies when
+`SD_OPENSSL` is enabled. The macOS package includes both arm64 and x86_64.
+Linux release archives and container images link system OpenSSL 3 statically.
+Containers include the CA certificates used to verify HTTPS connections.
+To build locally against static OpenSSL 3, install the matching development
+libraries and configure with `-DOPENSSL_USE_STATIC_LIBS=TRUE`.
+
 ## Build (CPU only)
 
 If you don't have a GPU or CUDA installed, you can build a CPU-only version.
