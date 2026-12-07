@@ -803,7 +803,9 @@ SDCPP_THIRDPARTY_BASENAMES := thirdparty/darts.h thirdparty/miniz.h thirdparty/o
 # sdcpp sources/headers are discovered at build time, so new files under
 # include/, src/ and examples/ are picked up without editing this Makefile.
 SDCPP_SRC_BASENAMES := $(sort $(shell cd otherarch/sdcpp && find include src -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \)))
-SDCPP_EXAMPLES_BASENAMES := $(sort $(shell cd otherarch/sdcpp && find examples/common examples/cli -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \)))
+# download_file.cpp/download_http.cpp need OpenSSL and cpp-httplib, which this
+# build does not provide (download.cpp only uses them under CPPHTTPLIB_OPENSSL_SUPPORT).
+SDCPP_EXAMPLES_BASENAMES := $(filter-out examples/common/download_file.cpp examples/common/download_http.cpp,$(sort $(shell cd otherarch/sdcpp && find examples/common examples/cli -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \))))
 SDCPP_VOCAB_BASENAMES := $(filter-out src/tokenizers/vocab/vocab.h,$(sort $(shell cd otherarch/sdcpp && find src/tokenizers/vocab -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \))))
 
 # The vocab tables (.hpp) and vocab.cpp, together with convert.cpp and
