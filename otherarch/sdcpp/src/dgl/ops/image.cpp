@@ -303,9 +303,9 @@ namespace sd::dgl::ops {
         const auto parameters = metadata.empty() ? std::string{} : sd::api::generation_metadata(metadata).value("infotext", "");
         const bool ok         = format == "jpeg"
                                     ? stbi_write_jpg_to_func(append, &bytes, image.width, image.height, image.channel, image.data, quality) &&
-                                  sd::metadata::embed_jpeg_metadata(bytes, metadata, parameters)
+                                          sd::metadata::embed_jpeg_metadata(bytes, metadata, parameters)
                                     : stbi_write_png_to_func(append, &bytes, image.width, image.height, image.channel, image.data, image.width * image.channel) &&
-                                  sd::metadata::embed_png_metadata(bytes, metadata, parameters);
+                                          sd::metadata::embed_png_metadata(bytes, metadata, parameters);
         if (!ok)
             throw std::runtime_error("cannot encode image or generation metadata");
         return bytes;

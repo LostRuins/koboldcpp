@@ -483,8 +483,6 @@ namespace sd::dgl {
         registry["animatediff::load"]    = component_loader<models::AnimateDiff>(SDBackendModule::DIFFUSION, family, load_animatediff);
         registry["load_latent_upscaler"] = component_loader<models::LatentUpscaler>(
             SDBackendModule::DIFFUSION, choice("family", {"auto", "ltxav", "minimax_h3"}, "auto"), load_latent_upscaler);
-        registry["pulid::load_embedding"] = make_operation(
-            {required("path", Kind::String)}, {Kind::Tensor}, execute_load_pulid_embedding);
         registry["photomaker::encode_images"] = make_operation(
             {required("photomaker", Kind::PhotoMaker),
              list_argument("images", Kind::Tensor),

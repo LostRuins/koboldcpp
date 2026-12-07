@@ -500,7 +500,7 @@ ArgOptions SDContextParams::get_options() {
          &hires_upscalers_dir},
         {"",
          "--tensor-type-rules",
-         "weight type per tensor pattern (example: \"^vae\\.=f16,model\\.=q8_0\")",
+         "weight type per tensor pattern (example: \"^text_encoders\\.=q8_0,^model\\.=q4_K\")",
          (int)',',
          &tensor_type_rules},
         {"",
@@ -1649,16 +1649,15 @@ static bool is_base64(unsigned char c) {
     return std::isalnum(c) || c == '+' || c == '/';
 }
 
-static std::vector<uint8_t> decode_base64_bytes(const std::string& encoded_string) {
-    int in_len = static_cast<int>(encoded_string.size());
+static std::vector<uint8_t> decode_base64_bytes(std::string_view encoded_string) {
     int i      = 0;
     int j      = 0;
-    int in_    = 0;
+    size_t in_ = 0;
     uint8_t char_array_4[4];
     uint8_t char_array_3[3];
     std::vector<uint8_t> ret;
 
-    while (in_len-- && encoded_string[in_] != '=' && is_base64(encoded_string[in_])) {
+    while (in_ < encoded_string.size() && encoded_string[in_] != '=' && is_base64(encoded_string[in_])) {
         char_array_4[i++] = encoded_string[in_];
         in_++;
         if (i == 4) {
@@ -1698,6 +1697,24 @@ static std::vector<uint8_t> decode_base64_bytes(const std::string& encoded_strin
     return ret;
 }
 
+bool decode_base64_bytes_strict(std::string_view encoded, std::vector<uint8_t>& bytes) {
+    if (encoded.size() % 4 != 0)
+        return false;
+    const auto data = encoded.substr(0, encoded.find('='));
+    if (data.find_first_not_of(k_base64_chars) != std::string_view::npos)
+        return false;
+    if (data.size() != encoded.size()) {
+        const auto padding = encoded.substr(data.size());
+        if (padding != "=" && padding != "==")
+            return false;
+        const auto last_digit = k_base64_chars.find(data.back());
+        if (last_digit % (padding.size() == 1 ? 4 : 16) != 0)
+            return false;
+    }
+    bytes = decode_base64_bytes(data);
+    return true;
+}
+
 bool decode_base64_image(const std::string& encoded_input,
                          int target_channels,
                          int expected_width,
@@ -1730,6 +1747,56 @@ bool decode_base64_image(const std::string& encoded_input,
     }
 
     out_image.reset({(uint32_t)decoded_width, (uint32_t)decoded_height, (uint32_t)resolved_channel, raw_data});
+    return true;
+}
+
+/** Decodes a base64 AVI, animated WebP or VP8 WebM into frames that share one decoded tensor. */
+static bool decode_base64_video(const std::string& encoded_input,
+                                int fps,
+                                size_t max_frames,
+                                std::vector<SDImageOwner>& out_frames,
+                                SDAudioOwner* out_audio) {
+    std::string encoded = encoded_input;
+    auto comma_pos      = encoded.find(',');
+    if (comma_pos != std::string::npos) {
+        encoded = encoded.substr(comma_pos + 1);
+    }
+    std::vector<uint8_t> video_bytes = decode_base64_bytes(encoded);
+    if (video_bytes.empty()) {
+        return false;
+    }
+
+    sd_tensor_t* raw_frames  = nullptr;
+    sd_tensor_t* raw_samples = nullptr;
+    uint32_t sample_rate     = 0;
+    if (sd_video_decode(video_bytes.data(), video_bytes.size(), fps, max_frames, &raw_frames,
+                        out_audio ? &raw_samples : nullptr, &sample_rate) != SD_STATUS_OK) {
+        LOG_ERROR("cannot decode video input: %s", sd_get_last_error());
+        return false;
+    }
+    SDTensorPtr frames(raw_frames);
+    SDTensorPtr samples(raw_samples);
+
+    const auto channels     = uint32_t(sd_tensor_dim(frames.get(), 0));
+    const auto width        = uint32_t(sd_tensor_dim(frames.get(), 1));
+    const auto height       = uint32_t(sd_tensor_dim(frames.get(), 2));
+    const auto count        = size_t(sd_tensor_dim(frames.get(), 3));
+    const size_t frame_size = size_t(channels) * width * height;
+    auto* pixels            = const_cast<uint8_t*>(static_cast<const uint8_t*>(sd_tensor_data(frames.get())));
+    out_frames.clear();
+    out_frames.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        out_frames.emplace_back(SDImage{width, height, channels, pixels + i * frame_size, sd_tensor_retain(frames.get())});
+    }
+
+    if (out_audio) {
+        out_audio->reset();
+        if (samples) {
+            const auto* data = static_cast<const float*>(sd_tensor_data(samples.get()));
+            std::vector<float> values(data, data + sd_tensor_byte_size(samples.get()) / sizeof(float));
+            out_audio->reset(std::move(values), sample_rate, uint32_t(sd_tensor_dim(samples.get(), 0)));
+        }
+    }
     return true;
 }
 
@@ -1822,27 +1889,43 @@ static bool parse_audio_array_json_field(const json& parent,
     return true;
 }
 
-/** Parses a JSON array of per-video base64 frame arrays into owned videos. */
+/**
+ * Parses a JSON array of reference videos, each a base64 frame array or a base64 video file,
+ * into owned videos. A file's soundtrack goes to out_audios at the video's index; it is not
+ * decoded for the first explicit_audios videos, whose audio comes from ref_video_audios.
+ */
 static bool parse_video_array_json_field(const json& parent,
                                          const char* key,
-                                         std::vector<std::vector<SDImageOwner>>& out_videos) {
+                                         size_t explicit_audios,
+                                         std::vector<std::vector<SDImageOwner>>& out_videos,
+                                         std::vector<SDAudioOwner>& out_audios) {
     if (!parent.contains(key)) {
         return true;
     }
+    out_videos.clear();
+    out_audios.clear();
     if (parent.at(key).is_null()) {
-        out_videos.clear();
         return true;
     }
     if (!parent.at(key).is_array()) {
         return false;
     }
 
-    out_videos.clear();
     for (const auto& video : parent.at(key)) {
+        std::vector<SDImageOwner> frames;
+        SDAudioOwner audio;
+        if (video.is_string()) {
+            const bool explicit_audio = out_videos.size() < explicit_audios;
+            if (!decode_base64_video(video.get<std::string>(), 24, 0, frames, explicit_audio ? nullptr : &audio)) {
+                return false;
+            }
+            out_videos.push_back(std::move(frames));
+            out_audios.push_back(std::move(audio));
+            continue;
+        }
         if (!video.is_array() || video.empty()) {
             return false;
         }
-        std::vector<SDImageOwner> frames;
         for (const auto& frame : video) {
             if (!frame.is_string()) {
                 return false;
@@ -1854,6 +1937,7 @@ static bool parse_video_array_json_field(const json& parent,
             frames.push_back(std::move(image));
         }
         out_videos.push_back(std::move(frames));
+        out_audios.push_back(std::move(audio));
     }
     return true;
 }
@@ -1947,6 +2031,20 @@ static bool resolve_model_file_from_dir(const std::string& model_name,
 
     LOG_ERROR("can not find %s %s in %s", label, model_name.c_str(), model_dir_path.lexically_normal().u8string().c_str());
     return false;
+}
+
+// The model aligns the frame count (Wan turns 6 into 9), so decode up to the count it generates.
+bool SDGenerationParams::decode_control_video(sd_ctx_t* ctx, const sd_ctx_opt_t* model_options) {
+    if (control_video.empty()) {
+        return true;
+    }
+    const int frames = sd_ctx_get_video_frame_count(ctx, model_options, video_frames.value_or(6));
+    if (frames <= 0 || !decode_base64_video(control_video, fps.value_or(16), size_t(frames), control_frames, nullptr)) {
+        LOG_ERROR("invalid control_video");
+        return false;
+    }
+    control_video.clear();
+    return true;
 }
 
 bool SDGenerationParams::parse_prompt_images_json(const std::string& json_str) {
@@ -2137,13 +2235,21 @@ bool SDGenerationParams::from_json_str(
         !load_image("ip_adapter_image", 3, ip_adapter_image)) {
         return false;
     }
+    const bool has_control_video = j.contains("control_video") && !j.at("control_video").is_null();
     if (!parse_image_array_json_field(j, "ref_images", 0, ref_images) ||
-        !parse_image_array_json_field(j, "control_frames", 3, control_frames) ||
+        (!has_control_video && !parse_image_array_json_field(j, "control_frames", 3, control_frames)) ||
         !parse_audio_array_json_field(j, "ref_audios", ref_audios) ||
         !parse_audio_array_json_field(j, "ref_video_audios", ref_video_audios) ||
-        !parse_video_array_json_field(j, "ref_videos", ref_videos)) {
+        !parse_video_array_json_field(j, "ref_videos", ref_video_audios.size(), ref_videos, ref_video_file_audios)) {
         LOG_ERROR("invalid input image/audio/video array");
         return false;
+    }
+    if (has_control_video) {
+        if (!j.at("control_video").is_string() || j.at("control_video").get_ref<const std::string&>().empty()) {
+            LOG_ERROR("invalid control_video");
+            return false;
+        }
+        control_video = j.at("control_video").get<std::string>();
     }
 
     return true;
@@ -2600,7 +2706,9 @@ SDOptPtr SDGenerationParams::to_video_opt() {
         for (auto& frame : ref_videos[i]) {
             frame_views.push_back(frame.get());
         }
-        SDAudio audio = i < ref_video_audios.size() ? ref_video_audios[i].get() : SDAudio{};
+        SDAudio audio = i < ref_video_audios.size()        ? ref_video_audios[i].get()
+                        : i < ref_video_file_audios.size() ? ref_video_file_audios[i].get()
+                                                           : SDAudio{};
         ref_video_views.push_back({frame_views.empty() ? nullptr : frame_views.data(),
                                    static_cast<int>(frame_views.size()),
                                    24,

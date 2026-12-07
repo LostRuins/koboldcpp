@@ -30,7 +30,7 @@ ggml_tensor* ggml_ext_merge_lora(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* lora_mid = nullptr);
 
 ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
-                                   ggml_tensor* h,    // Input: [q, batch] or [W, H, q, batch]
+                                   ggml_tensor* h,    // Input: [q, ...] or [W, H, q, batch]
                                    ggml_tensor* w1,   // Outer C (Full rank)
                                    ggml_tensor* w1a,  // Outer A (Low rank part 1)
                                    ggml_tensor* w1b,  // Outer B (Low rank part 2)

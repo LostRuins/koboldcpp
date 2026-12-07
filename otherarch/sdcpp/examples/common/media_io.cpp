@@ -124,7 +124,7 @@ bool write_image_to_file(const std::string& path, const uint8_t* image, int widt
         return false;
     const sd_dgl_input_t inputs[] = {tensor_input("pixels", tensor.get()), media_path_input(path.c_str())};
     const auto source             = "fn main(pixels,path) { image::save(path, pixels, metadata=" + nlohmann::json(parameters).dump() +
-                        ", quality=" + std::to_string(std::clamp(quality, 1, 100)) + ") }";
+                                    ", quality=" + std::to_string(std::clamp(quality, 1, 100)) + ") }";
     return bool(run_media(source, inputs, 2));
 }
 
@@ -268,7 +268,7 @@ bool write_wav_to_file(const std::string& path, const float* samples, uint64_t c
         return false;
     const sd_dgl_input_t inputs[] = {tensor_input("samples", tensor.get()), media_path_input(path.c_str())};
     const auto source             = "fn main(samples,path) { audio::save(path, { samples=samples, sample_rate=" +
-                        std::to_string(rate) + " }, format=\"pcm16\") }";
+                                    std::to_string(rate) + " }, format=\"pcm16\") }";
     return bool(run_media(source, inputs, 2));
 }
 

@@ -90,7 +90,7 @@ namespace sd::dgl::ops {
             if (!std::memcmp(bytes.data() + offset, "fmt ", 4)) {
                 if (format || size < 16)
                     throw std::runtime_error("invalid WAV format chunk");
-                format = bytes.data() + offset + 8;
+                format      = bytes.data() + offset + 8;
                 format_size = size_t(size);
             } else if (sample_chunk) {
                 if (data)

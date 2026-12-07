@@ -41,7 +41,7 @@ namespace sd::dgl {
         const auto path = get_string(args, "path");
         require_file_access(path, SD_DGL_FILE_WRITE);
         const auto output = std::filesystem::u8path(path);
-        const auto audio = read_audio_dict(args.at("audio"));
+        const auto audio  = read_audio_dict(args.at("audio"));
         ops::write_media_file(output, ops::encode_audio(audio, ops::media_path_format(output), get_string(args, "format") == "pcm16"));
         return Value::void_value();
     }

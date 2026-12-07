@@ -31,7 +31,7 @@ namespace sd::dgl {
     }
 
     Value execute_encode_video(Values& args, RunState& state) {
-        const auto video = read_video_dict(args.at("video"));
+        const auto video  = read_video_dict(args.at("video"));
         const auto format = get_string(args, "format");
         return media_result(ops::encode_video(*video.frames, video_save_options(args, state, video), format), ops::media_mime_type(format));
     }

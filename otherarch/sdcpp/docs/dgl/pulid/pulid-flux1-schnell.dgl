@@ -8,7 +8,7 @@ var {
     clip_l_path = "../models/text_encoders/clip_l.safetensors"
     vae_path = "../models/vae/ae.safetensors"
 
-    identity_path = "../inputs/source.pulidembd"
+    identity_path = "../inputs/source.npy"
     output_path = "out.png"
 
     prompt = "candid photograph of a young woman on a beach at sunset"
@@ -27,7 +27,7 @@ fn main() {
     pulid = pulid::load(pulid_path)
     text = load_text_encoder(encoder_path, family = "flux", clip_l_path = clip_l_path, backend = "cpu")
     vae = load_vae(vae_path, family = "flux")
-    identity = pulid::load_embedding(identity_path)
+    identity = tensor::load(identity_path)
     condition = pulid::apply(encode_prompt(text, prompt), pulid, identity, strength = 1.0)
     predict = predictor(dit, condition)
     base = tensor::zeros(latent_shape(vae, width = width, height = height))
