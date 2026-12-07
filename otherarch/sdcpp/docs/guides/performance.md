@@ -51,7 +51,8 @@ step instead of two separate forwards. This is enabled by default whenever the
 run qualifies for it.
 
 Use `--batched-cfg off` to force separate conditional and unconditional
-forwards.
+forwards. SYCL automatically uses separate forwards in builds configured with
+`SD_USE_UPSTREAM_GGML=ON`.
 
 In DGL mode the flag sets `batched_cfg` on the execution context. Compatible
 `cfg(positive, negative, ...)` branches use batching automatically; combinations
@@ -156,6 +157,12 @@ For batches with pageable weights, it submits after compute is queued and uses
 two reusable host staging slots of up to 64 MiB each per device when available.
 
 When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute, and the next parameter-bearing segment is prefetched when the device supports asynchronous transfer. No opt-in streaming flag is required.
+
+For disk-backed weights, the runner can read a batch for the next segment
+while the current segment runs. It uploads the batch early when pinned host
+memory and space for both segments are available. When only one segment fits
+on the GPU, the next segment can still use the batch already read into RAM.
+Weights outside the read budget load on demand.
 
 When planning a new monolithic workspace allocation, the runner requires an
 additional 128 MiB in both available device memory and any explicit managed

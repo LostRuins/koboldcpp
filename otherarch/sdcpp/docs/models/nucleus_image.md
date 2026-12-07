@@ -8,7 +8,7 @@ the LLM text encoder and the Qwen-Image VAE.
 
 | Component | Weights and downloads | CLI option | Requirement |
 | --- | --- | --- | --- |
-| Nucleus-Image | [Safetensors](https://huggingface.co/stduhpf/Nucleus-Image-sdcpp/tree/main): `Nucleus-Image-Q8_0.safetensors` (18 GB) or `Nucleus-Image-Q5_1.safetensors` (12.7 GB) | `--diffusion-model` | Required |
+| Nucleus-Image | [GGUF](https://huggingface.co/stduhpf/Nucleus-Image-sdcpp/tree/main): `Nucleus-Image-Q8_0.gguf` (18 GB) or `Nucleus-Image-Q5_1.gguf` (12.7 GB) | `--diffusion-model` | Required |
 | Qwen3-VL-8B-Instruct | [GGUF](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/tree/main): `Qwen3VL-8B-Instruct-Q4_K_M.gguf` | `--llm` | Required |
 | vae | [Safetensors](https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/tree/main/split_files/vae): `qwen_image_vae.safetensors` | `--vae` | Required |
 
@@ -65,7 +65,7 @@ CLI examples use the [shared path and shell conventions](README.md#example-conve
 
 ```powershell
 .\bin\Release\sd-cli.exe `
-  --diffusion-model ..\models\diffusion_models\Nucleus-Image-Q8_0.safetensors `
+  --diffusion-model ..\models\diffusion_models\Nucleus-Image-Q8_0.gguf `
   --llm ..\models\text_encoders\Qwen3VL-8B-Instruct-Q4_K_M.gguf `
   --vae ..\models\vae\qwen_image_vae.safetensors `
   -p "a lovely cat holding a sign says 'nucleus.cpp'" `
@@ -82,7 +82,7 @@ CLI examples use the [shared path and shell conventions](README.md#example-conve
 
 ```sh
 ./bin/sd-cli \
-  --diffusion-model ../models/diffusion_models/Nucleus-Image-Q8_0.safetensors \
+  --diffusion-model ../models/diffusion_models/Nucleus-Image-Q8_0.gguf \
   --llm ../models/text_encoders/Qwen3VL-8B-Instruct-Q4_K_M.gguf \
   --vae ../models/vae/qwen_image_vae.safetensors \
   -p "a lovely cat holding a sign says 'nucleus.cpp'" \

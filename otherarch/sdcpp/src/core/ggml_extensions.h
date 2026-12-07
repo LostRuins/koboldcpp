@@ -62,9 +62,10 @@ struct SDI8Operation {
     bool packed;
     const ggml_tensor* codebook;
     const ggml_tensor* relative_scale;
+    bool w4a4;
 
     int64_t k() const { return input->ne[0]; }
-    size_t decoded_weight_bytes() const { return codebook ? size_t(k()) * weight->ne[1] : 0; }
+    size_t decoded_weight_bytes() const { return w4a4 || codebook ? size_t(k()) * weight->ne[1] : 0; }
 };
 
 bool sd_ggml_valid_convrot_group(int group);

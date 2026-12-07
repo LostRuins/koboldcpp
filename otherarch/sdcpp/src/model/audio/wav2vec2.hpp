@@ -380,7 +380,9 @@ namespace Wav2Vec2 {
             const int64_t num_samples = (int64_t)mono_waveform.size();
             sd::Tensor<float> waveform({num_samples, 1, 1});
             std::copy(mono_waveform.begin(), mono_waveform.end(), waveform.data());
-            normalize(waveform.data(), num_samples);
+            if (config.do_normalize) {
+                normalize(waveform.data(), num_samples);
+            }
 
             auto get_graph = [&]() -> ggml_cgraph* {
                 return build_graph(waveform);

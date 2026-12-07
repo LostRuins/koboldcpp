@@ -261,7 +261,7 @@ bool ModelManager::copy_params_storage_block(ParamsStorageBlock& block,
         bool fits = false;
         if (host) {
             const sd::weights::PriorityLimit limit{next_use, last_use};
-            fits = ensure_host_capacity(bytes, protected_list, true, 0, true, &limit);
+            fits = ensure_host_capacity(bytes, protected_list, true, 0, HostCapacityPolicy::Optional, &limit);
         } else {
             std::vector<ggml_tensor*> protected_params;
             protected_params.reserve(protected_list.size());

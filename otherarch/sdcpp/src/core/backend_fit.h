@@ -1,6 +1,7 @@
 #ifndef __SD_BACKEND_FIT_H__
 #define __SD_BACKEND_FIT_H__
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -14,8 +15,13 @@ namespace sd {
 
 namespace sd::backend_fit {
 
-    int64_t available_ram_bytes();
-    int64_t available_commit_bytes();
+    struct HostMemory {
+        int64_t physical_bytes = -1;
+        int64_t commit_bytes   = -1;
+        int64_t available_bytes() const;
+    };
+
+    HostMemory available_host_memory();
 
     using AvailableVRAM = std::function<size_t(ggml_backend_dev_t, size_t, size_t)>;
 

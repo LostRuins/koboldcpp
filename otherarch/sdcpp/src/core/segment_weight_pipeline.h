@@ -35,7 +35,6 @@ namespace sd {
 
         size_t next_parameter_segment(size_t segment_index) const;
         std::vector<std::vector<ggml_tensor*>> preferred_eviction_order() const;
-        void disable();
         void activate(size_t segment_index);
         void clear();
 

@@ -40,6 +40,7 @@ namespace sd::weights {
         static bool needs_vulkan_staging(const ggml_tensor& source, ggml_backend_buffer_type_t host_type);
         // Queues the copies on pending.queue and records their completion.
         void submit(PendingTransfer& pending, const std::vector<Copy>& copies);
+        static void submit_direct(PendingTransfer& pending, const std::vector<Copy>& copies);
         // Waits for submitted copies; pending can be reused afterwards.
         static void wait(PendingTransfer& pending);
         void release();
