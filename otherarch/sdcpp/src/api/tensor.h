@@ -3,7 +3,6 @@
 
 #include <atomic>
 #include <cstring>
-#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
@@ -109,7 +108,6 @@ namespace sd::api {
     sd::Image image_view(const sd_tensor_t& tensor);
     sd::Audio audio_view(const sd_audio_t& audio);
     std::vector<sd::Image> video_frames(const sd_tensor_t& tensor);
-    void preview_images(const std::function<void(int, int, const sd_tensor_t* const*, bool, void*)>& callback, int step, int count, const sd::Image* images, bool noisy, void* data);
 }
 
 #endif  // __SD_API_TENSOR_H__

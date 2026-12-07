@@ -247,7 +247,6 @@ public:
                              bool circular_x,
                              bool circular_y,
                              bool auto_end) {
-        int64_t t0              = ggml_time_ms();
         tiling_params           = resolve_tiling_params(tiling_params);
         sd::Tensor<float> input = x;
         sd::Tensor<float> output;
@@ -294,8 +293,6 @@ public:
             LOG_ERROR("vae encode compute failed");
             return {};
         }
-        int64_t t1 = ggml_time_ms();
-        LOG_VERBOSE("computing vae encode graph completed, taking %.2fs", (t1 - t0) * 1.0f / 1000);
         return std::move(output);
     }
 
@@ -317,7 +314,6 @@ public:
                              bool circular_y,
                              bool silent,
                              bool auto_end) {
-        int64_t t0              = ggml_time_ms();
         tiling_params           = resolve_tiling_params(tiling_params);
         sd::Tensor<float> input = x;
         sd::Tensor<float> output;
@@ -368,8 +364,6 @@ public:
         if (scale_input) {
             scale_tensor_to_0_1(&output);
         }
-        int64_t t1 = ggml_time_ms();
-        LOG_INFO("computing vae decode graph completed, taking %.2fs", (t1 - t0) * 1.0f / 1000);
         return std::move(output);
     }
 
