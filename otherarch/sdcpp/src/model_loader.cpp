@@ -458,6 +458,9 @@ SDVersion ModelLoader::get_sd_version() const {
         if ((tensor_storage_map.count(prefix + "positive_conditioning") || tensor_storage_map.count(prefix + "prompt_embeds")) &&
             (tensor_storage_map.count(prefix + "lq_proj_in.conv1.weight") || tensor_storage_map.count(prefix + "lq_proj.conv1.weight")))
             return VERSION_RELAY_VSR;
+        if (tensor_storage_map.count(prefix + "time_embed_table") &&
+            tensor_storage_map.count(prefix + "visual_transformer_blocks.0.visual_modulation_table"))
+            return VERSION_KANDINSKY_IMAGESR;
         if (prefix != "wan." && tensor_storage_map.count(prefix + "vid_in.proj.weight") &&
             tensor_storage_map.count(prefix + "blocks.0.attn.rope.rope.freqs") &&
             tensor_storage_map.count(prefix + "positive_conditioning"))

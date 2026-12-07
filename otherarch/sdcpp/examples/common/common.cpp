@@ -1592,11 +1592,11 @@ ArgOptions SDGenerationParams::get_options() {
          on_ref_video_arg},
         {"",
          "--ref-video-audio",
-         "WAV soundtrack overriding embedded audio, paired by index with --ref-video (can be used multiple times)",
+         "soundtrack overriding embedded audio, paired by index with --ref-video (can be used multiple times)",
          on_ref_video_audio_arg},
         {"",
          "--ref-audio",
-         "standalone WAV reference for MiniMax-H3 Ref2VA (can be used multiple times)",
+         "standalone audio reference for MiniMax-H3 Ref2VA (can be used multiple times)",
          on_ref_audio_arg},
         {"",
          "--audio",
@@ -1718,7 +1718,7 @@ bool decode_base64_image(const std::string& encoded_input,
     int decoded_height   = 0;
     int resolved_channel = target_channels;
     uint8_t* raw_data    = load_image_from_memory(reinterpret_cast<const char*>(image_bytes.data()),
-                                                  static_cast<int>(image_bytes.size()),
+                                                  image_bytes.size(),
                                                   decoded_width,
                                                   decoded_height,
                                                   resolved_channel,
@@ -1780,7 +1780,7 @@ static bool parse_image_array_json_field(const json& parent,
     return true;
 }
 
-/** Parses a JSON array of base64 WAV strings into owned audio clips. */
+/** Parses a JSON array of base64 audio strings into owned audio clips. */
 static bool parse_audio_array_json_field(const json& parent,
                                          const char* key,
                                          std::vector<SDAudioOwner>& out_audios) {
@@ -1812,7 +1812,7 @@ static bool parse_audio_array_json_field(const json& parent,
         std::vector<float> samples;
         uint32_t sample_rate = 0;
         uint32_t channels    = 0;
-        if (!load_wav_from_memory(audio_bytes.data(), audio_bytes.size(), samples, sample_rate, channels)) {
+        if (!load_audio_from_memory(audio_bytes.data(), audio_bytes.size(), samples, sample_rate, channels)) {
             return false;
         }
         SDAudioOwner audio;

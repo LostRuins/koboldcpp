@@ -1,9 +1,10 @@
 #include "stable-diffusion.h"
 
-#include <algorithm>
+#include <cstring>
 #include <mutex>
 
 #include "api/api.h"
+#include "bytes.h"
 #include "context.h"
 #include "diagnostic.h"
 #include "executor.h"
@@ -68,25 +69,57 @@ namespace {
         }
     };
 
-    Values bind_inputs(const Graph& graph, const sd_dgl_tensor_input_t* inputs, size_t input_count) {
+    static HostInputKinds input_kinds(const sd_dgl_input_t* inputs, size_t input_count) {
         if (!inputs && input_count)
-            throw Error(SD_STATUS_INVALID_ARGUMENT, "tensor input array is required");
-        const auto& names = graph.syntax.entry.parameters;
+            throw Error(SD_STATUS_INVALID_ARGUMENT, "input array is required");
+        HostInputKinds kinds;
+        for (size_t i = 0; i < input_count; ++i) {
+            const auto& input = inputs[i];
+            if (!input.name || !*input.name)
+                throw Error(SD_STATUS_INVALID_ARGUMENT, "each input requires a name");
+            Kind kind;
+            switch (input.kind) {
+                case SD_DGL_INPUT_TENSOR:
+                    if (!input.value.tensor)
+                        throw Error(SD_STATUS_INVALID_ARGUMENT, "tensor input requires a tensor");
+                    kind = Kind::Tensor;
+                    break;
+                case SD_DGL_INPUT_BYTES:
+                    if (!input.value.bytes.data && input.value.bytes.size)
+                        throw Error(SD_STATUS_INVALID_ARGUMENT, "nonempty byte input requires data");
+                    kind = Kind::Bytes;
+                    break;
+                case SD_DGL_INPUT_STRING:
+                    if (!input.value.string)
+                        throw Error(SD_STATUS_INVALID_ARGUMENT, "string input requires a string");
+                    kind = Kind::String;
+                    break;
+                default:
+                    throw Error(SD_STATUS_INVALID_ARGUMENT, "unknown input kind");
+            }
+            if (!kinds.emplace(input.name, kind).second)
+                throw Error(SD_STATUS_INVALID_ARGUMENT, "duplicate input '" + std::string(input.name) + "'");
+        }
+        return kinds;
+    }
+
+    static Values bind_inputs(const sd_dgl_input_t* inputs, size_t input_count) {
         Values bound;
         for (size_t i = 0; i < input_count; ++i) {
             const auto& input = inputs[i];
-            if (!input.name || !*input.name || !input.tensor)
-                throw Error(SD_STATUS_INVALID_ARGUMENT, "each tensor input requires a name and tensor");
-            if (std::find(names.begin(), names.end(), input.name) == names.end())
-                throw Error(SD_STATUS_INVALID_ARGUMENT, "unknown tensor input '" + std::string(input.name) + "'");
-            if (bound.count(input.name))
-                throw Error(SD_STATUS_INVALID_ARGUMENT, "duplicate tensor input '" + std::string(input.name) + "'");
-            auto retained = std::shared_ptr<sd_tensor_t>(sd_tensor_retain(input.tensor), sd_tensor_free);
-            bound.emplace(input.name, Value::object(std::move(retained)));
+            if (input.kind == SD_DGL_INPUT_TENSOR) {
+                auto retained = std::shared_ptr<sd_tensor_t>(sd_tensor_retain(input.value.tensor), sd_tensor_free);
+                bound.emplace(input.name, Value::object(std::move(retained)));
+            } else if (input.kind == SD_DGL_INPUT_STRING) {
+                bound.emplace(input.name, Value::literal(input.value.string));
+            } else {
+                const auto bytes = input.value.bytes;
+                std::vector<uint8_t> data(bytes.size);
+                if (!data.empty())
+                    std::memcpy(data.data(), bytes.data, data.size());
+                bound.emplace(input.name, Value::object(std::make_shared<Bytes>(std::move(data))));
+            }
         }
-        for (const auto& name : names)
-            if (!bound.count(name))
-                throw Error(SD_STATUS_INVALID_ARGUMENT, "missing tensor input '" + name + "'");
         return bound;
     }
 
@@ -204,7 +237,7 @@ sd_status_t sd_dgl_check(const char* source, bool allow_tensor_inputs) {
     });
 }
 
-sd_status_t sd_dgl_run(sd_dgl_ctx_t* ctx, const char* source, const sd_dgl_tensor_input_t* inputs, size_t input_count, sd_dgl_result_t** result_out) {
+sd_status_t sd_dgl_run(sd_dgl_ctx_t* ctx, const char* source, const sd_dgl_input_t* inputs, size_t input_count, sd_dgl_result_t** result_out) {
     if (result_out)
         *result_out = nullptr;
     return api_call([&] {
@@ -213,9 +246,10 @@ sd_status_t sd_dgl_run(sd_dgl_ctx_t* ctx, const char* source, const sd_dgl_tenso
         auto lock = lock_idle(ctx);
         ActiveRun active(*ctx);
         lock.unlock();
-        auto graph = compile(source, operations(), true);
+        const auto kinds = input_kinds(inputs, input_count);
+        auto graph       = compile(source, operations(), true, &kinds);
         active.events.check_cancelled();
-        auto bound  = bind_inputs(graph, inputs, input_count);
+        auto bound  = bind_inputs(inputs, input_count);
         auto result = execute(*ctx, active.events, graph, std::move(bound));
         active.complete(result, result_out);
     });

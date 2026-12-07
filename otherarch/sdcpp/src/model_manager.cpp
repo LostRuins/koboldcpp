@@ -855,8 +855,8 @@ bool ModelManager::cache_merged_lora_weights(const ComputeStagingBlock& block) {
     }
     // Pinned like offloaded weights, so segment prefetch uploads the cache asynchronously.
     auto host_buft = ggml_backend_cpu_buffer_type();
-    if (auto device = ggml_backend_get_device(block.compute_backend); device && !sd_backend_is(block.compute_backend, "Vulkan")) {
-        if (auto pinned = ggml_backend_dev_host_buffer_type(device))
+    if (auto device = ggml_backend_get_device(block.compute_backend); device && !sd_backend_is_amd_vulkan(device)) {
+        if (auto pinned = sd_backend_dev_host_buffer_type(device))
             host_buft = pinned;
     }
     const size_t bytes = weight_copy_bytes(host_buft, copies);
@@ -1676,11 +1676,10 @@ ggml_backend_buffer_type_t ModelManager::params_buffer_type_for(const TensorStat
     ggml_backend_buffer_type_t params_buft = nullptr;
     if (state.compute_backend != nullptr && params_backend != state.compute_backend &&
         sd_backend_is_cpu(params_backend)) {
-        // Vulkan host buffers are driver allocations. Keeping offloaded weights in them
-        // can exhaust Vulkan memory even after their device copies have been evicted.
+        // Keeping offloaded weights in Vulkan host buffers can exhaust AMD's GTT.
         ggml_backend_dev_t compute_dev = ggml_backend_get_device(state.compute_backend);
-        if (compute_dev != nullptr && !sd_backend_is(state.compute_backend, "Vulkan")) {
-            params_buft = ggml_backend_dev_host_buffer_type(compute_dev);
+        if (compute_dev != nullptr && !sd_backend_is_amd_vulkan(compute_dev)) {
+            params_buft = sd_backend_dev_host_buffer_type(compute_dev);
         }
     } else if (params_backend == state.compute_backend) {
         params_buft = split_buffer_type_for(state);

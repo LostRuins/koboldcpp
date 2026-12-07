@@ -194,7 +194,7 @@ other than `diffusion` move to another GPU, starting from the lowest priority in
 budget holds all of its weights and compute reserve, and it then runs there and
 keeps its weights there. Components with an explicit `--backend` assignment are
 not moved. A GPU exposed by several backends, such as CUDA and Vulkan, counts
-once.
+once. Auto-fit prefers CUDA when both CUDA and Vulkan expose the same GPU.
 
 Hires model upscaling shares the runtime budget and can reclaim idle weight
 copies from other components. Weights used by active computation or pending

@@ -181,10 +181,13 @@ namespace sd {
             disable();
             return;
         }
-        switch (manager->prepare_prefetch_params(owner_id_, params, backend_request.prefetch_buffer)) {
+        const auto result = manager->prepare_prefetch_params(owner_id_, params, backend_request.prefetch_buffer);
+        switch (result) {
             case WeightPrefetchResult::Scheduled:
-                queued_params_  = std::move(params);
-                queued_segment_ = next_segment;
+            case WeightPrefetchResult::ScheduledAfterCompute:
+                queued_params_        = std::move(params);
+                queued_segment_       = next_segment;
+                queued_after_compute_ = result == WeightPrefetchResult::ScheduledAfterCompute;
                 return;
             case WeightPrefetchResult::AlreadyResident:
                 return;

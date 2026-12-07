@@ -358,6 +358,35 @@ bool sd_backend_is(ggml_backend_t backend, const std::string& name) {
     return lower_copy(dev_name).find(lower_copy(name)) != std::string::npos;
 }
 
+bool sd_backend_is_amd_vulkan(ggml_backend_dev_t device) {
+    if (device == nullptr)
+        return false;
+    const auto reg = ggml_backend_dev_backend_reg(device);
+    if (reg == nullptr || std::strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0)
+        return false;
+    const char* description = ggml_backend_dev_description(device);
+    if (description == nullptr)
+        return false;
+    const auto name = lower_copy(description);
+    return name.find("amd") != std::string::npos ||
+           name.find("radeon") != std::string::npos ||
+           name.find("radv") != std::string::npos;
+}
+
+ggml_backend_buffer_type_t sd_backend_dev_host_buffer_type(ggml_backend_dev_t device) {
+    if (device == nullptr)
+        return nullptr;
+    auto type = ggml_backend_dev_host_buffer_type(device);
+    if (type != nullptr) {
+        const auto owner = ggml_backend_buft_get_device(type);
+        // ggml's Vulkan host buffers are owned by the first device. Its host import
+        // path is disabled when either the first device or the importing device is AMD.
+        if (owner != device && (sd_backend_is_amd_vulkan(owner) || sd_backend_is_amd_vulkan(device)))
+            return nullptr;
+    }
+    return type;
+}
+
 bool sd_backend_is_cuda_family(ggml_backend_t backend) {
     const auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
     const auto reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;

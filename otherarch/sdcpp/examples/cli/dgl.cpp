@@ -23,6 +23,21 @@ ArgOptions DGLModeParams::get_options() {
         {"", "--list-builtins", "print the DGL built-in catalog", true, &list_builtins},
     };
     options.manual_options = {
+        {"", "--dgl-arg", "override a DGL var value (NAME=VALUE, repeatable)",
+         [this](int argc, const char** argv, int index) {
+             const auto arg   = index + 1 < argc ? argv_to_utf8(index + 1, argv) : std::string{};
+             const auto equal = arg.find('=');
+             if (equal == std::string::npos || equal == 0) {
+                 LOG_ERROR("--dgl-arg requires NAME=VALUE");
+                 return -1;
+             }
+             const auto name = arg.substr(0, equal);
+             if (!script_args.emplace(name, arg.substr(equal + 1)).second) {
+                 LOG_ERROR("duplicate --dgl-arg '%s'", name.c_str());
+                 return -1;
+             }
+             return 1;
+         }},
         {"", "--run-once", "on|off (default: on). Release DGL models after their last use when on",
          [this](int argc, const char** argv, int index) {
              const std::string_view value = index + 1 < argc ? argv[index + 1] : "";
@@ -46,10 +61,14 @@ ArgOptions DGLModeParams::get_options() {
 
 bool DGLModeParams::has_options() const {
     return !script_path.empty() || !write_builtins_path.empty() || !check_builtins_path.empty() ||
-           !tensor_paths.empty() || !max_ram.empty() || check_only || run_once.has_value() || list_builtins;
+           !tensor_paths.empty() || !script_args.empty() || !max_ram.empty() || check_only || run_once.has_value() || list_builtins;
 }
 
 bool DGLModeParams::validate() const {
+    if (script_path.empty() && !script_args.empty()) {
+        LOG_ERROR("--dgl-arg requires --script");
+        return false;
+    }
     const int actions = int(!script_path.empty()) + int(!write_builtins_path.empty()) + int(!check_builtins_path.empty()) + int(list_builtins);
     if (actions != 1) {
         LOG_ERROR("DGL mode requires exactly one of --script, --list-builtins, --write-builtins and --check-builtins");
@@ -96,7 +115,9 @@ int DGLModeParams::run(const SDContextParams& options, bool embed_metadata) cons
         std::ifstream file(path, std::ios::binary);
         if (!file)
             throw std::runtime_error("cannot open program file");
-        const std::string source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        std::string source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        if (!script_args.empty())
+            apply_dgl_args(source, script_args);
         if (check_only) {
             check_dgl(sd_dgl_check(source.c_str(), false) == SD_STATUS_OK);
             std::cout << "DGL syntax and types are valid. Models were not loaded.\n";

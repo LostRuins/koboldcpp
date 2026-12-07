@@ -140,7 +140,7 @@ namespace sd::api {
 
     bool supports_generation(const ModelDefinition& definition, bool video) {
         return definition.traits.supports_video_generation == video && definition.version != VERSION_ESRGAN &&
-               definition.version != VERSION_SEEDVR2 && definition.version != VERSION_RELAY_VSR;
+               definition.version != VERSION_KANDINSKY_IMAGESR && definition.version != VERSION_SEEDVR2 && definition.version != VERSION_RELAY_VSR;
     }
 
     void GenerationContext::check_cancelled() const {

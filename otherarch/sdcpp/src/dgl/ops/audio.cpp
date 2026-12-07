@@ -1,13 +1,10 @@
 #include "dgl/ops/audio.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 
-#include "core/file_access.h"
+#include "dgl/ops/media_input.h"
 
 namespace sd::dgl::ops {
     sd::Audio audio_view(const sd_tensor_t& tensor, int64_t sample_rate) {
@@ -42,31 +39,60 @@ namespace sd::dgl::ops {
         return uint16_t(data[0]) | (uint16_t(data[1]) << 8);
     }
 
-    AudioReadResult read_wav(const std::filesystem::path& path) {
-        require_file_access(path.u8string(), SD_DGL_FILE_READ);
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
-        if (!file || file.tellg() < 12 || uint64_t(file.tellg()) > 256 * 1024 * 1024)
-            throw std::runtime_error("cannot read WAV file or file exceeds 256 MiB");
-        std::vector<uint8_t> bytes(size_t(file.tellg()));
-        file.seekg(0);
-        if (!file.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size())))
-            throw std::runtime_error("cannot read WAV bytes");
-        if (std::memcmp(bytes.data(), "RIFF", 4) || std::memcmp(bytes.data() + 8, "WAVE", 4) || uint64_t(audio_u32(bytes.data() + 4)) + 8 != bytes.size())
-            throw std::runtime_error("audio input requires a RIFF WAV file");
+    int pcm_format_tag(const uint8_t* format, size_t size) {
+        const auto tag = audio_u16(format);
+        if (tag != 0xfffe)
+            return tag;
+        constexpr uint8_t guid_suffix[] = {0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71};
+        if (size < 40 || audio_u16(format + 16) < 22 || std::memcmp(format + 26, guid_suffix, sizeof(guid_suffix)))
+            return tag;
+        return audio_u16(format + 24);
+    }
+
+    static bool supported_pcm_format(int encoding, int bits) {
+        return (encoding == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) ||
+               (encoding == 3 && (bits == 32 || bits == 64));
+    }
+
+    AudioReadResult decode_wav(MediaInput& input, bool streaming) {
+        uint8_t header[12]{};
+        if (input.size() >= sizeof(header))
+            input.read(0, header, sizeof(header));
+        if (std::memcmp(header, "RIFF", 4) || std::memcmp(header + 8, "WAVE", 4))
+            throw UnsupportedMedia("audio input requires a RIFF WAV file");
+        if (input.size() > media_decode_limit + wav_container_overhead)
+            throw std::runtime_error("WAV container exceeds the media size limit");
+        const auto* memory = input.bytes();
+        std::vector<uint8_t> file_bytes;
+        if (!memory) {
+            file_bytes.resize(size_t(input.size()));
+            input.read(0, file_bytes.data(), file_bytes.size());
+        }
+        const auto& bytes    = memory ? *memory : file_bytes;
+        const auto riff_size = audio_u32(bytes.data() + 4);
+        if (uint64_t(riff_size) + 8 != bytes.size() && !(streaming && riff_size == UINT32_MAX))
+            throw std::runtime_error("invalid WAV size");
         const uint8_t* format = nullptr;
+        size_t format_size    = 0;
         const uint8_t* data   = nullptr;
         size_t count          = 0;
         for (size_t offset = 12; offset < bytes.size();) {
             if (bytes.size() - offset < 8)
                 throw std::runtime_error("truncated WAV chunk");
-            uint64_t size = audio_u32(bytes.data() + offset + 4), padded = size + (size & 1);
+            const bool sample_chunk = !std::memcmp(bytes.data() + offset, "data", 4);
+            uint64_t size           = audio_u32(bytes.data() + offset + 4);
+            const bool until_eof    = sample_chunk && streaming && size == UINT32_MAX;
+            if (until_eof)
+                size = bytes.size() - offset - 8;
+            const uint64_t padded = size + (until_eof ? 0 : (size & 1));
             if (padded > bytes.size() - offset - 8)
                 throw std::runtime_error("WAV chunk exceeds its container");
             if (!std::memcmp(bytes.data() + offset, "fmt ", 4)) {
                 if (format || size < 16)
                     throw std::runtime_error("invalid WAV format chunk");
                 format = bytes.data() + offset + 8;
-            } else if (!std::memcmp(bytes.data() + offset, "data", 4)) {
+                format_size = size_t(size);
+            } else if (sample_chunk) {
                 if (data)
                     throw std::runtime_error("multiple WAV data chunks are unsupported");
                 data  = bytes.data() + offset + 8;
@@ -76,25 +102,32 @@ namespace sd::dgl::ops {
         }
         if (!format || !data || !count)
             throw std::runtime_error("WAV has no format or samples");
-        int encoding = audio_u16(format), channels = audio_u16(format + 2), bits = audio_u16(format + 14), block = audio_u16(format + 12);
+        int encoding = pcm_format_tag(format, format_size), channels = audio_u16(format + 2), bits = audio_u16(format + 14), block = audio_u16(format + 12);
         uint32_t rate = audio_u32(format + 4);
-        if (channels < 1 || channels > 32 || rate < 1000 || rate > 384000 ||
-            !((encoding == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (encoding == 3 && bits == 32)) || block != channels * (bits / 8) || count % block)
-            throw std::runtime_error("WAV requires interleaved PCM8/16/24/32 or float32 audio");
+        if (!supported_pcm_format(encoding, bits))
+            throw UnsupportedMedia("WAV requires interleaved PCM8/16/24/32 or float32/64 audio");
+        if (channels < 1 || channels > 32 || rate < 1000 || rate > 384000 || block != channels * (bits / 8) || count % block)
+            throw std::runtime_error("invalid WAV audio format or samples");
         return decode_pcm_audio(data, count, encoding, bits, channels, rate);
     }
 
     AudioReadResult decode_pcm_audio(const uint8_t* data, size_t bytes, int encoding, int bits, int channels, int64_t rate) {
         if (!data || !bytes || channels < 1 || channels > 32 || rate < 1000 || rate > 384000 ||
-            !((encoding == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (encoding == 3 && bits == 32)) || bytes % (channels * (bits / 8)))
+            !supported_pcm_format(encoding, bits) || bytes % (channels * (bits / 8)))
             throw std::runtime_error("invalid PCM/float audio format or samples");
-        size_t samples = bytes / size_t(bits / 8);
-        if (samples > 256 * 1024 * 1024 / sizeof(float))
+        const size_t samples = bytes / size_t(bits / 8);
+        if (samples > media_decode_limit / sizeof(float))
             throw std::runtime_error("decoded WAV exceeds 256 MiB");
-        std::vector<float> decoded(samples);
+        auto tensor   = make_tensor(SD_TENSOR_F32, std::vector<int64_t>{channels, int64_t(samples / channels)});
+        auto* decoded = static_cast<float*>(tensor->mutable_data());
         for (size_t i = 0; i < samples; ++i) {
             const uint8_t* src = data + i * size_t(bits / 8);
-            if (encoding == 3) {
+            if (encoding == 3 && bits == 64) {
+                const uint64_t word = uint64_t(audio_u32(src)) | (uint64_t(audio_u32(src + 4)) << 32);
+                double sample;
+                std::memcpy(&sample, &word, sizeof(sample));
+                decoded[i] = float(sample);
+            } else if (encoding == 3) {
                 uint32_t word = audio_u32(src);
                 std::memcpy(&decoded[i], &word, 4);
             } else if (bits == 8)
@@ -109,12 +142,8 @@ namespace sd::dgl::ops {
                 decoded[i] = float(double(signed_value) / double(int64_t(1) << (bits - 1)));
             }
         }
-        sd::Audio view{};
-        view.data         = decoded.data();
-        view.channels     = channels;
-        view.sample_count = samples / channels;
-        view.sample_rate  = rate;
-        return copy_audio(view);
+        audio_view(*tensor, rate);
+        return {std::move(tensor), rate};
     }
 
     std::vector<uint8_t> encode_pcm_audio(const sd::Audio& view, bool pcm16, uint64_t first, uint64_t count) {
@@ -135,47 +164,38 @@ namespace sd::dgl::ops {
         return bytes;
     }
 
-    void write_wav(const sd_tensor_t& samples, int64_t sample_rate, const std::filesystem::path& path, bool pcm16) {
-        require_file_access(path.u8string(), SD_DGL_FILE_WRITE);
-        auto view          = audio_view(samples, sample_rate);
-        uint64_t data_size = view.sample_count * view.channels * (pcm16 ? 2 : 4);
+    std::vector<uint8_t> encode_wav(const sd_tensor_t& samples, int64_t sample_rate, bool pcm16) {
+        const auto view      = audio_view(samples, sample_rate);
+        const uint32_t block = view.channels * (pcm16 ? 2 : 4);
+        const auto data_size = view.sample_count * block;
         if (data_size > UINT32_MAX - 48)
             throw std::runtime_error("WAV exceeds RIFF size limit");
-        std::ofstream file(path, std::ios::binary | std::ios::trunc);
-        if (!file)
-            throw std::runtime_error("cannot open WAV output");
-        auto u32 = [&](uint32_t value) {uint8_t data[]={uint8_t(value),uint8_t(value>>8),uint8_t(value>>16),uint8_t(value>>24)};file.write(reinterpret_cast<char*>(data),4); };
-        auto u16 = [&](uint16_t value) {uint8_t data[]={uint8_t(value),uint8_t(value>>8)};file.write(reinterpret_cast<char*>(data),2); };
-        file.write("RIFF", 4);
+        auto bytes = encode_pcm_audio(view, pcm16, 0, view.sample_count);
+        std::vector<uint8_t> header;
+        auto tag = [&](const char* name) { header.insert(header.end(), name, name + 4); };
+        auto u32 = [&](uint32_t value) {
+            header.insert(header.end(), {uint8_t(value), uint8_t(value >> 8), uint8_t(value >> 16), uint8_t(value >> 24)});
+        };
+        auto u16 = [&](uint16_t value) { header.insert(header.end(), {uint8_t(value), uint8_t(value >> 8)}); };
+        tag("RIFF");
         u32(uint32_t(data_size) + (pcm16 ? 36 : 48));
-        file.write("WAVEfmt ", 8);
+        tag("WAVE");
+        tag("fmt ");
         u32(16);
         u16(pcm16 ? 1 : 3);
         u16(uint16_t(view.channels));
         u32(view.sample_rate);
-        u32(view.sample_rate * view.channels * (pcm16 ? 2 : 4));
-        u16(uint16_t(view.channels * (pcm16 ? 2 : 4)));
+        u32(view.sample_rate * block);
+        u16(uint16_t(block));
         u16(pcm16 ? 16 : 32);
         if (!pcm16) {
-            file.write("fact", 4);
+            tag("fact");
             u32(4);
             u32(uint32_t(view.sample_count));
         }
-        file.write("data", 4);
+        tag("data");
         u32(uint32_t(data_size));
-        for (uint64_t i = 0; i < view.sample_count * view.channels; ++i) {
-            if (pcm16) {
-                int value = int(std::lround(std::clamp(view.data[i], -1.f, 1.f) * 32768));
-                u16(uint16_t(std::clamp(value, -32768, 32767)));
-            } else {
-                uint32_t word;
-                std::memcpy(&word, &view.data[i], 4);
-                u32(word);
-            }
-        }
-        file.close();
-        if (!file)
-            throw std::runtime_error("cannot write WAV output");
+        header.insert(header.end(), bytes.begin(), bytes.end());
+        return header;
     }
-
 }

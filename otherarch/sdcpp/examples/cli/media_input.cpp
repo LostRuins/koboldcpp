@@ -6,7 +6,6 @@
 #include <sstream>
 
 #include "common/media_io.h"
-#include "json.hpp"
 
 bool load_images_from_dir(const std::string& dir,
                           std::vector<SDImageOwner>& images,
@@ -60,7 +59,7 @@ bool load_images_from_dir(const std::string& dir,
 
 bool load_video_input(const std::string& path, int fps, size_t max_frames, bool audio, VideoInput& result) {
     std::ostringstream source;
-    source << "fn main() { return video::load(" << nlohmann::json(path).dump()
+    source << "fn main(path) { return video::load(path"
            << ", fps_num = " << fps << ", max_frames = " << max_frames
            << ", audio = " << (audio ? "true" : "false") << ") }";
     std::unique_ptr<sd_dgl_ctx_t, decltype(&sd_dgl_ctx_free)> context(sd_dgl_ctx_create_once(), sd_dgl_ctx_free);
@@ -69,7 +68,8 @@ bool load_video_input(const std::string& path, int fps, size_t max_frames, bool 
         return false;
     }
     sd_dgl_result_t* raw_result = nullptr;
-    if (sd_dgl_run(context.get(), source.str().c_str(), nullptr, 0, &raw_result) != SD_STATUS_OK) {
+    const auto path_input       = media_path_input(path.c_str());
+    if (sd_dgl_run(context.get(), source.str().c_str(), &path_input, 1, &raw_result) != SD_STATUS_OK) {
         LOG_ERROR("cannot read video input '%s': %s", path.c_str(), sd_dgl_error());
         return false;
     }
@@ -119,8 +119,8 @@ bool load_reference_video_inputs(const std::vector<std::string>& paths, const st
         if (external_audio) {
             std::vector<float> samples;
             uint32_t rate = 0, channels = 0;
-            if (!load_wav_from_file(audio_paths[i], samples, rate, channels)) {
-                LOG_ERROR("load WAV audio from '%s' failed", audio_paths[i].c_str());
+            if (!load_audio_from_file(audio_paths[i], samples, rate, channels)) {
+                LOG_ERROR("load audio from '%s' failed", audio_paths[i].c_str());
                 return false;
             }
             const int64_t shape[] = {channels, int64_t(samples.size() / channels)};

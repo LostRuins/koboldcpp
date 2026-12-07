@@ -197,7 +197,7 @@ WeightPrefetchResult ModelManager::prefetch_params(
     uintptr_t owner_id,
     const std::vector<ggml_tensor*>& tensors) {
     auto result = prepare_prefetch_params(owner_id, tensors);
-    if (result == WeightPrefetchResult::Scheduled) {
+    if (result == WeightPrefetchResult::Scheduled || result == WeightPrefetchResult::ScheduledAfterCompute) {
         submit_prefetched_params(owner_id);
     }
     return result;
@@ -290,8 +290,15 @@ WeightPrefetchResult ModelManager::prepare_prefetch_params(
         free_prefetch_block(*block);
         return WeightPrefetchResult::Failed;
     }
+    bool submit_after_compute = false;
+    if (sd_backend_is(compute_backend, "Vulkan")) {
+        const auto host_type = sd_backend_dev_host_buffer_type(compute_device);
+        submit_after_compute = std::any_of(block->states.begin(), block->states.end(), [&](const auto* state) {
+            return sd::weights::WeightTransfer::needs_vulkan_staging(*prefetch_source(*block, *state), host_type);
+        });
+    }
     prefetch_blocks_[owner_id] = std::move(block);
-    return WeightPrefetchResult::Scheduled;
+    return submit_after_compute ? WeightPrefetchResult::ScheduledAfterCompute : WeightPrefetchResult::Scheduled;
 }
 
 bool ModelManager::activate_prefetched_params(
