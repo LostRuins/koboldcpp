@@ -20,6 +20,7 @@ namespace sd::weights {
 
 enum class WeightPrefetchResult {
     Scheduled,
+    ScheduledAfterCompute,
     AlreadyResident,
     Unsupported,
     Failed,

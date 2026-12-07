@@ -1,0 +1,87 @@
+# version: 0.0.0
+# docs/models/kandinsky_imagesr.md
+var {
+    dit_path = "../models/Kandinsky-ImageSR-2.0/transformer/diffusion_pytorch_model.safetensors"
+    vae_path = "../models/Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"
+    input_path = "input.png"
+    output_path = "upscaled.png"
+    upscale_4x = false
+}
+
+fn double_angle(weight, step) {
+    return tensor::mul(weight, tensor::affine(weight, scale = -4, offset = 4))
+}
+
+fn hann_window() {
+    # Hann(i) = sin(pi*i/1024)^2. Start at 1/32 of the angle and double it five times.
+    angle = tensor::mul(tensor::cast(tensor::arange(0, 1024), "f32"), 3.141592653589793 / 32768)
+    squared = tensor::mul(angle, angle)
+    sine = tensor::mul(angle, tensor::add(1, tensor::mul(squared, tensor::affine(squared, scale = 1 / 120, offset = -1 / 6))))
+    return fold([0, 1, 2, 3, 4], tensor::mul(sine, sine), process = double_angle)
+}
+
+fn boundary_window(window, index, count) {
+    left = tensor::full([512], 1 - math::min(1, index))
+    right = tensor::full([512], 1 - math::min(1, count - index - 1))
+    return tensor::maximum(window, tensor::concat([left, right], axis = 0))
+}
+
+fn pad_indices(length, tile) {
+    padded = length + tile - math::min(length, tile)
+    indices = tensor::cast(tensor::arange(0, padded), "f64")
+    return tensor::cast(tensor::clamp(indices, 0, length - 1), "i64")
+}
+
+fn upscale_tile(state, index, pixels, geometry, predict, vae, rng, sigmas, window) {
+    cols = geometry.cols
+    row = math::floor(index / cols)
+    col = index - row * cols
+    side = geometry.side
+    left = math::min(col * geometry.stride, geometry.width - side)
+    top = math::min(row * geometry.stride, geometry.height - side)
+    tile = tensor::crop(pixels, axes = [0, 1], start = [left, top], size = [side, side])
+    enlarged = tensor::clamp(tensor::interpolate(tile, [1024, 1024], mode = "bicubic"), 0, 1)
+    encoded = vae_encode(vae, enlarged, rng = rng, posterior = "mode")
+    # ImageSR uses the FLUX VAE scale without its latent shift.
+    latent = tensor::mul(encoded, 0.3611)
+    restored = sample(latent, sigmas, predict = predict, method = "euler", rng = rng)
+    decoded = vae_decode(vae, tensor::div(restored, 0.3611), dtype = "f32")
+
+    wx = boundary_window(window, col, cols)
+    wy = boundary_window(window, row, geometry.rows)
+    weight = tensor::mul(wx, tensor::reshape(wy, [1, 1024]))
+    x = left * geometry.factor
+    y = top * geometry.factor
+    pad = [x, geometry.width * geometry.factor - x - 1024, y, geometry.height * geometry.factor - y - 1024]
+    return {
+        pixels = tensor::add(state.pixels, tensor::pad(tensor::mul(decoded, weight), pad)),
+        weights = tensor::add(state.weights, tensor::pad(weight, pad))
+    }
+}
+
+fn main() {
+    dit = load_dit(dit_path, flash_attn_mode = "on")
+    vae = load_vae(vae_path, family = "flux")
+    factor = if upscale_4x { 4 } else { 2 }
+    timestep = if upscale_4x { 0.244 } else { 0.15 }
+    input = image::to_f32(image::load(input_path), channels = 3)
+    shape = tensor::shape(input)
+    side = math::floor(1024 / factor)
+    stride = math::floor(3 * side / 4)
+    padded_x = tensor::index_select(input, axis = 0, indices = pad_indices(shape[0], side))
+    pixels = tensor::index_select(padded_x, axis = 1, indices = pad_indices(shape[1], side))
+    padded = tensor::shape(pixels)
+    width = padded[0]
+    height = padded[1]
+    cols = 1 + math::ceil_div(width - side, stride)
+    rows = 1 + math::ceil_div(height - side, stride)
+    geometry = {width = width, height = height, cols = cols, rows = rows, side = side, stride = stride, factor = factor}
+    initial = {pixels = tensor::zeros([width * factor, height * factor, 3, 1]), weights = tensor::zeros([width * factor, height * factor])}
+    tiles = tensor::to_list(tensor::arange(0, cols * rows))
+    sum = fold(tiles, initial, process = upscale_tile, pixels = pixels, geometry = geometry, predict = predictor(dit, {}),
+               vae = vae, rng = make_rng("cuda", seed = 42), sigmas = tensor::vector([timestep, 0.0]), window = hann_window())
+    cropped = tensor::crop(tensor::div(sum.pixels, sum.weights), axes = [0, 1], start = [0, 0], size = [shape[0] * factor, shape[1] * factor])
+    output = image::to_u8(cropped)
+    image::save(output_path, output)
+    return output
+}

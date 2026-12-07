@@ -259,14 +259,21 @@ namespace sd::dgl {
         registry["image::to_u8"] = make_operation(
             {required("pixels", Kind::Tensor)}, {Kind::Tensor}, execute_image_to_u8);
         registry["image::load"] = make_operation(
-            {required("path", Kind::String)}, {Kind::Tensor}, execute_load_image);
+            {required("path", Kind::String), integer("channels", 0, 4, 0), optional("strict_channels", Kind::Boolean, false)},
+            {Kind::Tensor}, execute_load_image);
+        registry["image::decode"] = make_operation(
+            {required("data", Kind::Bytes), integer("channels", 0, 4, 0), optional("strict_channels", Kind::Boolean, false)},
+            {Kind::Tensor}, execute_decode_image);
         registry["image::load_dir"] = make_operation(
             {required("path", Kind::String), integer("max_images", 0, 100000, 0)},
             {Kind::List, Kind::Tensor}, execute_load_images);
         registry["image::save"] = make_operation(
-            {required("path", Kind::String), required("image", Kind::Tensor)}, {Kind::Void}, execute_save_image);
+            {required("path", Kind::String), required("image", Kind::Tensor), integer("quality", 1, 100, 90), optional("metadata", Kind::String)},
+            {Kind::Void}, execute_save_image);
         registry["image::encode"] = make_operation(
-            {required("image", Kind::Tensor), choice("format", {"png"}, "png")}, media_signature(), execute_encode_image);
+            {required("image", Kind::Tensor), choice("format", {"png", "jpeg", "webp"}, "png"), integer("quality", 1, 100, 90),
+             optional("metadata", Kind::String)},
+            media_signature(), execute_encode_image);
         registry["image::canny"] = make_operation(
             {
                 required("image", Kind::Tensor),
@@ -294,7 +301,9 @@ namespace sd::dgl {
 
     static void register_video_operations(Registry& registry) {
         registry["video::encode"] = make_operation(
-            {required("video", Kind::Dict), optional("audio", Kind::Dict), choice("format", {"webm", "avi"}, "webm")},
+            {required("video", Kind::Dict), optional("audio", Kind::Dict), choice("format", {"webm", "avi", "webp", "mp4"}, "webm"),
+             optional("trim_audio", Kind::Boolean, false), choice("codec", {"auto", "mjpeg", "rgb", "vp9"}, "auto"),
+             integer("quality", 1, 100, 90), choice("audio_format", {"f32", "pcm16"}, "pcm16"), optional("metadata", Kind::String)},
             media_signature(), execute_encode_video);
         registry["video::load"] = make_operation(
             {
@@ -306,15 +315,20 @@ namespace sd::dgl {
             },
             {{Kind::Dict}, {{"video", video_signature()}, {"audio", audio_signature()}}},
             execute_load_video);
+        registry["video::decode"] = make_operation(
+            {required("data", Kind::Bytes), integer("max_frames", 0, 100000, 0), integer("fps_num", 0, 1000000, 0),
+             integer("fps_den", 1, 1000000, 1), optional("audio", Kind::Boolean, true)},
+            {{Kind::Dict}, {{"video", video_signature()}, {"audio", audio_signature()}}}, execute_decode_video);
         registry["video::save"] = make_operation(
             {
                 required("path", Kind::String),
                 required("video", Kind::Dict),
                 optional("audio", Kind::Dict),
                 optional("trim_audio", Kind::Boolean, false),
-                choice("codec", {"auto", "mjpeg", "rgb"}, "auto"),
-                integer("quality", 1, 90, 90),
+                choice("codec", {"auto", "mjpeg", "rgb", "vp9"}, "auto"),
+                integer("quality", 1, 100, 90),
                 choice("audio_format", {"f32", "pcm16"}, "f32"),
+                optional("metadata", Kind::String),
             },
             {Kind::Void},
             execute_save_video);
@@ -327,6 +341,11 @@ namespace sd::dgl {
     }
 
     static void register_audio_operations(Registry& registry) {
+        registry["audio::decode"] = make_operation(
+            {required("data", Kind::Bytes)}, audio_signature(), execute_decode_audio);
+        registry["audio::encode"] = make_operation(
+            {required("audio", Kind::Dict), choice("format", {"wav", "flac", "mp3", "m4a"}, "wav"), choice("pcm", {"f32", "pcm16"}, "f32")},
+            media_signature(), execute_encode_audio);
         registry["audio::load"] = make_operation(
             {
                 required("path", Kind::String),
@@ -742,6 +761,13 @@ namespace sd::dgl {
     }
 
     void register_builtin_operations(Registry& registry) {
+        registry["media::supported_formats"] = make_operation(
+            {}, {{Kind::Dict}, {{"image", {Kind::List, Kind::String}}, {"video", {Kind::List, Kind::String}}, {"audio", {Kind::List, Kind::String}}}},
+            execute_media_supported_formats);
+        registry["media::read_metadata"] = make_operation(
+            {required("path", Kind::String), choice("format", {"text", "json"}, "text"), optional("raw", Kind::Boolean, false),
+             optional("brief", Kind::Boolean, false), optional("structural", Kind::Boolean, false)},
+            {Kind::String}, execute_read_metadata);
         registry["media::save"] = make_operation(
             {required("path", Kind::String), required("media", Kind::Dict)}, {Kind::Void}, execute_save_media);
         register_value_operations(registry);

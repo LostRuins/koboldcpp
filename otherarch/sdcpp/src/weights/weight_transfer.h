@@ -1,18 +1,22 @@
 #ifndef __SD_WEIGHTS_WEIGHT_TRANSFER_H__
 #define __SD_WEIGHTS_WEIGHT_TRANSFER_H__
 
+#include <array>
 #include <map>
+#include <memory>
 #include <set>
 #include <vector>
 
 #include "ggml-backend.h"
 
 namespace sd::weights {
+    using TransferEvent = std::shared_ptr<ggml_backend_event>;
+
     // Uploads that run on a compute device's transfer queue while it computes.
     struct PendingTransfer {
-        ggml_backend_t queue       = nullptr;
-        ggml_backend_event_t event = nullptr;
-        bool submitted             = false;
+        ggml_backend_t queue = nullptr;
+        TransferEvent event;
+        bool submitted = false;
     };
 
     // Asynchronous weight uploads. The residency layer chooses the copies and owns their buffers;
@@ -33,6 +37,7 @@ namespace sd::weights {
 
         // The transfer queue of a compute device; null when the device has none.
         ggml_backend_t queue_for(ggml_backend_t compute_backend);
+        static bool needs_vulkan_staging(const ggml_tensor& source, ggml_backend_buffer_type_t host_type);
         // Queues the copies on pending.queue and records their completion.
         void submit(PendingTransfer& pending, const std::vector<Copy>& copies);
         // Waits for submitted copies; pending can be reused afterwards.
@@ -40,8 +45,18 @@ namespace sd::weights {
         void release();
 
     private:
+        struct VulkanStaging {
+            ggml_backend_buffer_t buffer = nullptr;
+            std::array<TransferEvent, 2> events;
+            size_t slot_size = 0;
+            size_t next_slot = 0;
+        };
+
         std::map<ggml_backend_t, ggml_backend_t> queues_;
         std::set<ggml_backend_t> failed_;
+        std::map<ggml_backend_dev_t, VulkanStaging> vulkan_staging_;
+
+        bool submit_vulkan_staged(PendingTransfer& pending, const std::vector<Copy>& copies);
     };
 }
 

@@ -148,7 +148,12 @@ See [backend selection](./backend.md) for full syntax.
 
 `--offload-to-cpu` keeps the source parameters in system RAM and creates compute-side GPU replicas on demand. Unpinned replicas remain resident for reuse, but automatic graph-cut execution evicts them from the last segment backward when the next weight or compute allocation needs space. Disk-backed parameters follow the same policy without retaining a RAM source copy.
 
-On Vulkan, CPU-offloaded weights use pageable system RAM, leaving the driver's host buffer capacity available for transfers.
+On AMD Vulkan devices, CPU-offloaded weights use pageable system RAM. Other
+Vulkan devices try to store offloaded weight blocks in `Vulkan_Host` and fall
+back to pageable RAM if pinned memory is unavailable. Prefetch submits a batch
+directly before compute when all its sources can upload without host staging.
+For batches with pageable weights, it submits after compute is queued and uses
+two reusable host staging slots of up to 64 MiB each per device when available.
 
 When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute, and the next parameter-bearing segment is prefetched when the device supports asynchronous transfer. No opt-in streaming flag is required.
 

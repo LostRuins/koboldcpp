@@ -67,32 +67,6 @@ SD_API const char* sd_get_last_error(void);
 // Returns NULL on failure; see sd_get_last_error().
 SD_API const char* sd_get_generation_metadata(const char* source);
 
-typedef enum {
-    SD_METADATA_READ_JSON       = 1u << 0,
-    SD_METADATA_READ_RAW        = 1u << 1,
-    SD_METADATA_READ_BRIEF      = 1u << 2,
-    SD_METADATA_READ_STRUCTURAL = 1u << 3,
-} sd_metadata_read_flags_t;
-
-// Reads container metadata without loading a model. Flags may be ORed together;
-// zero selects the default text report. Returns NULL on failure.
-// Borrowed until the next call to this function on the same thread.
-SD_API const char* sd_read_metadata(const char* path, uint32_t flags);
-
-typedef enum {
-    SD_METADATA_PNG,
-    SD_METADATA_JPEG,
-    SD_METADATA_XMP,
-    SD_METADATA_AVI,
-} sd_metadata_format_t;
-
-// Builds PNG iTXt chunks, JPEG COM segments, UTF-8 XMP or an AVI INFO chunk.
-// PNG/JPEG/XMP contain the DGL source and inferred infotext; AVI stores source.
-// Does not write files. Borrowed bytes remain valid until the next call to this
-// function on the same thread. Empty source succeeds with NULL, 0.
-// Output pointers are required and cleared on failure.
-SD_API sd_status_t sd_get_metadata_chunk(const char* source, sd_metadata_format_t format, const void** data_out, size_t* size_out);
-
 // File access for generation and DGL contexts
 
 typedef enum {
@@ -133,6 +107,9 @@ SD_API sd_tensor_t* sd_tensor_create(
     const int64_t* shape,
     const void* data,
     size_t data_size);
+
+// Creates an immutable tensor by copying consecutive equal-sized chunks.
+SD_API sd_tensor_t* sd_tensor_create_from_chunks(sd_tensor_type_t type, size_t rank, const int64_t* shape, const void* const* chunks, size_t chunk_count, size_t chunk_bytes);
 
 // retain returns the same immutable handle with one additional ownership reference.
 SD_API sd_tensor_t* sd_tensor_retain(const sd_tensor_t* tensor);
@@ -396,23 +373,38 @@ SD_API sd_status_t sd_dgl_ctx_set_preview_callback(
     bool noisy,
     void* userdata);
 
+typedef enum {
+    SD_DGL_INPUT_TENSOR,
+    SD_DGL_INPUT_BYTES,
+    SD_DGL_INPUT_STRING,
+} sd_dgl_input_kind_t;
+
 typedef struct {
     const char* name;
-    const sd_tensor_t* tensor;
-} sd_dgl_tensor_input_t;
+    sd_dgl_input_kind_t kind;
+    union {
+        const sd_tensor_t* tensor;
+        struct {
+            const void* data;
+            size_t size;
+        } bytes;
+        const char* string;
+    } value;
+} sd_dgl_input_t;
 
 // Checks syntax and types without creating a context or loading models.
 // Set allow_tensor_inputs to accept named tensor parameters in fn main(name, ...).
 SD_API sd_status_t sd_dgl_check(const char* source, bool allow_tensor_inputs);
 
 // Compiles source once per call, binds inputs and executes in the required context.
-// Supply every declared tensor parameter exactly once, or NULL, 0 for no inputs.
-// The run retains tensors as needed; result tensors can share their storage.
+// Supply every main parameter exactly once, or NULL, 0 for no inputs.
+// The run retains tensors and copies strings and byte inputs. Strings are
+// NUL-terminated. Byte inputs can contain NUL.
 // On failure, *result_out is NULL. Compare the return value with SD_STATUS_OK.
 SD_API sd_status_t sd_dgl_run(
     sd_dgl_ctx_t* ctx,
     const char* source,
-    const sd_dgl_tensor_input_t* inputs,
+    const sd_dgl_input_t* inputs,
     size_t input_count,
     sd_dgl_result_t** result_out);
 // Thread-safe. Requests cooperative cancellation of the current run only,

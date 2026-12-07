@@ -152,6 +152,112 @@ bool sd_ggml_rope_describe(const ggml_tensor* node) {
            std::memcmp(output.ne, node->ne, sizeof(output.ne)) == 0;
 }
 
+static bool vae_pad_3d_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 1 || !attributes || !inputs[0] || inputs[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[0]))
+        return false;
+    SDVAEPad3DParams pad;
+    std::memcpy(&pad, attributes, sizeof(pad));
+    const auto* x = inputs[0];
+    for (auto p : {pad.left, pad.right, pad.top, pad.bottom}) {
+        if (p < 0 || p > 1)
+            return false;
+    }
+    if (pad.front < 0 || x->ne[0] <= std::max(pad.left, pad.right) || x->ne[1] <= std::max(pad.top, pad.bottom) ||
+        x->ne[2] <= 0 || x->ne[3] <= 0)
+        return false;
+    *out = {GGML_TYPE_F32, {x->ne[0] + pad.left + pad.right, x->ne[1] + pad.top + pad.bottom, x->ne[2] + pad.front, x->ne[3]}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_vae_pad_3d_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.vae_pad_3d.v1", sizeof(SDVAEPad3DParams), vae_pad_3d_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_vae_pad_3d_describe(const ggml_tensor* node, SDVAEPad3DParams* params) {
+    if (ggml_ext_op_get(node) != sd_ggml_vae_pad_3d_op() || !ggml_is_contiguous(node) || node->src[1])
+        return false;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    ggml_ext_tensor_desc out;
+    if (!vae_pad_3d_infer(node->src, 1, attributes, &out) || node->type != out.type || std::memcmp(out.ne, node->ne, sizeof(out.ne)) != 0)
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+static bool vae_frame_norm_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 3 || !attributes)
+        return false;
+    for (int i = 0; i < count; ++i) {
+        if (!inputs[i] || inputs[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[i]))
+            return false;
+    }
+    SDVAEFrameNormParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    const auto* x          = inputs[0];
+    const int64_t channels = inputs[1]->ne[0];
+    if (params.groups <= 0 || !(params.eps > 0.f) || channels <= 0 || channels % params.groups != 0 ||
+        ggml_nelements(inputs[1]) != channels || inputs[2]->ne[0] != channels || ggml_nelements(inputs[2]) != channels ||
+        ggml_nelements(x) == 0 || x->ne[3] % channels != 0)
+        return false;
+    *out = {x->type, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_vae_frame_norm_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.vae_frame_norm.v1", sizeof(SDVAEFrameNormParams), vae_frame_norm_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormParams* params) {
+    if (ggml_ext_op_get(node) != sd_ggml_vae_frame_norm_op() || !ggml_is_contiguous(node) || node->src[3])
+        return false;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    ggml_ext_tensor_desc out;
+    if (!vae_frame_norm_infer(node->src, 3, attributes, &out) || node->type != out.type || !ggml_are_same_shape(node, node->src[0]))
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+static bool swiglu_bias_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 2)
+        return false;
+    const auto* x    = inputs[0];
+    const auto* bias = inputs[1];
+    if (!x || !bias || x->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+        !ggml_is_contiguous(bias) || x->ne[0] % 2 != 0 || bias->ne[0] != x->ne[0] || ggml_nelements(bias) != x->ne[0])
+        return false;
+    *out = {GGML_TYPE_F32, {x->ne[0] / 2, x->ne[1], x->ne[2], x->ne[3]}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_swiglu_bias_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.swiglu_bias.v1", 0, swiglu_bias_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node) {
+    ggml_ext_tensor_desc out;
+    return ggml_ext_op_get(node) == sd_ggml_swiglu_bias_op() && !node->src[2] && ggml_is_contiguous(node) &&
+           swiglu_bias_infer(node->src, 2, nullptr, &out) && node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
+}
+
 bool sd_ggml_valid_convrot_group(int group) {
     return group == 1 || group == 4 || group == 16 || group == 64 || group == 256;
 }

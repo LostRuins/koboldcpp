@@ -50,7 +50,7 @@ namespace sd {
         ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr);
         std::vector<DeviceMemoryRequest> memory_requests(const std::vector<BackendBufferSize>& sizes, size_t pending_cache_bytes) const;
         bool fits(const std::vector<DeviceMemoryRequest>& requests, const std::vector<ggml_tensor*>& params, DeviceMemoryCheck check) const;
-        bool execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& on_before_compute);
+        bool execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights);
         bool execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
         bool is_multi_device() const { return !session_.extra_backends_.empty(); }
         size_t retained_runtime_buffer_bytes(ggml_backend_t backend) const { return session_.resident_bytes(backend); }
@@ -460,7 +460,7 @@ namespace sd {
         return true;
     }
 
-    bool GraphExecution::execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& on_before_compute) {
+    bool GraphExecution::execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights) {
         if (sd_backend_is_cpu(session_.backend_)) {
             sd_backend_cpu_set_n_threads(session_.backend_, n_threads);
         }
@@ -470,27 +470,36 @@ namespace sd {
         auto scheduler = session_.workspace_.scheduler();
         GGML_ASSERT(scheduler != nullptr);
         ggml_backend_sched_set_eval_callback(scheduler, sd_get_backend_eval_callback(), sd_get_backend_eval_callback_data());
+        // Vulkan's pageable uploads fill host staging buffers on this thread.
+        const bool defer_prefetch = weights.submit_after_compute();
 #ifndef SD_USE_UPSTREAM_GGML
         struct BeforeComputeCallback {
             ggml_backend_t backend;
-            const std::function<void()>& callback;
+            SegmentWeightPipeline& weights;
             bool invoked = false;
-        } before_compute{session_.backend_, on_before_compute};
-        ggml_backend_sched_set_compute_callback(
-            scheduler, [](ggml_backend_t backend, void* data) {
-                auto& hook = *static_cast<BeforeComputeCallback*>(data);
-                if (backend == hook.backend && !hook.invoked) {
-                    hook.invoked = true;
-                    hook.callback();
-                }
-            },
-            &before_compute);
-        const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
-        ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
+        } before_compute{session_.backend_, weights};
+        if (!defer_prefetch) {
+            ggml_backend_sched_set_compute_callback(
+                scheduler, [](ggml_backend_t backend, void* data) {
+                    auto& hook = *static_cast<BeforeComputeCallback*>(data);
+                    if (backend == hook.backend && !hook.invoked) {
+                        hook.invoked = true;
+                        hook.weights.submit_next();
+                    }
+                },
+                &before_compute);
+        }
 #else
-        on_before_compute();
-        const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
+        if (!defer_prefetch)
+            weights.submit_next();
 #endif
+        const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
+#ifndef SD_USE_UPSTREAM_GGML
+        if (!defer_prefetch)
+            ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
+#endif
+        if (defer_prefetch && status == GGML_STATUS_SUCCESS)
+            weights.submit_next();
         session_.workspace_.synchronize();
         if (status != GGML_STATUS_SUCCESS) {
             last_compute_status_ = status;
@@ -746,7 +755,7 @@ namespace sd {
             }
             LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
                       index + 1, plan.segments.size(), segment.group_name.c_str());
-            if (!execute_segment(segment_graph, n_threads, [&]() { weights.submit_next(); })) {
+            if (!execute_segment(segment_graph, n_threads, weights)) {
                 return fail_segment("execution");
             }
             auto cache_status = session_.cache_.capture(segment_graph);

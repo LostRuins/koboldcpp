@@ -98,16 +98,17 @@ static inline SDTensorPtr frames_tensor(const SDImage* frames, size_t count) {
         LOG_ERROR("invalid video frame storage size");
         return {};
     }
-    std::vector<uint8_t> pixels(frame_bytes * count);
+    std::vector<const void*> pixels;
+    pixels.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         if (!frames[i].data || frames[i].width != first.width || frames[i].height != first.height || frames[i].channel != first.channel) {
             LOG_ERROR("video frames must have matching dimensions and channels");
             return {};
         }
-        memcpy(pixels.data() + i * frame_bytes, frames[i].data, frame_bytes);
+        pixels.push_back(frames[i].data);
     }
     const int64_t shape[] = {first.channel, first.width, first.height, static_cast<int64_t>(count)};
-    return SDTensorPtr(sd_tensor_create(SD_TENSOR_U8, 4, shape, pixels.data(), pixels.size()));
+    return SDTensorPtr(sd_tensor_create_from_chunks(SD_TENSOR_U8, 4, shape, pixels.data(), pixels.size(), frame_bytes));
 }
 
 static inline SDAudio* retain_result_audio(const sd_result_t* result) {
@@ -481,6 +482,7 @@ class SDImageVec {
 private:
     std::vector<SDImage> images_;
     std::vector<std::string> generation_infos_;
+    SDResultPtr video_result_;
 
 public:
     SDImageVec() = default;
@@ -489,7 +491,7 @@ public:
     SDImageVec& operator=(const SDImageVec&) = delete;
 
     SDImageVec(SDImageVec&& other) noexcept
-        : images_(std::move(other.images_)), generation_infos_(std::move(other.generation_infos_)) {
+        : images_(std::move(other.images_)), generation_infos_(std::move(other.generation_infos_)), video_result_(std::move(other.video_result_)) {
     }
 
     SDImageVec& operator=(SDImageVec&& other) noexcept {
@@ -497,6 +499,7 @@ public:
             clear();
             images_           = std::move(other.images_);
             generation_infos_ = std::move(other.generation_infos_);
+            video_result_     = std::move(other.video_result_);
         }
         return *this;
     }
@@ -543,7 +546,29 @@ public:
     }
 
     void adopt_video(sd_result_t* result) {
-        adopt(result);
+        if (!result) {
+            clear();
+            return;
+        }
+        clear();
+        video_result_.reset(result);
+        const size_t count = sd_result_get_image_count(result);
+        images_.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+            images_.push_back(take_result_image(result, i));
+        const auto* source = count ? sd_result_get_generation_info(result, 0) : nullptr;
+        generation_infos_.resize(count, source ? source : "");
+    }
+
+    const sd_tensor_t* video_frames() const {
+        if (!video_result_)
+            return nullptr;
+        const auto* video = sd_result_get_video(video_result_.get());
+        return video ? video->data : nullptr;
+    }
+
+    void release_video_result() {
+        video_result_.reset();
     }
 
     void adopt(SDImage* images, int count) {
@@ -607,6 +632,7 @@ public:
         }
         images_.clear();
         generation_infos_.clear();
+        video_result_.reset();
     }
 };
 

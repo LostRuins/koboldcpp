@@ -31,7 +31,7 @@ namespace sd::backend_fit {
     std::string physical_device_key(ggml_backend_dev_t device);
 
     // Weight and compute budget of each physical GPU after --max-vram and reclaimable weights.
-    // A card exposed by several backends is listed once, under its first device.
+    // A card exposed by several backends is listed once, preferring CUDA when available.
     std::vector<DeviceBudget> gpu_device_budgets(const sd::ggml_graph_cut::MaxVramAssignment& budgets, const AvailableVRAM& available_vram = {});
 
     bool prepare_vae_decode_retry_tiling(sd::TilingConfig& tiling_params,

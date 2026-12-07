@@ -1,4 +1,4 @@
-#include "api/api.h"
+#include "api/metadata.h"
 
 #include <algorithm>
 #include <cctype>
@@ -13,6 +13,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1432,29 +1433,20 @@ namespace sd::metadata_reader {
 
 }  // namespace sd::metadata_reader
 
-static thread_local std::string metadata_report_text;
-
-const char* sd_read_metadata(const char* path, uint32_t flags) {
-    const char* result = nullptr;
-    sd::api::call([&] {
-        constexpr uint32_t allowed = SD_METADATA_READ_JSON | SD_METADATA_READ_RAW | SD_METADATA_READ_BRIEF | SD_METADATA_READ_STRUCTURAL;
-        if (!path || (flags & ~allowed))
-            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "path is required and metadata flags must be recognized");
+namespace sd::metadata {
+    std::string read_report(const std::string& path, const ReportOptions& options) {
         json report;
         std::string error;
-        if (!sd::metadata_reader::build_metadata_report(path, flags & SD_METADATA_READ_RAW, report, error))
-            return sd::api::error(SD_STATUS_LOAD_FAILED, nullptr, error.c_str());
-        auto visible_report = sd::metadata_reader::filter_visible_entries(report, flags & SD_METADATA_READ_STRUCTURAL);
+        if (!metadata_reader::build_metadata_report(path, options.raw, report, error))
+            throw std::runtime_error(error);
+        auto visible_report = metadata_reader::filter_visible_entries(report, options.structural);
         std::ostringstream output;
-        if (flags & SD_METADATA_READ_JSON) {
+        if (options.json) {
             visible_report["file"] = path;
             output << visible_report.dump(2, ' ', false, json::error_handler_t::replace) << "\n";
         } else {
-            sd::metadata_reader::print_text_report(path, visible_report, flags & SD_METADATA_READ_STRUCTURAL, flags & SD_METADATA_READ_BRIEF, output);
+            metadata_reader::print_text_report(path, visible_report, options.structural, options.brief, output);
         }
-        metadata_report_text = output.str();
-        result               = metadata_report_text.c_str();
-        return SD_STATUS_OK;
-    });
-    return result;
+        return output.str();
+    }
 }

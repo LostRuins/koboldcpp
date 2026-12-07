@@ -713,7 +713,7 @@ namespace sd::dgl {
         return counts;
     }
 
-    Graph compile(const std::string& source, const Registry& registry, bool host_inputs) {
+    Graph compile(const std::string& source, const Registry& registry, bool host_inputs, const HostInputKinds* input_kinds) {
         Graph graph;
         graph.source = source;
         graph.syntax = parse_syntax(source, host_inputs);
@@ -723,8 +723,22 @@ namespace sd::dgl {
         }
         Checker checker(graph, registry);
         Types parameters;
-        for (const auto& name : graph.syntax.entry.parameters)
-            parameters.emplace(name, Checked{{Kind::Tensor}});
+        for (const auto& name : graph.syntax.entry.parameters) {
+            auto kind = Kind::Tensor;
+            if (input_kinds) {
+                const auto input = input_kinds->find(name);
+                if (input == input_kinds->end())
+                    throw std::runtime_error("missing input '" + name + "'");
+                kind = input->second;
+            }
+            parameters.emplace(name, Checked{{kind}});
+        }
+        if (input_kinds && input_kinds->size() != parameters.size()) {
+            for (const auto& input : *input_kinds) {
+                if (!parameters.count(input.first))
+                    throw std::runtime_error("unknown input '" + input.first + "'");
+            }
+        }
         checker.body(graph.syntax.entry.body, std::move(parameters));
         graph.references.emplace("main", reference_counts(graph.syntax.entry, graph));
         for (const auto& [name, function] : graph.syntax.functions)

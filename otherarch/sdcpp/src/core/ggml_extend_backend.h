@@ -91,6 +91,8 @@ private:
 };
 
 bool sd_backend_is(ggml_backend_t backend, const std::string& name);
+bool sd_backend_is_amd_vulkan(ggml_backend_dev_t device);
+ggml_backend_buffer_type_t sd_backend_dev_host_buffer_type(ggml_backend_dev_t device);
 bool sd_backend_is_cpu(ggml_backend_t backend);
 bool sd_backend_is_cuda_family(ggml_backend_t backend);
 bool sd_backend_supports_cuda_mma(ggml_backend_t backend);

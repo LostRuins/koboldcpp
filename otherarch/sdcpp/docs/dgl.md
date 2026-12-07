@@ -7,7 +7,7 @@ Applications can generate a complete script from request settings.
 
 - **Getting started** · [Build and run](#build-and-run) · [Model examples](dgl/README.md)
 - **Writing scripts** · [Language syntax](#dgl-syntax) · [Tensor operations and indexing](#tensor-functions) · [Built-in catalog](dgl-builtins.md)
-- **Generation** · [Models and sampling](#independent-generation-components) · [Media I/O](#image-and-video-files) · [Regions and masks](#regions-and-masks) · [Worked examples](#advanced-component-programs)
+- **Generation** · [Models and sampling](#independent-generation-components) · [Media I/O](#media-input-and-output) · [Regions and masks](#regions-and-masks) · [Worked examples](#advanced-component-programs)
 - **Embedding DGL** · [C API](#c-api) · [Architecture](development/dgl.md)
 
 ## Build and run
@@ -1083,21 +1083,23 @@ Use `vae_decode(..., dtype = "f32")` to postprocess normalized float pixels in
 `[width, height, channels, batch]` or `[width, height, time, channels, batch]`
 layout. The default `"u8"` returns packed pixels.
 
-## Image and video files
+## Media input and output
 
-Media I/O uses `image::load` / `image::save`, `video::load` / `video::save`
-and `audio::load` / `audio::save`. The former global names and the aliases
-`read_image`, `read_video`, `read_audio` and `save` have been removed.
-Model loading, inference and latent operations keep their current names.
-`image::to_f32` and `image::to_u8` convert pixel representations for both images
-and video frames; ordinary tensor dtype changes use `tensor::cast`.
+DGL, the CLI and the server share the library's media codecs. Use `load` for
+files and `decode` for a `bytes` value. Use `save` to write a file or `encode`
+to return encoded bytes. Each operation is under the `image`, `audio` or `video`
+namespace. The image pixel conversions also work on video frames. Use
+`tensor::cast` for ordinary tensor dtype changes.
 
 ### Image files
 
-`image::load(path)` decodes PNG, JPEG, BMP and other formats supported by
-stb_image into a U8 tensor shaped `[channels, width, height]`. Grayscale with
-alpha is decoded as RGBA. `image::save(path, pixels)` writes a U8 pixel tensor
-to PNG and returns no value. A write failure interrupts execution.
+`image::load(path)` and `image::decode(data)` return a U8 tensor shaped
+`[channels, width, height]`. They read PNG, JPEG, BMP and other formats
+supported by stb_image. Builds with `SD_WEBP=ON` also read WebP images.
+Grayscale with alpha is decoded as RGBA. Set `channels` to 1, 3 or 4 to
+request an output layout. `strict_channels=true` rejects a source with fewer
+channels than explicitly requested. `image::save(path, image)` selects PNG,
+JPEG or WebP from the filename extension.
 
 ```dgl
 # version: 0.0.0
@@ -1143,44 +1145,47 @@ Both functions return tensors; they introduce no separate image value type.
 
 ### Encoded media and bytes
 
-`image::encode(image, format="png")` encodes a U8 pixel tensor in memory.
-`video::encode(video, audio?, format="webm")` encodes a complete video using
-the video dict's `fps_num` / `fps_den`. An optional audio dict is supported
-with `format="avi"`. Both return an ordinary `{data: bytes, mime_type: string}` dict.
-
-`bytes` is an immutable binary value, including embedded zero bytes. Assignments,
-arguments and return values share its buffer. It is distinct from strings and
-U8 tensors and is not converted to a flat tensor result.
+`image::encode`, `audio::encode` and `video::encode` return a dict with
+`data` (immutable bytes, including embedded zero bytes) and `mime_type`.
+The corresponding `decode` functions accept `data` directly. The
+`media::supported_formats()` result lists output formats for images, video and audio.
+The external formats in that list require the selected FFmpeg build to provide
+the requested encoder.
 
 ```dgl
-cover = image::encode(pixels)
-clip = video::encode(video)
-media::save("output/cover.png", cover)
-media::save("output/clip.webm", clip)
-return {cover = cover, clip = clip, latent = latent}
+clip = video::encode(video, audio=sound, format="mp4")
+media::save("output/clip.mp4", clip)
+return clip
 ```
 
-`media::save(path, media)` writes these exact bytes, with no re-encoding or
-metadata changes. It checks file-write permission and the extension against the
-MIME type. Omit the save calls for in-memory results only. The server's DGL
-editor displays returned media and ordinary tensor metadata in the job result.
+`media::save` writes the encoded bytes after checking the file-write policy
+and the extension against the MIME type. Image and video output embeds the
+current program when the context's `embed_metadata` option is enabled. Supply
+`metadata` explicitly when encoding output from another DGL run.
 
-| Encoding | MIME type | Requirements |
-| --- | --- | --- |
-| PNG | `image/png` | Built in |
-| VP8 WebM | `video/webm` | `SD_WEBM=ON`; uses independent VP8 frames |
-| MJPEG + PCM16 AVI | `video/x-msvideo` | `format="avi"`; offered as a download in the editor |
+`media::read_metadata(path, format="text", raw=false, brief=false, structural=false)`
+returns a text report or a JSON string when `format="json"`. It follows the
+context's file read policy and works without a model. See
+[generation metadata](guides/generation_metadata.md) for file metadata and
+WebUI infotext.
 
-Unavailable encoders fail explicitly. WebM encoding rejects nonempty audio;
-use `video::encode(video, audio=sound, format="avi")` for a PCM16 soundtrack.
-Audio is never silently dropped. See [build options](build.md#webp-and-webm-support).
-`video::load` still supports only PCM16 WebM audio: pass `audio=false` to read
-frames from files with unsupported audio codecs.
+### FFmpeg fallback
 
-Encoding embeds the current program when the context's `embed_metadata` option
-is enabled. `media::save` preserves that decision. The existing `image::save`
-and `video::save` functions remain available for direct file output; AVI file
-saving continues to stream its packets instead of buffering the entire file.
+Audio and video use the built-in codecs first. For unsupported media they
+try an external FFmpeg executable. Set `SD_FFMPEG_PATH` to a specific
+executable or leave it unset to search `PATH`. An unusable explicit path
+produces a configuration error. If no default executable is available, the
+original unsupported-format error is returned.
+
+FFmpeg reads local files directly when no file access callback is configured.
+Seekable MP4, MOV and M4A inputs supplied as bytes or through a file access
+callback use a file in a private temporary directory. The library removes it
+after the conversion, including on failure or cancellation. Other inputs and
+in-memory output use pipes. MP4 written to memory uses fragmented MP4. When
+file access permits a direct write, `video::save` stages the ordinary MP4 beside
+its destination and publishes it after FFmpeg succeeds.
+With a file access callback, the library checks the final path and writes the
+fragmented output itself.
 
 ### Reading video
 
@@ -1188,19 +1193,23 @@ Video frames use U8 tensors shaped `[3,width,height,frame_count]`, with
 interleaved RGB channels. Media I/O groups frames and timing in a normal video
 dict, and samples and sample rate in a normal audio dict. Computation operates
 on the tensors inside these dicts.
-`video::load` detects local files by their contents:
+`video::load` detects local files by their contents. `video::decode(data)`
+accepts bytes and uses the same frame-rate, frame-limit and audio options.
+Built-in input support includes the following.
 
 | Input | Supported data | Build option |
 | --- | --- | --- |
 | AVI | 24-bit RGB or MJPEG, PCM or IEEE float audio | Always available |
 | WebP | Static images or one cycle of animation; no audio | `SD_WEBP=ON` |
-| WebM | Independent VP8 keyframes and optional PCM16 audio, as written by this project's CLI | `SD_WEBM=ON` |
+| WebM | Independent VP8 keyframes, including legacy files with PCM16 audio | `SD_WEBM=ON` |
 
 WebP animation decoding handles partial frames, blending and disposal before
 returning full RGB canvases. Transparent pixels are composited onto black.
-WebM interframe VP8, VP9, laced packets and delayed audio are unsupported;
-unsupported audio reports an error suggesting `audio=false`. MP4 and segmented
-OpenDML AVI are unsupported. Paths support spaces and Unicode.
+The FFmpeg fallback can read formats such as H.264 MP4, VP9/Opus WebM and
+segmented OpenDML AVI. It normalizes video to a constant frame rate, using
+the rate requested by the script when present. Without FFmpeg, the built-in
+WebM path supports independent VP8 frames and the optional PCM16 track.
+Set `audio=false` to skip decoding the soundtrack.
 
 ```dgl
 # version: 0.0.0
@@ -1260,14 +1269,13 @@ applies when reading source video.
 
 ### Writing video
 
-`video::save(path, video, codec="auto", quality=90)` writes `.avi` only.
-The video dict requires `frames`, `fps_num` and `fps_den`. Both frame-rate
-integers must be in [1,1000000]; timing is explicit.
-Saving accepts already allocated frame tensors larger than the loading limit
-and encodes them one frame at a time. It sets the playback rate without
-resampling frames. Supply `audio` for a soundtrack. `trim_audio=true` truncates
-audio longer than the video duration;
-shorter audio is retained unchanged. The default is `false`.
+`video::save(path, video, codec="auto", quality=90)` selects AVI, WebM,
+animated WebP or MP4 from the path. `video::encode` takes the same options
+and selects the container with `format`. The video dict requires `frames`,
+`fps_num` and `fps_den`. Supply `audio` for formats that support a soundtrack.
+`trim_audio=true` truncates audio at the video duration and keeps shorter
+audio intact. The default is `false`.
+AVI file output streams frames directly to disk.
 
 ```dgl
 video = {frames = pixels, fps_num = 24, fps_den = 1}
@@ -1276,22 +1284,27 @@ processed = {frames = processed_frames, fps_num = input.video.fps_num, fps_den =
 video::save("upscaled.avi", processed, audio = input.audio)
 ```
 
-`codec="auto"` selects `mjpeg`; `quality` ranges from 1 to 90, with higher
-values preserving more detail. Use `codec="rgb"` for uncompressed, pixel-exact
-RGB output; it ignores `quality` and produces larger files. Both codecs support
-odd frame dimensions. Audio is saved as float32 by default;
-`audio_format="pcm16"` writes PCM16. AVI output is limited to less than 4 GiB.
-Saving has no return value and does not alter the supplied frames or audio.
-Return frame tensors, frame rate and audio explicitly when needed as graph
-results. Audio trimming applies only to the file. MJPEG decoding need not match
-the input pixels exactly.
+AVI defaults to MJPEG with `codec="auto"`. Set `codec="rgb"` for
+uncompressed RGB. Quality ranges from 1 to 100. AVI output supports odd
+dimensions and has a 4 GiB limit. For AVI, `audio_format` selects float32
+or PCM16. The built-in WebM encoder writes silent independent VP8 frames.
+WebM with audio uses FFmpeg and Opus. Select `codec="vp9"` to use the FFmpeg
+encoder for silent WebM as well.
+The FFmpeg MP4 encoder uses H.264/AAC and pads odd dimensions to even values.
+Animated WebP uses the built-in WebP encoder and supports video only.
+Frame boundaries are rounded to the nearest millisecond. Encoding fails if
+this leaves any frame with zero duration.
 
 ### Audio files
 
-`audio::load(path)` reads WAV with PCM8/16/24/32 or float32 samples.
-`audio::save(path, audio, format="f32")` writes WAV, with `pcm16` also available.
-`audio::load` and `audio_vae_decode` return a normal dict with `samples` (F32
-`[channels,samples]` tensor) and `sample_rate` (Hz). Construct the same dict to
+`audio::load(path)` and `audio::decode(data)` read PCM8/16/24/32 and
+float32/64 WAV, including WAVE_FORMAT_EXTENSIBLE PCM and float.
+With FFmpeg they also read formats such as MP3, FLAC and AAC.
+`audio::save(path, audio, format="f32")` writes WAV as float32 or `pcm16`.
+Select a `.flac`, `.mp3` or `.m4a` path to use FFmpeg. For an in-memory
+result, `audio::encode(audio, format="wav", pcm="f32")` supports the same
+containers. Decoding returns a dict with `samples` (F32 `[channels,samples]`)
+and `sample_rate` (Hz). Construct the same dict to
 save generated or processed samples. Rates range from 1,000 to 384,000 Hz,
 with 1..32 channels and a 256 MiB sample limit. Samples must be finite.
 
@@ -1562,6 +1575,13 @@ Each block has a `kind` of `image`, `video`, `audio` or `video_audio`.
 `image` and `video` require a `video` index into `ref_latents`; `audio` requires
 an `audio` index into `ref_audios`; `video_audio` requires both. Indices are
 zero-based nonnegative integers, and list order determines reference order.
+Set a block's optional `frame_index` to anchor it to a zero-based output frame.
+Blocks without this field precede the output timeline. Keep `frame_index`
+below the aligned output frame count; it is not validated. The
+[frame-indexed guide program](dgl/minimax_h3/minimax-h3-reference-guides.dgl)
+combines an image reference with first and last frame guides and an audio guide.
+It slices the audio latent, 5 latents per 3 output frames, to the duration
+left after its anchor frame.
 If `ref_latents` is empty, video indices refer to the condition's `ref_images`.
 The explicit argument overrides the condition field, including an empty list.
 Malformed blocks or out-of-range indices fail when constructing the predictor,
@@ -1707,26 +1727,29 @@ sd_dgl_ctx_free(ctx);
 Keep the context alive until all calls using it return. Free it with
 `sd_dgl_ctx_free` when its cached components are no longer needed.
 
-### Host tensor inputs
+### Host tensor, string and byte inputs
 
-Standalone scripts can read tensors with `tensor::load(path)` or embed them
-with `tensor::literal`. A C host can pass source with named tensor parameters
-directly to `sd_dgl_run`. Supply exactly one binding per parameter. Compilation
-always permits these parameters; a missing binding reports a missing input.
-Unknown or duplicate names and null tensors are also rejected.
-Bindings share the existing immutable tensor handles. The same source can be
-run with different bindings on subsequent calls; each call compiles it anew.
-Use `sd_dgl_check(source, true)` when only validation is needed.
+Pass named bindings to `sd_dgl_run` with one `sd_dgl_input_t` per parameter
+of `fn main(...)`. The input kind determines the parameter's DGL type at
+compile time. Each tensor binding retains its tensor handle. A string binding
+copies a NUL-terminated string. On Windows, pass file paths as UTF-8. On POSIX
+systems, string bindings can carry native path bytes, including paths that
+cannot be written as UTF-8 source literals. Byte bindings copy the buffers
+into DGL-owned storage, including embedded zero bytes.
+A null byte pointer is valid for an empty buffer. Use `sd_dgl_check` for
+standalone scripts or scripts with tensor parameters.
 
 ```c
-/* ctx is an existing DGL context and pixels is an immutable tensor. */
-const char* source = "fn main(pixels) { return { image = pixels, label = \"input\" } }";
+/* bytes and length describe an encoded image read by the host. */
+const char* source = "fn main(upload) { return image::decode(upload) }";
+sd_dgl_input_t input = {0};
+input.name = "upload";
+input.kind = SD_DGL_INPUT_BYTES;
+input.value.bytes.data = bytes;
+input.value.bytes.size = length;
 sd_dgl_result_t* result = NULL;
-const sd_dgl_tensor_input_t input = {"pixels", pixels};
-sd_status_t status = sd_dgl_run(ctx, source, &input, 1, &result);
-if (status == SD_STATUS_OK) {
-    const sd_dgl_value_t* root = sd_dgl_result_root(result);
-    const sd_tensor_t* image = sd_dgl_value_tensor(sd_dgl_value_field(root, "image"));
+if (sd_dgl_run(ctx, source, &input, 1, &result) == SD_STATUS_OK) {
+    const sd_tensor_t* image = sd_dgl_value_tensor(sd_dgl_result_root(result));
     sd_tensor_save(image, "pixels-copy.npy");
 }
 sd_dgl_result_free(result);
