@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "id": "nucleus-image",
+  "name": "Nucleus Image (Sparse MoE)",
+  "description": "Nucleus-Image text-to-image with the Qwen3-VL-8B-Instruct text encoder and the Qwen-Image VAE.",
+  "model_url": "https://huggingface.co/NucleusAI/Nucleus-Image",
+  "slots": [
+    {
+      "id": "diffusion_model",
+      "required": true
+    },
+    {
+      "id": "llm",
+      "required": true,
+      "label": "Qwen 3 VL 8B Text Encoder"
+    },
+    {
+      "id": "vae",
+      "required": true,
+      "label": "Qwen Image VAE"
+    }
+  ],
+  "defaults": {
+    "sampling_method": "euler",
+    "cfg_scale": 4.5,
+    "steps": 24,
+    "width": 768,
+    "height": 768
+  },
+  "features": [
+    "flow_shift"
+  ]
+}
