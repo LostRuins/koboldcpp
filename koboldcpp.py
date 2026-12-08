@@ -1142,8 +1142,6 @@ def init_library():
     handle.sd_abort_generation.restype = None
     handle.sd_get_ongoing_generation_info.argtypes = []
     handle.sd_get_ongoing_generation_info.restype = sd_info_outputs
-    handle.sd_request_ongoing_generation_preview.argtypes = []
-    handle.sd_request_ongoing_generation_preview.restype = None
     handle.whisper_load_model.argtypes = [whisper_load_model_inputs]
     handle.whisper_load_model.restype = ctypes.c_bool
     handle.whisper_generate.argtypes = [whisper_generation_inputs]
@@ -3486,19 +3484,18 @@ def sd_generate(genparams):
 
     payload = sd_build_gen_payload(genparams)
 
-    # developer knobs for measuring preview decoding strategies
-    # preview_on_demand=True is the old behavior, which switches the preview
-    # callback on and off in the middle of the generation.
-    # With it off, the callback config stays fixed and the other two flags pick
-    # where the work happens:
-    #   resize+encode on callback: clamp and base64 in step_callback; the
+    # developer knobs for preview images
+    # preview_enabled turns on previews for this generation
+    # (sd.cpp does not allow changing it during a generation anymore)
+    # The other two flags pick where the work happens:
+    #   resize+encode on callback: clamp and base64 inside the sdcpp callback; the
     #                              consumer only copies gendata.preview
-    #   resize on callback       : clamp in step_callback; base64 in the consumer
-    #   neither                  : copy raw frames in step_callback; clamp and
+    #   resize on callback       : clamp in the sdcpp callback; base64 in the consumer
+    #   neither                  : copy raw frames in the sdcpp callback; clamp and
     #                              base64 in the consumer
     # (encode_on_callback implies resize_on_callback: encoding needs the
     # clamped frames)
-    payload['preview_on_demand'] = False
+    payload['preview_enabled'] = True
     payload['preview_resize_on_callback'] = True
     payload['preview_encode_on_callback'] = True
 
@@ -3536,7 +3533,6 @@ def sdcpp_get_job(job_id):
         current = copy.deepcopy(sdcpp_current_job) if sdcpp_current_job else None
         last = copy.deepcopy(sdcpp_last_job) if sdcpp_last_job else None
     if current and current['id'] == job_id:
-        handle.sd_request_ongoing_generation_preview()
         info = sd_get_ongoing_generation_info()
         step, steps = info.get('step', 0), info.get('steps', 0)
         elapsed = int(info.get('elapsed_time', 0) * 1000)
@@ -3652,8 +3648,6 @@ def build_a1111_progress_response(
     }
 
 def a1111_progress_response(preview=False):
-    if preview:
-        handle.sd_request_ongoing_generation_preview()
     status = sd_get_ongoing_generation_info()
     result = build_a1111_progress_response(
         status.get('status', 0),
