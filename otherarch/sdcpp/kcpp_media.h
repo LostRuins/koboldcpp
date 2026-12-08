@@ -111,8 +111,9 @@ struct KcppImages {
     // loop (a slot's old buffer becomes the next temp), so a whole call
     // allocates a single new pixel buffer; every frame is owned after the
     // call. The list must not be copied across the call (see the file note).
-    static void from_tensors(KcppImages& images, const sd_tensor_t* const* frames,
-                             int count, uint32_t max_dimension = 0);
+    static void from_tensors(KcppImages& images,
+                             const std::vector<std::shared_ptr<sd_tensor_t>>& frames,
+                             uint32_t max_dimension = 0);
 
     bool empty() const { return items_.empty(); }
     size_t size() const { return items_.size(); }
