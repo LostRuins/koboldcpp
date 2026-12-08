@@ -404,7 +404,8 @@ std::unique_ptr<ModelManager::FilePrefetch> ModelManager::prepare_file_prefetch(
     const bool restrict_access = sd::active_file_access.callback != nullptr;
     auto read                  = [this, job = file.get(), readers = std::move(readers), sources = std::move(sources),
                                   targets = std::move(targets), paths = std::move(authorized_paths), restrict_access,
-                                  copies = std::move(copies)]() mutable {
+                                  copies = std::move(copies), stats = sd::segment_transfer_stats()]() mutable {
+        const sd::SegmentTransferScope transfer_scope(std::move(stats));
         // Only the execution thread calls the application policy. The worker checks those paths.
         const sd::FileAccessPolicy authorized{
             [](const char* path, sd_dgl_file_access_t access, void* data) {

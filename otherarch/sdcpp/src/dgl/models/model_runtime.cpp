@@ -11,6 +11,7 @@
 #include "core/probe/backend_probe.h"
 #include "core/util.h"
 #include "dgl/models/component_sources.h"
+#include "kcpp_sd_extensions.h"
 #include "dgl/models/control.h"
 #include "dgl/models/ip_adapter.h"
 #include "dgl/models/vae.h"
@@ -366,7 +367,7 @@ namespace sd::dgl::models {
         split_mode_          = trim(params.split_mode);
         backend_spec_        = trim(params.backend);
         params_backend_spec_ = trim(params.params_backend);
-        kcpp_sd_ggml_log_set();
+        kcpp_sd::prepare_ggml_logging();
 
         sd::ParallelScope tensor_scope(model_.tensor_executor.get());
         ModelLoader loader;

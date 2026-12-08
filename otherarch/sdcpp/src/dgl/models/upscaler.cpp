@@ -5,6 +5,7 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
+#include "kcpp_sd_extensions.h"
 #include "model/upscaler/esrgan.hpp"
 #include "model/upscaler/mosr.hpp"
 #include "model_loader.h"
@@ -34,7 +35,7 @@ namespace sd::dgl::models {
 
     bool ImageUpscaler::init(ImageUpscalerParams params) {
         params_ = std::move(params);
-        kcpp_sd_ggml_log_set();
+        kcpp_sd::prepare_ggml_logging();
         ModelLoader loader;
         if (!loader.init_from_file_and_convert_name(params_.path, "", VERSION_ESRGAN)) {
             LOG_ERROR("init upscaler model loader failed: '%s'", params_.path.c_str());

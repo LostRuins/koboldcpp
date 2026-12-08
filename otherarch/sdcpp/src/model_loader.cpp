@@ -1171,6 +1171,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
     }
     process_model_files(enable_mmap, false);
 
+    const bool compact_logs   = sd::compact_segment_logs();
+    const auto transfer_stats = sd::segment_transfer_stats();
+    const auto log_level      = compact_logs ? SD_LOG_DEBUG : SD_LOG_INFO;
     std::atomic<int64_t> read_time_ms(0);
     std::atomic<int64_t> memcpy_time_ms(0);
     std::atomic<int64_t> copy_to_backend_time_ms(0);
@@ -1229,10 +1232,8 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
         }
         sd::require_file_access(file_path, SD_DGL_FILE_READ_MODEL);
         if (log_progress) {
-            LOG_INFO("loading %zu/%zu tensors from %s",
-                     tensors_to_process.size(),
-                     file_tensors.size(),
-                     file_path.c_str());
+            log_printf(log_level, __FILE__, __LINE__, "loading %zu/%zu tensors from %s",
+                       tensors_to_process.size(), file_tensors.size(), file_path.c_str());
         }
 
         bool is_zip = fdata.is_zip;
@@ -1470,6 +1471,8 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
 
                         std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
                         ggml_backend_tensor_set(dst_tensor, convert_buf, 0, ggml_nbytes(dst_tensor));
+                        if (transfer_stats)
+                            transfer_stats->upload_bytes.fetch_add(ggml_nbytes(dst_tensor), std::memory_order_relaxed);
 
                         t1 = ggml_time_ms();
                         copy_to_backend_time_ms.fetch_add(t1 - t0);
@@ -1512,19 +1515,22 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                                   bytes_processed.load(),
                                   (ggml_time_ms() - t_start) / 1000.0f);
         }
-        if (log_progress && total_tensors_processed < total_tensors_to_process && total_tensors_to_process > 0) {
-            printf("\n");
+        if (log_progress && !compact_logs && total_tensors_processed < total_tensors_to_process && total_tensors_to_process > 0) {
+            sd::console_progress_newline();
         }
     }
 
     int64_t end_time = ggml_time_ms();
+    if (transfer_stats)
+        transfer_stats->file_bytes.fetch_add(bytes_processed.load(), std::memory_order_relaxed);
     if (log_progress) {
-        LOG_INFO("loading tensors completed, taking %.2fs (read: %.2fs, memcpy: %.2fs, convert: %.2fs, copy_to_backend: %.2fs)",
-                 (end_time - start_time) / 1000.f,
-                 (read_time_ms.load() / (float)last_n_threads) / 1000.f,
-                 (memcpy_time_ms.load() / (float)last_n_threads) / 1000.f,
-                 (convert_time_ms.load() / (float)last_n_threads) / 1000.f,
-                 (copy_to_backend_time_ms.load() / (float)last_n_threads) / 1000.f);
+        log_printf(log_level, __FILE__, __LINE__,
+                   "loading tensors completed, taking %.2fs (read: %.2fs, memcpy: %.2fs, convert: %.2fs, copy_to_backend: %.2fs)",
+                   (end_time - start_time) / 1000.f,
+                   (read_time_ms.load() / (float)last_n_threads) / 1000.f,
+                   (memcpy_time_ms.load() / (float)last_n_threads) / 1000.f,
+                   (convert_time_ms.load() / (float)last_n_threads) / 1000.f,
+                   (copy_to_backend_time_ms.load() / (float)last_n_threads) / 1000.f);
     }
     return success && validate_sources(target_tensor_names);
 }

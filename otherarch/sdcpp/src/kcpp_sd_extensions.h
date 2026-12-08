@@ -21,6 +21,13 @@ namespace kcpp_sd {
     // the payload registered for the value, or nullopt when it has none
     std::optional<std::string_view> in_memory_file_get(const std::string& standin);
 
+    // Hooks used by sd.cpp's logging and progress code.
+    bool custom_logging();
+    bool verbose_logging();
+    bool progress_enabled();
+    void dispatch_log(const std::string& text);
+    void prepare_ggml_logging();
+
 }
 
 #endif

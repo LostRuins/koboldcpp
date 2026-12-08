@@ -571,8 +571,8 @@ int main(int argc, const char* argv[]) {
     SDGenerationParams gen_params;
     gen_params.seed = 42;
 
-    sd_set_log_callback(sd_log_cb, (void*)&cli_params);
     parse_args(argc, argv, cli_params, ctx_params, gen_params);
+    const LogCallbackRegistration log_callback(sd_log_cb, &cli_params);
 
     const bool preview_enabled = cli_params.preview_method != "none" && cli_params.preview_method != "off";
     sd_progress_options_t progress_options{
@@ -583,7 +583,7 @@ int main(int argc, const char* argv[]) {
         // A decoder supplied by the script takes precedence over projection.
         progress_options.preview.mode = "tae";
         return cli_params.dgl.run(ctx_params, gen_params.embed_image_metadata,
-                                  preview_enabled ? preview_progress : nullptr, &cli_params, progress_options);
+                                  preview_enabled ? preview_progress : nullptr, &cli_params, progress_options, log_callback);
     }
 
     if (cli_params.mode == METADATA) {
@@ -647,6 +647,7 @@ int main(int argc, const char* argv[]) {
                                                ctx_params.n_threads.value_or(0),
                                                loras.empty() ? nullptr : loras.data(),
                                                (int)loras.size());
+        log_callback.flush();
         if (!success) {
             LOG_ERROR("convert '%s'/'%s' to '%s' failed",
                       ctx_params.model_path.c_str(),
@@ -766,6 +767,7 @@ int main(int argc, const char* argv[]) {
         SDCtxPtr sd_ctx(create_sd_context(sd_ctx_params));
 
         if (sd_ctx == nullptr) {
+            log_callback.flush();
             LOG_INFO("sd_ctx_create failed");
             return 1;
         }
@@ -828,6 +830,7 @@ int main(int argc, const char* argv[]) {
         }
 
         if (!results) {
+            log_callback.flush();
             LOG_ERROR("generate failed: %s", sd_get_last_error());
             return 1;
         }
@@ -869,6 +872,7 @@ int main(int argc, const char* argv[]) {
 
     if (!video_info.empty() && results.count() > 0)
         video_info = results.generation_info(0);
+    log_callback.flush();
     if (!save_results(cli_params, ctx_params, gen_params, results, num_results, generated_audio, video_info)) {
         free_sd_audio(generated_audio);
         return 1;

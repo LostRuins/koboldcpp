@@ -753,11 +753,12 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
         }
     }
     for (const auto& entry : prepared) {
-        LOG_VERBOSE("model manager prepared params backend buffers (%6.2f MB, %zu tensors, %zu blocks, %s) on %s",
-                    entry.second.bytes / (1024.f * 1024.f),
-                    entry.second.tensors, entry.second.blocks,
-                    ggml_backend_buft_is_host(entry.first) ? "RAM" : "VRAM",
-                    ggml_backend_buft_name(entry.first));
+        log_printf(sd::compact_segment_logs() ? SD_LOG_DEBUG : SD_LOG_VERBOSE, __FILE__, __LINE__,
+                   "model manager prepared params backend buffers (%6.2f MB, %zu tensors, %zu blocks, %s) on %s",
+                   entry.second.bytes / (1024.f * 1024.f),
+                   entry.second.tensors, entry.second.blocks,
+                   ggml_backend_buft_is_host(entry.first) ? "RAM" : "VRAM",
+                   ggml_backend_buft_name(entry.first));
     }
 
     std::set<std::string_view> shared_groups;
@@ -1111,10 +1112,12 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
             for (auto& [state, staging_tensor] : staged_tensors) {
                 if (state->param_source() != ParamSource::ModelFile || reusable_lora_weight(*state))
                     continue;
-                if (const auto* source = prefetched_file_tensor(prefetch_owner, *state))
+                if (const auto* source = prefetched_file_tensor(prefetch_owner, *state)) {
                     ggml_backend_tensor_copy(source, staging_tensor);
-                else
+                    sd::record_weight_upload(source, staging_tensor);
+                } else {
                     file_reads.push_back(read_target(*state, staging_tensor));
+                }
             }
             if (!file_reads.empty() && !sd::weights::read_weights(file_reads)) {
                 ggml_backend_buffer_free(compute_buffer);
@@ -1131,9 +1134,11 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
                 uint64_t epoch = UINT64_MAX;
                 if (const auto* cached = reusable_lora_weight(*state)) {
                     ggml_backend_tensor_copy(&cached->tensor, staging_tensor);
+                    sd::record_weight_upload(&cached->tensor, staging_tensor);
                     epoch = cached->lora_epoch;
                 } else if (state->param_source() != ParamSource::ModelFile) {
                     ggml_backend_tensor_copy(managed_tensor, staging_tensor);
+                    sd::record_weight_upload(managed_tensor, staging_tensor);
                     epoch = state->storage_epoch();
                 }
                 std::swap(managed_tensor->buffer, staging_tensor->buffer);
@@ -1182,12 +1187,11 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
         if (!stage_chunk(chunk, chunk_size)) {
             return false;
         }
-        LOG_VERBOSE("model manager staged compute params (%6.2f MB, %zu tensors, %zu blocks) to %s, taking %.2fs",
-                    staged_bytes / (1024.f * 1024.f),
-                    target_states.size(),
-                    staged_blocks,
-                    ggml_backend_name(compute_backend),
-                    (ggml_time_ms() - t0) / 1000.f);
+        log_printf(sd::compact_segment_logs() ? SD_LOG_DEBUG : SD_LOG_VERBOSE, __FILE__, __LINE__,
+                   "model manager staged compute params (%6.2f MB, %zu tensors, %zu blocks) to %s, taking %.2fs",
+                   staged_bytes / (1024.f * 1024.f),
+                   target_states.size(), staged_blocks, ggml_backend_name(compute_backend),
+                   (ggml_time_ms() - t0) / 1000.f);
     }
 
     return true;
@@ -1714,10 +1718,12 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states,
     for (auto* state : states) {
         if (!state)
             continue;
-        if (const auto* source = writable.count(state) ? prefetched_file_tensor(prefetch_owner, *state) : nullptr)
+        if (const auto* source = writable.count(state) ? prefetched_file_tensor(prefetch_owner, *state) : nullptr) {
             ggml_backend_tensor_copy(source, state->tensor);
-        else
+            sd::record_weight_upload(source, state->tensor);
+        } else {
             targets.push_back(read_target(*state, state->tensor));
+        }
     }
     if (!sd::weights::read_weights(targets))
         return false;
