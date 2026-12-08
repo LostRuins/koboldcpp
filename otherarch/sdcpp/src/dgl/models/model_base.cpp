@@ -4,6 +4,7 @@
 #include <typeinfo>
 
 #include "core/probe/backend_probe.h"
+#include "core/util.h"
 #include "dgl/models/component_sources.h"
 #include "dgl/run_events.h"
 
