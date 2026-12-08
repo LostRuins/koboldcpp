@@ -553,10 +553,9 @@ struct SDGenParams {
     LoraMap lora_map;
     std::vector<sd_lora_t> loras;
 
-    // preview decoding knobs
+    // turns on previews for this generation (the preview options are copied
+    // into the run at its start, so this can only change per request)
     int preview_enabled = 1;
-    int preview_resize_on_callback = 1;
-    int preview_encode_on_callback = 1;
 
     int upscale = 0;
     int remove_limits = 0;
@@ -653,15 +652,12 @@ struct {
     std::mutex mux;
     std::chrono::steady_clock::time_point start_time;
     int steps = 0;
-    // per-generation preview knobs (see SDGenParams)
+    // per-generation preview flag (see SDGenParams)
     bool preview_enabled = false;
-    bool preview_resize_on_callback = false;
-    bool preview_encode_on_callback = false;
-    // persistent frame buffers, refreshed in place by the progress callback
-    // (clamped when preview_resize_on_callback, full-size otherwise)
-    KcppImages preview_imgs;
-    // new denoised frames are waiting to be encoded into gendata.preview
-    bool preview_dirty = false;
+    // latest denoised preview frames, retained from the progress event: the
+    // tensors own their pixels (the library copies them), so they stay valid
+    // until released, independently of the generation's own buffers
+    std::vector<std::shared_ptr<sd_tensor_t>> preview_frames;
     bool aborted = false;
     gendata_st gendata;
 } geninfo;
@@ -819,6 +815,12 @@ static void set_progress_callback(sd_ctx_t* ctx, bool enable_preview)
     options.preview.denoised  = enable_preview;
     options.preview.noisy     = false;
     sd_ctx_set_progress_callback(ctx, generation_progress_callback, nullptr, &options);
+}
+
+// Releases the retained preview frames (the caller holds geninfo.mux)
+static void release_preview_frames()
+{
+    geninfo.preview_frames.clear();
 }
 
 static inline double get_time_delta(const std::chrono::steady_clock::time_point& start) {
@@ -3299,8 +3301,7 @@ void sdtype_abort_generation() {
         geninfo.aborted = true;
         geninfo.gendata.status = 0;
         geninfo.gendata.preview = "";
-        geninfo.preview_imgs.clear();
-        geninfo.preview_dirty = false;
+        release_preview_frames();
     }
     {
         std::lock_guard<std::mutex> lock(g_sd_params_mux);
@@ -3372,8 +3373,6 @@ static const GenBool gen_bool[] = {
     {"upscale",           nullptr,                               &SDGenParams::upscale},
     {"remove_limits",     nullptr,                               &SDGenParams::remove_limits},
     {"preview_enabled",   nullptr,                               &SDGenParams::preview_enabled},
-    {"preview_resize_on_callback", nullptr,                      &SDGenParams::preview_resize_on_callback},
-    {"preview_encode_on_callback", nullptr,                      &SDGenParams::preview_encode_on_callback},
 };
 static const GenVecStr gen_vec_str[] = {
     {"ref_audios",        nullptr,                               &SDGenParams::vid_ref_audios},
@@ -3937,8 +3936,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 std::lock_guard<std::mutex> lock(geninfo.mux);
                 geninfo.gendata.status = 0;
                 geninfo.gendata.preview = "";
-                geninfo.preview_imgs.clear();
-                geninfo.preview_dirty = false;
+                release_preview_frames();
                 geninfo.aborted = false;
             }
             // the run is over and the context is idle: drop the preview options
@@ -4010,10 +4008,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         geninfo.start_time = std::chrono::steady_clock::now();
         geninfo.steps = sd_field_value_or(gp.sample_steps, 20);
         geninfo.preview_enabled = gp.preview_enabled;
-        geninfo.preview_resize_on_callback = gp.preview_resize_on_callback;
-        geninfo.preview_encode_on_callback = gp.preview_encode_on_callback;
-        geninfo.preview_imgs.clear();
-        geninfo.preview_dirty = false;
+        release_preview_frames();
         geninfo.aborted = false;
         geninfo.gendata = {};
         geninfo.gendata.status = 1;
@@ -4404,30 +4399,20 @@ static std::string encode_preview_frames(const KcppImages& images)
     return clamped.gif_base64(16);
 }
 
-// Persists (and, per the per-generation knobs, clamps/encodes) the denoised
-// preview frames that ride on the "sampling" progress event. The caller holds
+// Retains the denoised preview frames that ride on the "sampling" progress
+// event; the consumer converts them to base64 on demand. The caller holds
 // geninfo.mux.
 static void handle_preview_frames(const sd_tensor_t* const* frames, int frame_count)
 {
     if (frames == nullptr || frame_count <= 0) {
         return;
     }
-    if (geninfo.preview_encode_on_callback) {
-        // clamp and encode here; the consumer just copies gendata.preview
-        KcppImages::from_tensors(geninfo.preview_imgs, frames, frame_count,
-                                 preview_max_dimension);
-        if (!geninfo.preview_imgs.empty()) {
-            geninfo.gendata.preview =
-                encode_preview_frames(geninfo.preview_imgs);
-        }
-        geninfo.preview_dirty = false;
-    } else {
-        // persist the frames; the consumer encodes them (clamping first
-        // unless that was already done here)
-        KcppImages::from_tensors(geninfo.preview_imgs, frames, frame_count,
-                                 geninfo.preview_resize_on_callback
-                                     ? preview_max_dimension : 0);
-        geninfo.preview_dirty = !geninfo.preview_imgs.empty();
+    // the event frames are borrowed until the callback returns; retain them
+    // so the consumer can convert them later
+    release_preview_frames();
+    geninfo.preview_frames.reserve(frame_count);
+    for (int i = 0; i < frame_count; ++i) {
+        geninfo.preview_frames.emplace_back(sd_tensor_retain(frames[i]), sd_tensor_free);
     }
 }
 
@@ -4544,15 +4529,20 @@ sd_info_outputs sdtype_get_ongoing_generation_info()
         std::lock_guard<std::mutex> lock(geninfo.mux);
         gendata = geninfo.gendata;
         steps = geninfo.steps;
-        if (!geninfo.preview_encode_on_callback && geninfo.preview_dirty) {
-            // the progress callback only persisted the frames; build the
-            // base64 here, while holding the lock, so the frames aren't
-            // duplicated outside it (this typically overlaps with the next
-            // generation step, which takes far longer than the encoding)
-            geninfo.gendata.preview =
-                encode_preview_frames(geninfo.preview_imgs);
-            gendata.preview = geninfo.gendata.preview;
-            geninfo.preview_dirty = false;
+        if (!geninfo.preview_frames.empty()) {
+            // convert and encode the retained frames here, while holding the
+            // lock: the frames are released right after, so the encode and
+            // the release must not race with the next step replacing them
+            // (this typically overlaps with the next generation step, which
+            // takes far longer than the encoding)
+            KcppImages imgs;
+            KcppImages::from_tensors(imgs, geninfo.preview_frames,
+                                     preview_max_dimension);
+            if (!imgs.empty()) {
+                geninfo.gendata.preview = encode_preview_frames(imgs);
+                gendata.preview = geninfo.gendata.preview;
+            }
+            release_preview_frames();
         }
         if (gendata.status != 0) {
             elapsed_time = get_time_delta(geninfo.start_time);

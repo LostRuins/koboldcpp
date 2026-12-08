@@ -3484,20 +3484,10 @@ def sd_generate(genparams):
 
     payload = sd_build_gen_payload(genparams)
 
-    # developer knobs for preview images
-    # preview_enabled turns on previews for this generation
-    # (sd.cpp does not allow changing it during a generation anymore)
-    # The other two flags pick where the work happens:
-    #   resize+encode on callback: clamp and base64 inside the sdcpp callback; the
-    #                              consumer only copies gendata.preview
-    #   resize on callback       : clamp in the sdcpp callback; base64 in the consumer
-    #   neither                  : copy raw frames in the sdcpp callback; clamp and
-    #                              base64 in the consumer
-    # (encode_on_callback implies resize_on_callback: encoding needs the
-    # clamped frames)
+    # preview_enabled turns on previews for this generation (the preview
+    # options are copied into the run at its start, so sd.cpp does not allow
+    # changing it during a generation)
     payload['preview_enabled'] = True
-    payload['preview_resize_on_callback'] = True
-    payload['preview_encode_on_callback'] = True
 
     inputs = sd_generation_inputs()
     inputs.params_json = json.dumps(payload).encode("UTF-8")
