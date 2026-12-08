@@ -651,16 +651,6 @@ static void sd_log_dispatch(sd_log_level_t level, const std::string& origin, con
 }
 
 void log_printf(sd_log_level_t level, const char* file, int line, const char* format, ...) {
-    if (kcpp_sd::verbose_logging()) {
-        printf("\n");
-        va_list args;
-        va_start(args, format);
-        vprintf(format, args);
-        va_end(args);
-        fflush(stdout);
-        return;
-    }
-
     va_list args;
     va_start(args, format);
     std::string message = sd_vformat(format, args);
@@ -702,3 +692,10 @@ void sd_set_log_callback(sd_log_cb_t cb, void* data) {
             output.wait_until_written(update);
     }
 }
+
+namespace kcpp_sd {
+    void sd_raw_log(const std::string& message) {
+        console_output().submit(ConsoleLog{SD_LOG_WARN, std::move(message)});
+    }
+}
+
