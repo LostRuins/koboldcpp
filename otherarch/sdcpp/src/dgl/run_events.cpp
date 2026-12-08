@@ -1,8 +1,8 @@
 #include "run_events.h"
 
-#include <cstdio>
 #include <utility>
 
+#include "core/util.h"
 #include "diagnostic.h"
 #include "ggml.h"
 
@@ -43,16 +43,34 @@ namespace sd::dgl {
         if (run.cancelled())
             return;
         const sd_loading_progress_t loading{bytes, seconds};
-        if (run.uses_console_progress() && completed > 0) {
+        if (run.uses_console_progress() && completed > 0 && !compact_segment_logs()) {
             pretty_console_bytes_progress(completed, total, loading.bytes_processed, loading.elapsed_seconds);
             run.progress_line_open_ = completed > 0 && completed < total;
         }
         run.emit({"loading", "", "tensors", completed, total, &loading});
     }
 
-    void RunEvents::render_step(int completed, int total, float seconds) {
+    void RunEvents::report_segments(const SegmentProgress* progress, const SegmentSummary* summary, void* data) {
+        auto& run = *static_cast<RunEvents*>(data);
+        if (summary) {
+            if (run.reported_segment_models_.emplace(progress->model).second) {
+                constexpr double mib = 1024.0 * 1024.0;
+                LOG_VERBOSE(
+                    "%s segmented execution (first graph, %zu segments), "
+                    "%.2f MiB read from model files, %.2f MiB uploaded",
+                    progress->model, progress->total, summary->file_bytes / mib, summary->upload_bytes / mib);
+            }
+            return;
+        }
+        const auto& sampling = run.sampling_line_;
+        if (run.uses_console_progress() &&
+            render_segment_progress(progress, sampling.completed < sampling.total ? &sampling : nullptr))
+            run.progress_line_open_ = false;
+    }
+
+    void RunEvents::render_step(int completed, int total, float seconds, ConsoleProgressLine* line) {
         if (uses_console_progress()) {
-            pretty_console_progress(completed, total, seconds);
+            pretty_console_progress(completed, total, seconds, line);
             progress_line_open_ = completed > 0 && completed < total;
         }
     }
@@ -68,7 +86,7 @@ namespace sd::dgl {
         check_cancelled();
         finish_progress_line();
         ++sample_pass_;
-        render_step(0, total_steps, 0.f);
+        render_step(0, total_steps, 0.f, &sampling_line_);
         const sd_sampling_progress_t sampling{sample_pass_, 0.f, {}, {}};
         emit({"sampling", "", "steps", 0, total_steps, &sampling});
         check_cancelled();
@@ -81,18 +99,20 @@ namespace sd::dgl {
         const auto noisy    = std::exchange(noisy_, {});
         const sd_sampling_progress_t sampling{
             sample_pass_, (ggml_time_us() - last_progress_us_) / 1000000.f, denoised.view(), noisy.view()};
-        render_step(completed, total_steps, sampling.step_seconds);
+        render_step(completed, total_steps, sampling.step_seconds, &sampling_line_);
         emit({"sampling", "", "steps", completed, total_steps, &sampling});
         check_cancelled();
         last_progress_us_ = ggml_time_us();
     }
 
     void RunEvents::finish_progress_line() {
-        if (progress_line_open_) {
-            std::fputc('\n', stdout);
-            std::fflush(stdout);
-            progress_line_open_ = false;
+        if (sampling_line_.completed < sampling_line_.total) {
+            finish_console_sampling(progress_line_open_);
+        } else if (progress_line_open_) {
+            console_progress_newline();
         }
+        sampling_line_      = {};
+        progress_line_open_ = false;
     }
 
     void RunEvents::set_preview(const std::vector<sd::Image>& images, bool noisy) {
@@ -111,7 +131,10 @@ namespace sd::dgl {
 
     RunEventsScope::RunEventsScope(RunEvents& events)
         : previous_(active_events),
-          progress_({RunEvents::report_tiles, RunEvents::report_loading, &events}) {
+          progress_({RunEvents::report_tiles,
+                     RunEvents::report_loading,
+                     RunEvents::report_segments,
+                     &events}) {
         active_events = &events;
     }
     RunEventsScope::~RunEventsScope() {

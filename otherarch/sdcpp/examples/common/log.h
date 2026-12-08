@@ -20,6 +20,23 @@ extern sd_log_level_t log_level;
 extern bool log_color;
 extern FILE* log_stream;
 
+class LogCallbackRegistration {
+    sd_log_cb_t callback_;
+    void* data_;
+
+public:
+    LogCallbackRegistration(sd_log_cb_t callback, void* data)
+        : callback_(callback), data_(data) {
+        sd_set_log_callback(callback_, data_);
+    }
+    ~LogCallbackRegistration() { sd_set_log_callback(nullptr, nullptr); }
+    LogCallbackRegistration(const LogCallbackRegistration&)            = delete;
+    LogCallbackRegistration& operator=(const LogCallbackRegistration&) = delete;
+
+    // Re-registering the callback waits for output queued by the previous phase.
+    void flush() const { sd_set_log_callback(callback_, data_); }
+};
+
 std::string sd_basename(const std::string& path);
 void print_utf8(FILE* stream, const char* utf8);
 const char* log_level_name(sd_log_level_t level);

@@ -2,8 +2,11 @@
 #define __SD_DGL_RUN_EVENTS_H__
 
 #include <atomic>
+#include <set>
+#include <string>
 
 #include "api/tensor.h"
+#include "core/console_output.h"
 #include "core/option_types.h"
 #include "core/progress.h"
 
@@ -36,12 +39,15 @@ namespace sd::dgl {
         int64_t last_progress_us_ = 0;
         bool executing_reported_  = false;
         bool progress_line_open_  = false;
+        ConsoleProgressLine sampling_line_;
+        std::set<std::string> reported_segment_models_;
 
         bool uses_console_progress() const { return !callbacks_.progress || callbacks_.console_progress; }
         void emit(const sd_generation_progress_t& progress) const;
-        void render_step(int completed, int total, float seconds);
+        void render_step(int completed, int total, float seconds, ConsoleProgressLine* line = nullptr);
         static void report_tiles(int completed, int total, float seconds, void* data);
         static void report_loading(int completed, int total, uint64_t bytes, float seconds, void* data);
+        static void report_segments(const SegmentProgress* progress, const SegmentSummary* summary, void* data);
         friend class RunEventsScope;
 
     public:

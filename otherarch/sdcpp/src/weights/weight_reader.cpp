@@ -7,6 +7,8 @@
 #include <set>
 #include <tuple>
 
+#include "core/progress.h"
+
 namespace sd::weights {
     namespace {
         using ReadGroup = std::tuple<ModelLoader*, ModelLoader::FileId, SDVersion, bool>;
@@ -36,8 +38,10 @@ namespace sd::weights {
                 auto* first = entry.second.front();
                 for (auto* tensor : entry.second) {
                     // File mappings already contain the weight and may be read-only.
-                    if (tensor != first && !loader->is_mmap_buffer(tensor->buffer))
+                    if (tensor != first && !loader->is_mmap_buffer(tensor->buffer)) {
                         ggml_backend_tensor_copy(first, tensor);
+                        record_weight_upload(first, tensor);
+                    }
                 }
             }
             return true;
@@ -69,6 +73,8 @@ namespace sd::weights {
             if (!read_batch({target.loader, target.file, target.version, target.use_mmap}, batch, false))
                 return false;
             ggml_backend_tensor_set(target.destination, buffer.data(), 0, size);
+            if (const auto& stats = segment_transfer_stats())
+                stats->upload_bytes.fetch_add(size, std::memory_order_relaxed);
             return true;
         }
     }

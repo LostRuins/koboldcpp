@@ -241,7 +241,12 @@ public:
     }
 };
 
-int DGLModeParams::run(const SDContextParams& options, bool embed_metadata, sd_generation_progress_cb_t callback, void* userdata, const sd_progress_options_t& progress) const {
+int DGLModeParams::run(const SDContextParams& options,
+                       bool embed_metadata,
+                       sd_generation_progress_cb_t callback,
+                       void* userdata,
+                       const sd_progress_options_t& progress,
+                       const LogCallbackRegistration& log_callback) const {
     try {
         if (script_path.empty()) {
             const auto* catalog = sd_dgl_builtin_catalog();
@@ -302,7 +307,9 @@ int DGLModeParams::run(const SDContextParams& options, bool embed_metadata, sd_g
         if (!max_ram.empty())
             check_dgl(sd_dgl_ctx_set(context.get(), "max_ram", max_ram.c_str()));
         sd_dgl_result_t* raw_result = nullptr;
-        check_dgl(sd_dgl_run(context.get(), source.c_str(), nullptr, 0, &raw_result) == SD_STATUS_OK);
+        const auto status = sd_dgl_run(context.get(), source.c_str(), nullptr, 0, &raw_result);
+        log_callback.flush();
+        check_dgl(status == SD_STATUS_OK);
         std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_free)> result(raw_result, sd_dgl_result_free);
         for (const auto& [name, output_path] : tensor_paths) {
             auto tensor = sd_dgl_result_tensor(result.get(), name.c_str());

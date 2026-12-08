@@ -13,6 +13,7 @@
 
 struct ArgOptions;
 struct SDContextParams;
+class LogCallbackRegistration;
 
 using DGLScriptArgs = std::map<std::string, std::string, std::less<>>;
 
@@ -33,7 +34,12 @@ struct DGLModeParams {
     ArgOptions get_options();
     bool has_options() const;
     bool validate() const;
-    int run(const SDContextParams& options, bool embed_metadata, sd_generation_progress_cb_t callback, void* userdata, const sd_progress_options_t& progress) const;
+    int run(const SDContextParams& options,
+            bool embed_metadata,
+            sd_generation_progress_cb_t callback,
+            void* userdata,
+            const sd_progress_options_t& progress,
+            const LogCallbackRegistration& log_callback) const;
 };
 
 #endif  // __EXAMPLES_CLI_DGL_H__

@@ -280,7 +280,9 @@ enum sd_log_level_t {
     SD_LOG_ERROR
 };
 
+// Log callbacks run on the library's output thread. Keep data valid until the callback is cleared or replaced.
 typedef void (*sd_log_cb_t)(enum sd_log_level_t level, const char* text, void* data);
+// Calls from application threads wait for queued output. Call outside locks the previous callback may need.
 SD_API void sd_set_log_callback(sd_log_cb_t sd_log_cb, void* data);
 
 typedef struct {

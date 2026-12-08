@@ -1,40 +1,31 @@
 #include "core/util.h"
 #include <algorithm>
 #include <cctype>
-#include <climits>
 #include <cmath>
 #include <codecvt>
 #include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <locale>
-#include <map>
-#include <mutex>
-#include <optional>
+#include <new>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include "core/ggml_tensor_utils.h"
 #include "core/option_types.h"
 #include "runtime/preprocessing.hpp"
 
-#include <inttypes.h>
-#include <cinttypes>
-
 #if defined(__APPLE__) && defined(__MACH__)
 #include <sys/sysctl.h>
 #include <sys/types.h>
-#endif
-
-#if !defined(_WIN32)
-#include <sys/ioctl.h>
-#include <unistd.h>
 #endif
 
 #include "ggml-backend.h"
@@ -86,7 +77,7 @@ std::string escape_newlines(const std::string& text) {
     return escaped;
 }
 
-static std::string sd_vformat(const char* fmt, va_list ap) {
+std::string sd_vformat(const char* fmt, va_list ap) {
     char small[128];
     va_list ap2;
     va_copy(ap2, ap);
@@ -399,18 +390,6 @@ std::u32string unicode_value_to_utf32(int unicode_value) {
     return utf32_string;
 }
 
-static std::string sd_basename(const std::string& path) {
-    size_t pos = path.find_last_of('/');
-    if (pos != std::string::npos) {
-        return path.substr(pos + 1);
-    }
-    pos = path.find_last_of('\\');
-    if (pos != std::string::npos) {
-        return path.substr(pos + 1);
-    }
-    return path;
-}
-
 std::string path_join(const std::string& p1, const std::string& p2) {
     if (p1.empty()) {
         return p2;
@@ -564,81 +543,91 @@ bool parse_strict_bool(const std::string& text, bool& value) {
     return false;
 }
 
-// { kcpp
-static int sdloglevel = INT_MAX; // -1 = hide all, 0 = normal, 1 = showall, INT_MAX = sdcpp
-static bool sdquiet = false;
-
-void kcpp_sd_ggml_log_set(void) {
-    /* block ggml log changes on Koboldcpp */
-    if (sdloglevel == INT_MAX) {
-        ggml_log_set(sd_ggml_log_callback, nullptr);
-    }
-}
-
-// } kcpp
-
-static std::string build_progress_bar(int step, int steps, char progress_char = '=', bool show_head = true) {
-    std::string progress       = "  |";
-    constexpr int max_progress = 50;
-    int32_t current            = 0;
-    if (steps > 0) {
-        current = (int32_t)(std::clamp(step, 0, steps) * 1.f * max_progress / steps);
-    }
-    int head_length = (current == max_progress) ? 0 : 1;
-    progress += std::string(current, progress_char) + std::string(head_length, show_head ? '>' : progress_char) + std::string(max_progress - current - head_length, ' ') + "|";
-    return progress;
-}
-
-static void print_progress_line(int step, int steps, const std::string& speed_text, char progress_char = '=', bool show_head = true, const std::string& eta_text = "") {
-    if (step == 0) {
-        return;
-    }
-    std::string progress = build_progress_bar(step, steps, progress_char, show_head);
-    int step_width       = static_cast<int>(std::to_string(steps).size());
-    const char* lf       = (step == steps ? "\n" : "");
-    printf("\r%s %*i/%i - %10s%s%s\033[K%s", progress.c_str(), step_width, step, steps, speed_text.c_str(),
-           eta_text.empty() ? "" : " - ETA ", eta_text.c_str(), lf);
-    fflush(stdout);  // for linux
-}
-
 static thread_local sd::ProgressScope::Callbacks progress_callbacks{};
+static thread_local bool segment_progress_active = false;
+static thread_local std::shared_ptr<sd::SegmentTransferStats> segment_transfers;
+
+bool sd::compact_segment_logs() {
+    return segment_progress_active;
+}
+
+const std::shared_ptr<sd::SegmentTransferStats>& sd::segment_transfer_stats() {
+    return segment_transfers;
+}
+
+void sd::record_weight_upload(const ggml_tensor* source, const ggml_tensor* destination) {
+    if (segment_transfers && source->buffer && destination->buffer &&
+        ggml_backend_buffer_is_host(source->buffer) &&
+        !ggml_backend_buffer_is_host(destination->buffer)) {
+        segment_transfers->upload_bytes.fetch_add(ggml_nbytes(destination), std::memory_order_relaxed);
+    }
+}
+
+sd::SegmentTransferScope::SegmentTransferScope(std::shared_ptr<SegmentTransferStats> stats)
+    : previous_(std::exchange(segment_transfers, std::move(stats))) {}
+
+sd::SegmentTransferScope::~SegmentTransferScope() {
+    segment_transfers = std::move(previous_);
+}
+
+sd::SegmentProgressScope::SegmentProgressScope(const char* model, size_t total, bool segmented)
+    : progress_{model, total} {
+    if (segmented && !segment_progress_active && progress_callbacks.segments) {
+        try {
+            transfers_ = std::make_shared<SegmentTransferStats>();
+        } catch (const std::bad_alloc&) {
+            return;
+        }
+        segment_transfers = transfers_;
+        active_ = segment_progress_active = true;
+        notify(&progress_);
+    }
+}
+
+sd::SegmentProgressScope::~SegmentProgressScope() {
+    if (active_) {
+        notify(nullptr);
+        segment_transfers.reset();
+        segment_progress_active = false;
+    }
+}
+
+void sd::SegmentProgressScope::notify(const SegmentProgress* progress, const SegmentSummary* summary) const noexcept {
+    try {
+        progress_callbacks.segments(progress, summary, progress_callbacks.data);
+    } catch (...) {
+        // A console or summary failure must not interrupt graph execution.
+    }
+}
+
+void sd::SegmentProgressScope::weights_ready(size_t completed) {
+    if (active_) {
+        progress_.weights_ready = completed;
+        notify(&progress_);
+    }
+}
+
+void sd::SegmentProgressScope::computed(size_t completed) {
+    if (active_) {
+        progress_.computed = completed;
+        notify(&progress_);
+    }
+}
+
+void sd::SegmentProgressScope::finish() {
+    if (active_) {
+        const SegmentSummary summary{
+            transfers_->file_bytes.load(std::memory_order_relaxed),
+            transfers_->upload_bytes.load(std::memory_order_relaxed)};
+        notify(&progress_, &summary);
+    }
+}
 
 void report_tile_progress(int completed, int total, float seconds) {
     if (progress_callbacks.tiles)
         progress_callbacks.tiles(completed, total, seconds, progress_callbacks.data);
     else
         pretty_console_progress(completed, total, seconds);
-}
-
-void pretty_console_progress(int step, int steps, float time) {
-    static thread_local int show_eta      = -1;  // -1 - estimate duration, 0 - hide, 1 - show
-    static thread_local float passed_time = 0.f;
-    if (step == 0) {
-        show_eta    = -1;  // reinitialize for batch generations
-        passed_time = 0.f;
-        return;
-    }
-    if(sdloglevel<0 || sdquiet)
-    {
-        return;
-    }
-    std::string remainder_text = "";
-    if (show_eta && step < steps) {                                     // if timer is not disabled and bar is not filled,
-        if (show_eta == -1 && step)                                     // estimate the total time once, then
-            show_eta = (std::abs(time * steps / step) < 15.f) ? 0 : 1;  // hide the timer if total is less than 15 seconds
-        if (show_eta) {
-            unsigned remainder = (passed_time += time) / step * (steps - step);  // average speed; time*(steps-step) for current
-            remainder_text     = remainder < 3600 ? sd_format("%02u:%02u", remainder / 60, remainder % 60)
-                                                  : sd_format("%u:%02u:%02u", remainder / 3600, (remainder / 60) % 60, remainder % 60);
-        }
-    }
-    const char* unit = "s/it";
-    float speed      = time;
-    if (speed < 1.0f && speed > 0.f) {
-        speed = 1.0f / speed;
-        unit  = "it/s";
-    }
-    print_progress_line(step, steps, sd_format("%.2f%s", speed, unit), '=', true, remainder_text);
 }
 
 sd::ProgressScope::ProgressScope(Callbacks callbacks)
@@ -653,26 +642,8 @@ sd::ProgressScope::~ProgressScope() {
 void pretty_bytes_progress(int step, int steps, uint64_t bytes_processed, float elapsed_seconds) {
     if (progress_callbacks.loading)
         progress_callbacks.loading(step, steps, bytes_processed, elapsed_seconds, progress_callbacks.data);
-    else
+    else if (!sd::compact_segment_logs())
         pretty_console_bytes_progress(step, steps, bytes_processed, elapsed_seconds);
-}
-
-void pretty_console_bytes_progress(int step, int steps, uint64_t bytes_processed, float elapsed_seconds) {
-    if (step == 0) {
-        return;
-    }
-
-    double bytes_per_second = 0.0;
-    if (elapsed_seconds > 0.0f) {
-        bytes_per_second = bytes_processed / (double)elapsed_seconds;
-    }
-
-    double speed_mb = bytes_per_second / (1024.0 * 1024.0);
-    if (speed_mb >= 1024.0) {
-        print_progress_line(step, steps, sd_format("%.2fGB/s", speed_mb / 1024.0), '#', false);
-    } else {
-        print_progress_line(step, steps, sd_format("%.2fMB/s", speed_mb), '#', false);
-    }
 }
 
 std::string ltrim(const std::string& s) {
@@ -693,86 +664,6 @@ std::string trim(const std::string& s) {
     return rtrim(ltrim(s));
 }
 
-static sd_log_cb_t sd_log_cb = nullptr;
-void* sd_log_cb_data         = nullptr;
-
-static void kcpp_sd_log_dispatch(sd_log_level_t level, const std::string& origin, const std::string& text) {
-    (void) level;
-    (void) origin;
-    if (sdloglevel <= 0)
-        return;
-    std::string message = text;
-    if (message.empty() || message.back() != '\n') {
-        message += '\n';
-    }
-    fputs(message.c_str(), stdout);
-    fflush(stdout);
-}
-
-static void sd_log_dispatch(sd_log_level_t level, const std::string& origin, const std::string& text) {
-    if (sdloglevel != INT_MAX) {
-        kcpp_sd_log_dispatch(level, origin, text);
-        return;
-    }
-    if (sd_log_cb == nullptr)
-        return;
-    std::string message = text;
-    while (!message.empty() && (message.back() == '\n' || message.back() == '\r')) {
-        message.pop_back();
-    }
-    if (origin == "ggml") {
-        message = origin + ": " + message + '\n';
-    } else {
-        message += " --- " + origin + '\n';
-    }
-    sd_log_cb(level, message.c_str(), sd_log_cb_data);
-}
-
-void log_printf(sd_log_level_t level, const char* file, int line, const char* format, ...) {
-    if (sdloglevel > 0 && sdloglevel != INT_MAX) {
-        printf("\n");
-        va_list args;
-        va_start(args, format);
-        vprintf(format, args);
-        va_end(args);
-        fflush(stdout);
-        return;
-    }
-
-    va_list args;
-    va_start(args, format);
-    std::string message = sd_vformat(format, args);
-    va_end(args);
-    std::string origin = sd_format("%s:%d", sd_basename(file).c_str(), line);
-    sd_log_dispatch(level, origin, message);
-}
-
-void sd_ggml_log_callback(ggml_log_level level, const char* text, void*) {
-    sd_log_level_t sd_level = SD_LOG_VERBOSE;
-    switch (level) {
-        case GGML_LOG_LEVEL_DEBUG:
-            sd_level = SD_LOG_VERBOSE;
-            break;
-        case GGML_LOG_LEVEL_INFO:
-            sd_level = SD_LOG_INFO;
-            break;
-        case GGML_LOG_LEVEL_WARN:
-            sd_level = SD_LOG_WARN;
-            break;
-        case GGML_LOG_LEVEL_ERROR:
-            sd_level = SD_LOG_ERROR;
-            break;
-        default:
-            sd_level = SD_LOG_VERBOSE;
-            break;
-    }
-    sd_log_dispatch(sd_level, "ggml", text);
-}
-
-void sd_set_log_callback(sd_log_cb_t cb, void* data) {
-    sd_log_cb      = cb;
-    sd_log_cb_data = data;
-}
 void sd_set_backend_eval_callback(sd_graph_eval_callback_t cb, void* data) {
     sd_backend_eval_cb      = cb;
     sd_backend_eval_cb_data = data;
@@ -1060,41 +951,6 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
     }
 
     return res;
-}
-#include "kcpp_sd_extensions.h"
-
-void kcpp_sd::set_sd_quiet(bool quiet)
-{
-    sdquiet = quiet;
-}
-
-void kcpp_sd::set_sd_log_level(int log)
-{
-    sdloglevel = log;
-}
-
-namespace {
-    struct kcpp_in_memory_file_registry {
-        std::mutex mutex;
-        std::map<std::string, std::string> payloads;
-    };
-    kcpp_in_memory_file_registry kcpp_in_memory_file;
-}
-
-void kcpp_sd::in_memory_file_set(const std::string& standin, std::string payload)
-{
-    std::lock_guard<std::mutex> lock(kcpp_in_memory_file.mutex);
-    kcpp_in_memory_file.payloads[standin] = std::move(payload);
-}
-
-std::optional<std::string_view> kcpp_sd::in_memory_file_get(const std::string& value)
-{
-    std::lock_guard<std::mutex> lock(kcpp_in_memory_file.mutex);
-    const auto found = kcpp_in_memory_file.payloads.find(value);
-    if (found == kcpp_in_memory_file.payloads.end()) {
-        return std::nullopt;
-    }
-    return std::string_view{found->second};
 }
 
 static size_t get_utf8_char_len(char c) {
