@@ -813,7 +813,7 @@ static void set_progress_callback(sd_ctx_t* ctx, bool enable_preview)
         return;
     }
     sd_progress_options_t options;
-    options.console_progress = false; // the callback renders the terminal progress
+    options.console_progress = true; // TODO: we can't do our own printing for now
     options.preview.mode      = enable_preview ? "proj" : "none";
     options.preview.interval  = 1;
     options.preview.denoised  = enable_preview;
@@ -837,10 +837,10 @@ static void render_progress_line(const char* phase, int64_t step, int64_t steps,
         speed = 1.0f / speed;
         unit  = "it/s";
     }
-    if (step == 1) {
-        printf("\n");
-    }
-    printf("\r%s: " PRId64 "/" PRId64 " steps, %.2f %s\033[K%s", phase, step, steps, speed, unit, (step == steps || sddebugmode==1) ? "\n" : "");
+    char buf[120];
+    snprintf(buf, sizeof (buf), "%s\r%s: " PRId64 "/" PRId64 " steps, %.2f %s\033[K%s",
+        (step == 1 ? "\n" : ""), phase, step, steps, speed, unit, (step == steps || sddebugmode==1) ? "\n" : "");
+    fputs(buf, stdout);
     fflush(stdout);
 }
 
@@ -898,7 +898,8 @@ static void generation_progress_callback(const sd_generation_progress_t* progres
             }
             geninfo.gendata.step_time = get_time_delta(geninfo.start_time);
             const auto* sampling = static_cast<const sd_sampling_progress_t*>(progress->stage_data);
-            render_progress_line("Generating image", completed, total, sampling ? sampling->step_seconds : 0.f);
+            /* TODO: currently we can't do any printing on the callback, or we'll get a crash */
+            //render_progress_line("Generating image", completed, total, sampling ? sampling->step_seconds : 0.f);
             // the preview frames ride on the sampling event (the unified
             // progress API has no separate preview callback)
             if (geninfo.preview_enabled && sampling != nullptr) {
@@ -906,9 +907,9 @@ static void generation_progress_callback(const sd_generation_progress_t* progres
             }
         } else if (stage == "tiling") {
             const char* phase = geninfo.gendata.status == 3 ? "Decoding (tiling)" : "Encoding (tiling)";
-            render_tiling_line(phase, completed, total);
+            //render_tiling_line(phase, completed, total);
         } else if (stage == "loading") {
-            render_loading_line(static_cast<const sd_loading_progress_t*>(progress->stage_data), completed, total);
+            //render_loading_line(static_cast<const sd_loading_progress_t*>(progress->stage_data), completed, total);
         } else if (stage == "vae_decode") {
             geninfo.gendata.status = 3;
         }
