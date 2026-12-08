@@ -809,7 +809,9 @@ static void set_progress_callback(sd_ctx_t* ctx, bool enable_preview)
         return;
     }
     sd_progress_options_t options;
-    options.console_progress = true; // TODO: we can't do our own printing for now
+    // Normal mode: use the library's console progress. Debug mode disables it
+    // because the host's debug logging interleaves with the progress bars.
+    options.console_progress  = !sd_is_quiet && sddebugmode == 0;
     options.preview.mode      = enable_preview ? "proj" : "none";
     options.preview.interval  = 1;
     options.preview.denoised  = enable_preview;
@@ -829,51 +831,27 @@ static inline double get_time_delta(const std::chrono::steady_clock::time_point&
     return std::chrono::duration<double>(now - start).count();
 }
 
-// Terminal progress lines, rendered by the unified progress callback: the
-// library's built-in console progress is disabled by console_progress = false
-static void render_progress_line(const char* phase, int64_t step, int64_t steps, float time)
+// Normal mode leaves the progress bar to the library. Debug mode disables the
+// bar, but still reports the generation status as ordinary log lines, one
+// event per line (the status text is queued, never printed from this thread).
+static void render_progress_status(const char* phase, int64_t step, int64_t steps, float time)
 {
-    if (sd_is_quiet || step <= 0) return;
+    if (sd_is_quiet || sddebugmode <= 0 || step <= 0) return;
     const char* unit = "s/it";
     float speed = time;
     if (speed < 1.0f && speed > 0.f) {
         speed = 1.0f / speed;
         unit  = "it/s";
     }
-    char buf[120];
-    snprintf(buf, sizeof (buf), "%s\r%s: " PRId64 "/" PRId64 " steps, %.2f %s\033[K%s",
-        (step == 1 ? "\n" : ""), phase, step, steps, speed, unit, (step == steps || sddebugmode==1) ? "\n" : "");
-    fputs(buf, stdout);
-    fflush(stdout);
+    kcpp_sd::sd_raw_log(sd_format("%s: %lld/%lld steps, %.2f %s",
+                                  phase, (long long) step, (long long) steps, speed, unit));
 }
 
-static void render_tiling_line(const char* phase, int64_t completed, int64_t total)
+static void render_tiling_status(const char* phase, int64_t completed, int64_t total)
 {
-    if (sd_is_quiet || completed <= 0) return;
-    printf("\r%s: " PRId64 "/" PRId64 " tiles\033[K%s", phase, completed, total, (completed >= total || sddebugmode==1) ? "\n" : "");
-    fflush(stdout);
-}
-
-// The loading bar is suppressed in quiet mode and in debug mode (it would
-// interleave with the debug logs)
-static void render_loading_line(const sd_loading_progress_t* loading, int64_t completed, int64_t total)
-{
-    if (sd_is_quiet || sddebugmode || completed <= 0) return;
-    double speed_mb = 0.0;
-    if (loading != nullptr && loading->elapsed_seconds > 0.0f) {
-        speed_mb = loading->bytes_processed / (double) loading->elapsed_seconds / (1024.0 * 1024.0);
-    }
-    const int width = 24;
-    const int filled = total > 0 ? (int)(completed * width / total) : 0;
-    char bar[32];
-    for (int i = 0; i < width; ++i) {
-        bar[i] = i < filled ? '#' : ' ';
-    }
-    bar[width] = '\0';
-    printf("\rLoading |%s| %lld/%lld tensors, %7.2f%s/s\033[K%s", bar, completed, total,
-           speed_mb >= 1024.0 ? speed_mb / 1024.0 : speed_mb, speed_mb >= 1024.0 ? "GB" : "MB",
-           completed >= total ? "\n" : "");
-    fflush(stdout);
+    if (sd_is_quiet || sddebugmode <= 0 || completed <= 0) return;
+    kcpp_sd::sd_raw_log(sd_format("%s: %lld/%lld tiles",
+                                  phase, (long long) completed, (long long) total));
 }
 
 static void generation_progress_callback(const sd_generation_progress_t* progress, void* data)
@@ -901,8 +879,7 @@ static void generation_progress_callback(const sd_generation_progress_t* progres
             }
             geninfo.gendata.step_time = get_time_delta(geninfo.start_time);
             const auto* sampling = static_cast<const sd_sampling_progress_t*>(progress->stage_data);
-            /* TODO: currently we can't do any printing on the callback, or we'll get a crash */
-            //render_progress_line("Generating image", completed, total, sampling ? sampling->step_seconds : 0.f);
+            render_progress_status("Generating image", completed, total, sampling ? sampling->step_seconds : 0.f);
             // the preview frames ride on the sampling event (the unified
             // progress API has no separate preview callback)
             if (geninfo.preview_enabled && sampling != nullptr) {
@@ -910,9 +887,7 @@ static void generation_progress_callback(const sd_generation_progress_t* progres
             }
         } else if (stage == "tiling") {
             const char* phase = geninfo.gendata.status == 3 ? "Decoding (tiling)" : "Encoding (tiling)";
-            //render_tiling_line(phase, completed, total);
-        } else if (stage == "loading") {
-            //render_loading_line(static_cast<const sd_loading_progress_t*>(progress->stage_data), completed, total);
+            render_tiling_status(phase, completed, total);
         } else if (stage == "vae_decode") {
             geninfo.gendata.status = 3;
         }
