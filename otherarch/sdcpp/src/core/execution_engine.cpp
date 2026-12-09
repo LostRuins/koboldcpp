@@ -36,6 +36,7 @@ namespace sd {
         ggml_status last_compute_status_ = GGML_STATUS_FAILED;
         Tensor<float> output_;
         std::string device_memory_error_;
+        AllocStatus failure_ = AllocStatus::Failed;
 
         using GraphCutPlan = ggml_graph_cut::Plan;
         ggml_tensor* canonical_param_tensor(ggml_tensor* tensor);
@@ -54,6 +55,11 @@ namespace sd {
         bool execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights);
         bool execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
         bool is_multi_device() const { return !session_.extra_backends_.empty(); }
+        void record_failure(AllocStatus status) {
+            GGML_ASSERT(status != AllocStatus::Success);
+            failure_             = status;
+            last_compute_status_ = status == AllocStatus::Failed ? GGML_STATUS_FAILED : GGML_STATUS_ALLOC_FAILED;
+        }
         size_t retained_runtime_buffer_bytes(ggml_backend_t backend) const { return session_.resident_bytes(backend); }
         void sync_runtime_residency() { engine_.sync_residency(session_); }
 
@@ -79,9 +85,9 @@ namespace sd {
 
         ComputeResult run() {
             if (!execute_graph(task_.graph, task_.n_threads, task_.no_return, task_.read_outputs)) {
-                return {last_compute_status_, {}, std::move(device_memory_error_)};
+                return {last_compute_status_, {}, std::move(device_memory_error_), failure_};
             }
-            return {GGML_STATUS_SUCCESS, std::move(output_), {}};
+            return {GGML_STATUS_SUCCESS, std::move(output_), {}, AllocStatus::Success};
         }
     };
 
@@ -412,9 +418,12 @@ namespace sd {
         auto assign_nodes = [&](ggml_backend_sched_t scheduler, ggml_cgraph* copy) {
             pin_multi_device_nodes(scheduler, copy, graph);
         };
-        return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device(), [&](size_t bytes, bool require_available) {
+        auto ensure_host_memory = [&](size_t bytes, bool require_available) {
             return manager_ == nullptr || manager_->ensure_host_memory(bytes, task_.weights, 0, require_available);
-        });
+        };
+        // Whole-graph probes can be much larger than any segment that will actually run.
+        return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device(),
+                                           external_outputs != nullptr, ensure_host_memory);
     }
 
     std::vector<DeviceMemoryRequest> GraphExecution::memory_requests(
@@ -555,8 +564,7 @@ namespace sd {
         const auto params       = collect_used_param_tensors(graph);
         const auto& cached_plan = resolve_graph_cut_plan(graph);
         auto manager            = manager_;
-        const bool can_segment  = !is_multi_device() && !sd_backend_is_cpu(session_.backend_) &&
-                                  session_.segmented_compute_ &&
+        const bool can_segment  = session_.can_segment_graph() && !sd_backend_is_cpu(session_.backend_) &&
                                   cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
         // An empty workspace request is a lower bound on the full graph's memory demand.
         bool segmented = can_segment && !fits(memory_requests({{session_.backend_, 0}}, 0), params, DeviceMemoryCheck::Reclaimable);
@@ -627,7 +635,7 @@ namespace sd {
             auto fail_segment   = [&](const char* phase) {
                 auto message = sd_format("%s segment %zu/%zu (%s) failed during %s", task_.description.c_str(),
                                          index + 1, plan.segments.size(), segment.group_name.c_str(), phase);
-                if (task_.capacity_failure_recoverable && !device_memory_error_.empty())
+                if (task_.capacity_failure_recoverable && failure_ == AllocStatus::DeviceAllocFailed)
                     LOG_INFO("%s", message.c_str());
                 else
                     LOG_ERROR("%s", message.c_str());
@@ -653,6 +661,7 @@ namespace sd {
                 ~SegmentCleanup() {
                     if (!runner.session_.workspace_.segment_end()) {
                         runner.last_compute_status_ = GGML_STATUS_FAILED;
+                        runner.failure_             = AllocStatus::Failed;
                     }
                     bindings.restore();
                     weights.segment_end();
@@ -690,27 +699,25 @@ namespace sd {
                     }
                 }
                 if (fits(requests, weights.params(index), DeviceMemoryCheck::Inspect)) {
-                    return true;
+                    return AllocStatus::Success;
                 }
                 // Shrinking the retained workspace is the last resort; later segments regrow it.
                 auto quiet_requests = requests;
                 for (auto& request : quiet_requests) {
                     request.quiet = true;
                 }
-                if (weights.ensure_segment_capacity(index, quiet_requests, nullptr)) {
-                    return true;
+                if (weights.ensure_segment_capacity(index, quiet_requests, nullptr) == AllocStatus::Success) {
+                    return AllocStatus::Success;
                 }
                 if (session_.workspace_.release_excess(measurement)) {
                     sync_runtime_residency();
                     requests = memory_requests(measurement.buffers, new_cache_bytes);
                 }
-                const bool ready = weights.ensure_segment_capacity(index, requests, &device_memory_error_);
-                if (!ready && manager != nullptr) {
-                    last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
-                }
-                return ready;
+                return weights.ensure_segment_capacity(index, requests, &device_memory_error_);
             };
-            if (!weights.segment_start(index, ensure_capacity)) {
+            const auto prepared = weights.segment_start(index, ensure_capacity);
+            if (prepared != AllocStatus::Success) {
+                record_failure(prepared);
                 return fail_segment("weight preparation");
             }
             segment_progress.weights_ready(index + 1);
@@ -719,11 +726,14 @@ namespace sd {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                 return fail_segment("workspace preparation");
             }
-            if (!ensure_capacity()) {
+            const auto capacity = ensure_capacity();
+            if (capacity != AllocStatus::Success) {
+                record_failure(capacity);
                 return fail_segment("workspace capacity check");
             }
-            if (!session_.cut_cache_.bind_outputs(cache_outputs)) {
-                last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+            const auto bound = session_.cut_cache_.bind_outputs(cache_outputs);
+            if (bound != AllocStatus::Success) {
+                record_failure(bound);
                 return fail_segment("output cache allocation");
             }
             new_cache_bytes         = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
@@ -741,9 +751,11 @@ namespace sd {
 #endif
                 return manager == nullptr || manager->ensure_host_memory(bytes, weights.params(index), device_commit, require_available);
             };
-            if (!session_.workspace_.allocate(
-                    segment_graph, measurement, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) { pin_multi_device_nodes(scheduler, current); }, ensure_host_memory)) {
-                last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+            const auto allocated = session_.workspace_.allocate(
+                segment_graph, measurement, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) { pin_multi_device_nodes(scheduler, current); },
+                ensure_host_memory);
+            if (allocated != AllocStatus::Success) {
+                record_failure(allocated);
                 return fail_segment("workspace allocation");
             }
             for (const auto& size : measurement.buffers) {
@@ -752,7 +764,9 @@ namespace sd {
             if (session_.workspace_.scheduler() != nullptr) {
                 track_compute_buffer(session_.workspace_.cpu_backend());
             }
-            if (!ensure_capacity()) {
+            const auto allocated_capacity = ensure_capacity();
+            if (allocated_capacity != AllocStatus::Success) {
+                record_failure(allocated_capacity);
                 return fail_segment("allocated capacity check");
             }
             copy_data_to_backend_tensor(segment_graph);
@@ -766,11 +780,11 @@ namespace sd {
                 return fail_segment("execution");
             }
             auto cache_status = session_.cache_.capture(segment_graph);
-            if (cache_status == GGML_STATUS_SUCCESS) {
+            if (cache_status == AllocStatus::Success) {
                 cache_status = session_.cut_cache_.capture(graph, segment, task_.description.c_str());
             }
-            if (cache_status != GGML_STATUS_SUCCESS) {
-                last_compute_status_ = cache_status;
+            if (cache_status != AllocStatus::Success) {
+                record_failure(cache_status);
                 return fail_segment("output caching");
             }
             sync_runtime_residency();
@@ -928,7 +942,7 @@ namespace sd {
         }
     }
 
-    bool ExecutionEngine::ensure_capacity(
+    AllocStatus ExecutionEngine::ensure_capacity(
         DeviceResidencyManager& manager,
         const DeviceMemoryRequest& request,
         const std::vector<ggml_tensor*>& required_params,
@@ -946,10 +960,10 @@ namespace sd {
         };
         const auto initial = capacity();
         if (!initial.valid) {
-            return false;
+            return AllocStatus::Failed;
         }
         if (initial.fits()) {
-            return true;
+            return AllocStatus::Success;
         }
         // Weight copies go first: a copy demoted once is cheap to drop later, while compute
         // buffers are reused by every graph.
@@ -958,7 +972,7 @@ namespace sd {
         protected_weights.insert(protected_weights.end(), required_params.begin(), required_params.end());
         for (const auto& block : candidates) {
             if (manager.evict_compute_backend_block(block, prefetch_buffer, &protected_weights) && capacity().fits(true)) {
-                return true;
+                return AllocStatus::Success;
             }
         }
         for (auto& entry : sessions_) {
@@ -966,13 +980,13 @@ namespace sd {
             if (session.owner_id() != request.owner_id && !session.executing_ && session.workspace_.release()) {
                 sync_residency(session);
                 if (capacity().fits(true)) {
-                    return true;
+                    return AllocStatus::Success;
                 }
             }
         }
         auto available = capacity();
         if (available.fits(true)) {
-            return true;
+            return AllocStatus::Success;
         }
         if (sd_backend_is(request.compute_backend, "Vulkan") && available.fits_budget()) {
             ggml_backend_synchronize(request.compute_backend);
@@ -981,7 +995,7 @@ namespace sd {
             do {
                 available = capacity();
                 if (available.fits(true)) {
-                    return true;
+                    return AllocStatus::Success;
                 }
                 if (!available.fits_budget()) {
                     break;
@@ -990,12 +1004,15 @@ namespace sd {
             } while (std::chrono::steady_clock::now() < deadline);
         }
         if (request.quiet) {
-            return false;
+            return available.valid ? backend_alloc_failure(request.compute_backend) : AllocStatus::Failed;
         }
         available = manager.inspect_compute_backend_capacity(request, required_params, DeviceMemoryCheck::Inspect,
                                                              !request.recoverable);
+        if (!available.valid) {
+            return AllocStatus::Failed;
+        }
         if (available.fits(true))
-            return true;
+            return AllocStatus::Success;
         const bool budget_allows = available.fits_budget();
         const auto device_bytes  = available.available_device_bytes == SIZE_MAX
                                        ? std::string("unknown")
@@ -1009,16 +1026,16 @@ namespace sd {
                                              available.required_budget_bytes / (1024.0 * 1024.0), device_bytes.c_str(), budget_bytes.c_str());
         if (budget_allows) {
             LOG_WARN("%s. Continuing with the backend allocation", message.c_str());
-            return true;
+            return AllocStatus::Success;
         }
         if (request.recoverable)
             LOG_INFO("%s", message.c_str());
         else
             LOG_WARN("%s", message.c_str());
-        if (device_memory_error != nullptr && available.valid) {
+        if (device_memory_error != nullptr) {
             *device_memory_error = std::move(message);
         }
-        return false;
+        return backend_alloc_failure(request.compute_backend);
     }
 
     void ExecutionEngine::trim_buffer_pool(const DeviceResidencyManager& manager,
@@ -1120,7 +1137,8 @@ namespace sd {
                       ggml_backend_name(session.backend_));
         }
         if (!session.workspace_.segment_end()) {
-            result.status = GGML_STATUS_FAILED;
+            result.status  = GGML_STATUS_FAILED;
+            result.failure = AllocStatus::Failed;
         }
         const bool success = result.status == GGML_STATUS_SUCCESS;
         session.cache_.graph_end(success);

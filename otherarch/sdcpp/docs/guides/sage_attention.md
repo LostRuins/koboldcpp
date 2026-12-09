@@ -4,8 +4,10 @@ DGL versions of the generation examples are linked below. Edit each script's
 `var` block and follow the [DGL run instructions](../dgl/README.md).
 
 
-`--sage-attn` enables native CUDA SageAttention in the diffusion model, including
-the high-noise diffusion model when present. Python, PyTorch, and Triton are not
+`--attn-type sage` (alias `--sage-attn`) enables native CUDA SageAttention in the
+diffusion model, including the high-noise diffusion model when present.
+`--attn-type int8` (alias `i8`) enables the [INT8 attention](#int8-attention)
+kernel instead. Python, PyTorch, and Triton are not
 required at build time or runtime.
 
 The sd.cpp CUDA extension registers SageAttention through GGML's generic
@@ -36,18 +38,21 @@ cmake --build build --config Release
 
 No separate SageAttention build option is needed. Upstream GGML builds do not
 support it. A system GGML must include the matching patched API and CUDA
-backend. Enabling `--sage-attn` with an unavailable build or diffusion device
-reports an error. Building with CUDA 12.4 selects SageAttention2 on an RTX 4090;
+backend. Requesting `sage` or `int8` with an unavailable build or diffusion
+device reports an error when the diffusion model loads. Building with CUDA 12.4 selects SageAttention2 on an RTX 4090;
 rebuild with CUDA 12.8 or newer to use SageAttention2++.
 
 ## Use
 
-Add `--sage-attn` to enable SageAttention. For example,
-from the build directory:
+Add `--attn-type sage` to enable SageAttention or `--attn-type int8` for INT8
+attention. Other modules use automatic flash attention selection; module
+assignments such as `--attn-type int8,te=off` still apply. See
+[Backend selection](backend.md#attention-type---attn-type) for the merge rules.
+For example, from the build directory:
 
 ```powershell
 .\bin\Release\sd-cli.exe -M vid_gen --diffusion-model  ..\models\diffusion_models\Wan2.2-T2V-A14B-LowNoise-Q8_0.gguf --high-noise-diffusion-model  ..\models\diffusion_models\Wan2.2-T2V-A14B-HighNoise-Q8_0.gguf --vae ..\models\vae\wan_2.1_vae.safetensors --t5xxl ..\models\text_encoders\umt5-xxl-encoder-Q8_0.gguf  -p "a lovely cat" --cfg-scale 3.5 --sampling-method euler --steps 10 --high-noise-steps 8 -v -n "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，
-形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走" -W 832 -H 480 --offload-to-cpu --video-frames 33 --sage-attn
+形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走" -W 832 -H 480 --offload-to-cpu --video-frames 33 --attn-type sage
 ```
 
 
@@ -56,7 +61,7 @@ SageAttention currently handles unmasked attention with head dimensions from
 and multiple batches. Dimensions below 64 are zero-padded to 64; dimensions
 between 65 and 127 are zero-padded to 128. The original softmax scale is preserved,
 and the output is cropped back to the original dimension. Other attention
-operations fall back to FlashAttention when supported, then ordinary attention.
+operations in the diffusion model use FlashAttention.
 SageAttention takes precedence over FlashAttention in diffusion. Existing attention scaling overrides remain effective.
 
 Attention quantization changes numerical results. Compare image quality and
@@ -66,7 +71,26 @@ speed, and report model loading and first-step initialization separately.
 Quantization, smoothing, and format conversion costs are included in generation
 time, so short sequences may not benefit.
 
-Library callers set `sage_attn` with `sd_opt_set_bool(ctx_opt, "sage_attn", true)`
-before `sd_ctx_create()`. Context creation fails if the requested feature is
-unavailable. Create options with `sd_ctx_opt_create()`.
-Rebuild library callers against the updated public header.
+Library callers set `attn_type` with
+`sd_opt_set_string(ctx_opt, "attn_type", "sage")` (or `"int8"`) before
+`sd_ctx_create()`. Context creation loads no models, so an unavailable feature
+is reported by the generation call that loads the diffusion model. Create options with `sd_ctx_opt_create()`. The former
+`sd_opt_set_bool(ctx_opt, "sage_attn", true)` still works when `attn_type` is
+unset.
+
+## INT8 attention
+
+`--attn-type int8` uses INT8 for both matrix products: per-thread INT8 Q/K as in
+SageAttention, and unsigned 8-bit probabilities times signed INT8 V with INT32
+accumulation. It is selected explicitly; `sage` never chooses it automatically.
+
+| Property | INT8 attention |
+| --- | --- |
+| GPU | SM75 (Turing) or newer, CUDA 12.0 or newer. SM75 splits each `m16n8k32` INT8 MMA into four `m8n8k16` instructions and uses synchronous shared-memory loads. |
+| Head dimension | 1 through 256; padded to 64, 128, or 256 |
+| Masks | Additive masks broadcastable as `[Lk, 1 or Lq, planes, 1]`. Fully masked 64-key blocks are skipped. |
+| V quantization | Per-channel mean subtraction and symmetric INT8 scale; the mean is added back to the output |
+| Q/K preprocessing | K smoothing and a fixed randomized Hadamard rotation of Q and K, which spreads channel outliers before quantization and leaves `QK^T` unchanged |
+
+Rows whose keys are all masked output zero, as CPU flash attention does; ordinary
+attention produces NaN for them.

@@ -39,8 +39,8 @@ sd::Tensor<float> sd::apply_token_weights(sd::Tensor<float> hidden_states,
     return hidden_states;
 }
 
-void Conditioner::set_flash_attention_enabled(bool enabled) {
-    for_each_runner([enabled](GGMLRunner& runner) { runner.set_flash_attention_enabled(enabled); });
+void Conditioner::set_attention_type(SDAttentionType type) {
+    for_each_runner([type](GGMLRunner& runner) { runner.set_attention_type(type); });
 }
 
 void Conditioner::set_linear_i8_enabled(bool enabled) {

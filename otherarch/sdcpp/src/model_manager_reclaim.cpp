@@ -271,7 +271,7 @@ bool ModelManager::copy_params_storage_block(ParamsStorageBlock& block,
             DeviceMemoryRequest request{target, 0, bytes};
             request.quiet        = true;
             request.release_only = true;
-            fits                 = ensure_device_capacity(request, {}, {}, protected_params);
+            fits                 = reserve_device_capacity(request, {}, {}, protected_params) == sd::AllocStatus::Success;
         }
         if (!fits) {
             return false;

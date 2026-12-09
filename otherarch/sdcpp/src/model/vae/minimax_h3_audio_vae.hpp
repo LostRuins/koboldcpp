@@ -181,7 +181,7 @@ namespace MiniMaxH3 {
                                                       num_head,
                                                       mask,
                                                       false,
-                                                      ctx->flash_attn_enabled);
+                                                      ctx->attn_type);
             int64_t batch    = attn_out->ne[2] * attn_out->ne[3];
             attn_out         = ggml_reshape_4d(ctx->ggml_ctx, attn_out, head_dim, num_head, sequence, batch);
             attn_out         = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, attn_out, 1, 0, 2, 3));

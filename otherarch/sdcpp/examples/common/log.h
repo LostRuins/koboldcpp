@@ -27,14 +27,14 @@ class LogCallbackRegistration {
 public:
     LogCallbackRegistration(sd_log_cb_t callback, void* data)
         : callback_(callback), data_(data) {
-        sd_set_log_callback(callback_, data_);
+        sd_set_log_callback(callback_, data_, true);
     }
-    ~LogCallbackRegistration() { sd_set_log_callback(nullptr, nullptr); }
+    ~LogCallbackRegistration() { sd_set_log_callback(nullptr, nullptr, true); }
     LogCallbackRegistration(const LogCallbackRegistration&)            = delete;
     LogCallbackRegistration& operator=(const LogCallbackRegistration&) = delete;
 
     // Re-registering the callback waits for output queued by the previous phase.
-    void flush() const { sd_set_log_callback(callback_, data_); }
+    void flush() const { sd_set_log_callback(callback_, data_, true); }
 };
 
 std::string sd_basename(const std::string& path);

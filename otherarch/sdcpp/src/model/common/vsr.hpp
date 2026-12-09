@@ -166,7 +166,8 @@ namespace VSR {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, int heads) const {
             auto c = ctx->ggml_ctx;
 #ifndef SD_USE_UPSTREAM_GGML
-            if (ctx->flash_attn_enabled && windows.size() <= 4) {
+            // Sage and INT8 also take the window kernel: it beats them on gathered, masked tiles.
+            if (ctx->attn_type != SDAttentionType::DEFAULT && windows.size() <= 4) {
                 SDWindowAttentionParams params = {};
                 params.width                   = width;
                 params.height                  = height;
@@ -192,7 +193,7 @@ namespace VSR {
                 auto tk   = ggml_get_rows(c, k, ki);
                 auto tv   = ggml_get_rows(c, v, ki);
                 auto mask = inputs.input(ctx, tile.mask);
-                auto out  = ggml_ext_attention_ext(ctx, tq, tk, tv, heads, mask, false, ctx->flash_attn_enabled);
+                auto out  = ggml_ext_attention_ext(ctx, tq, tk, tv, heads, mask, false, ctx->attn_type);
                 out       = ggml_reshape_3d(c, out, out->ne[0], tile.width, tile.height);
                 row       = row ? ggml_concat(c, row, out, 1) : out;
                 row_width += tile.width;

@@ -39,6 +39,9 @@ namespace sd::api {
             execution.set("max_vram", settings.max_vram);
         if (settings.max_ram && *settings.max_ram)
             execution.set("max_ram", settings.max_ram);
+        if (settings.attn_type && *settings.attn_type &&
+            ((settings.flash_attn_mode && *settings.flash_attn_mode) || settings.flash_attn || settings.diffusion_flash_attn || settings.sage_attn))
+            LOG_WARN("attn_type is set; ignoring flash_attn_mode, flash_attn, diffusion_flash_attn and sage_attn");
         if (settings.rpc_servers && *settings.rpc_servers && !add_rpc_devices(settings.rpc_servers))
             throw dgl::Error(SD_STATUS_LOAD_FAILED, "cannot register RPC devices");
     }

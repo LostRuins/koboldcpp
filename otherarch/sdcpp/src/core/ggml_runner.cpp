@@ -165,6 +165,7 @@ bool GGMLRunner::runner_start() {
 void GGMLRunner::runner_end() {
     GGML_ASSERT(!graph_active_);
     execution_engine_->end(execution_session_);
+    token_tile_hint_.reset();
     free_compute_ctx();
     compute_ctx_buffer_.reset();
 }
@@ -191,8 +192,7 @@ GGMLRunnerContext GGMLRunner::get_context(ggml_cgraph* graph) {
     runner_ctx.ggml_ctx              = compute_ctx;
     runner_ctx.graph                 = graph;
     runner_ctx.backend               = runtime_backend;
-    runner_ctx.flash_attn_enabled    = flash_attn_enabled;
-    runner_ctx.sage_attn_enabled     = sage_attn_enabled;
+    runner_ctx.attn_type             = attn_type;
     runner_ctx.requantize_to_i8      = requantize_to_i8;
     runner_ctx.conv_scale            = conv_scale;
     runner_ctx.linear_scale          = linear_scale;
@@ -262,12 +262,65 @@ void GGMLRunner::cache(const std::string name, ggml_tensor* tensor, ggml_cgraph*
     }
 }
 
+std::optional<sd::Tensor<float>> GGMLRunner::compute_with_token_tiles(
+    const std::function<ggml_cgraph*(int64_t)>& build_graph,
+    const std::function<bool(int64_t)>& supports_tile,
+    const std::vector<int64_t>& shape_key,
+    int64_t largest_tile,
+    int64_t smallest_tile,
+    int n_threads) {
+    GGML_ASSERT(smallest_tile > 0 && largest_tile >= smallest_tile);
+    if (!can_segment_graph() || sd_backend_is_cpu(runtime_backend)) {
+        return compute([&] { return build_graph(0); }, n_threads, false);
+    }
+
+    const auto manager       = residency_manager.lock();
+    const size_t context_cap = manager ? manager->context_vram_limit(runtime_backend) : 0;
+    const size_t runner_cap  = execution_session_.max_backend_bytes();
+    const size_t budget      = context_cap && runner_cap ? std::min(context_cap, runner_cap) : std::max(context_cap, runner_cap);
+    const bool cached        = token_tile_hint_ && token_tile_hint_->budget == budget && token_tile_hint_->shape_key == shape_key &&
+                               (token_tile_hint_->rows == 0 ||
+                                (token_tile_hint_->rows >= smallest_tile && token_tile_hint_->rows <= largest_tile &&
+                                 supports_tile(token_tile_hint_->rows)));
+    int64_t rows             = cached ? token_tile_hint_->rows : 0;
+    auto smaller_tile        = [&](int64_t current) -> int64_t {
+        if (current == 0) {
+            return largest_tile;
+        }
+        return current > smallest_tile ? std::max(smallest_tile, current / 2) : 0;
+    };
+
+    struct RecoverableScope {
+        bool& flag;
+        const bool saved;
+        ~RecoverableScope() { flag = saved; }
+    } recoverable_scope{capacity_failure_recoverable, capacity_failure_recoverable};
+    for (;;) {
+        int64_t next = smaller_tile(rows);
+        while (next != 0 && !supports_tile(next)) {
+            next = smaller_tile(next);
+        }
+        capacity_failure_recoverable = recoverable_scope.saved || next != 0;
+        auto result                  = compute([&] { return build_graph(rows); }, n_threads, false);
+        if (last_compute_status_ == GGML_STATUS_SUCCESS) {
+            token_tile_hint_ = TokenTileHint{shape_key, budget, rows};
+            return result;
+        }
+        if (last_compute_failure_ != sd::AllocStatus::DeviceAllocFailed || next == 0) {
+            return result;
+        }
+        LOG_INFO("%s retrying device allocation with %lld tokens per tile", get_desc().c_str(), static_cast<long long>(next));
+        rows = next;
+    }
+}
+
 std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
                                                      int n_threads,
                                                      bool auto_runner_end,
                                                      bool no_return,
                                                      const std::function<bool()>& read_outputs) {
-    last_compute_status_ = GGML_STATUS_FAILED;
+    last_compute_status_  = GGML_STATUS_FAILED;
+    last_compute_failure_ = sd::AllocStatus::Failed;
     clear_device_memory_error();
     if (graph_active_) {
         LOG_ERROR("%s does not support reentrant graph execution", get_desc().c_str());
@@ -321,6 +374,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         auto result                       = execution_engine_->execute(execution_session_, task);
         last_compute_status_              = result.status;
         device_memory_error_              = std::move(result.device_memory_error);
+        last_compute_failure_             = result.failure;
         success                           = result.status == GGML_STATUS_SUCCESS;
         if (success) {
             return std::move(result.output);

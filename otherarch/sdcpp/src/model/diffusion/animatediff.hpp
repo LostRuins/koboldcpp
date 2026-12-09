@@ -61,7 +61,7 @@ namespace AnimateDiff {
             auto k = to_k->forward(ctx, x_pe);
             auto v = to_v->forward(ctx, x_pe);
 
-            auto a = ggml_ext_attention_ext(ctx, q, k, v, (int)num_heads, nullptr, false);
+            auto a = ggml_ext_attention_ext(ctx, q, k, v, (int)num_heads, nullptr, false, ctx->attn_type);
             return to_out->forward(ctx, a);
         }
     };
@@ -202,11 +202,11 @@ namespace AnimateDiff {
             auto motion = model_.motion(key);
             if (!motion)
                 return activation;
-            auto branch              = ctx;
-            branch.weight_adapter    = weight_adapter;
-            branch.linear_scale      = linear_scale;
-            branch.attn_scale        = attn_scale;
-            branch.sage_attn_enabled = sage_attn_enabled;
+            auto branch           = ctx;
+            branch.weight_adapter = weight_adapter;
+            branch.linear_scale   = linear_scale;
+            branch.attn_scale     = attn_scale;
+            branch.attn_type      = attn_type;
             return motion->forward(&branch, activation, frames);
         }
     };

@@ -27,7 +27,6 @@ ArgOptions DGLModeParams::get_options() {
         {"", "--script", "path to the .dgl program", 0, &script_path},
         {"", "--write-builtins", "write the DGL built-in catalog to a file", 0, &write_builtins_path},
         {"", "--check-builtins", "verify a file against the DGL built-in catalog", 0, &check_builtins_path},
-        {"", "--max-ram", "limit DGL context weight residency in GiB", 0, &max_ram},
     };
     options.bool_options = {
         {"", "--check", "check the DGL script without loading models", true, &check_only},
@@ -73,7 +72,7 @@ ArgOptions DGLModeParams::get_options() {
 
 bool DGLModeParams::has_options() const {
     return !script_path.empty() || !write_builtins_path.empty() || !check_builtins_path.empty() ||
-           !tensor_paths.empty() || !script_args.empty() || !max_ram.empty() || check_only || run_once.has_value() ||
+           !tensor_paths.empty() || !script_args.empty() || check_only || run_once.has_value() ||
            list_builtins || download.has_options();
 }
 
@@ -87,8 +86,8 @@ bool DGLModeParams::validate() const {
         LOG_ERROR("DGL mode requires exactly one of --script, --list-builtins, --write-builtins and --check-builtins");
         return false;
     }
-    if (script_path.empty() && (check_only || run_once.has_value() || !tensor_paths.empty() || !max_ram.empty())) {
-        LOG_ERROR("--check, --run-once, --tensor and --max-ram require --script");
+    if (script_path.empty() && (check_only || run_once.has_value() || !tensor_paths.empty())) {
+        LOG_ERROR("--check, --run-once and --tensor require --script");
         return false;
     }
     if (script_path.empty() && download.has_options()) {
@@ -304,10 +303,8 @@ int DGLModeParams::run(const SDContextParams& options,
             check_dgl(sd_dgl_ctx_set_progress_callback(context.get(), callback, userdata, &progress) == SD_STATUS_OK);
         }
         check_dgl(sd_dgl_ctx_set(context.get(), "embed_metadata", embed_metadata ? "on" : "off"));
-        if (!max_ram.empty())
-            check_dgl(sd_dgl_ctx_set(context.get(), "max_ram", max_ram.c_str()));
         sd_dgl_result_t* raw_result = nullptr;
-        const auto status = sd_dgl_run(context.get(), source.c_str(), nullptr, 0, &raw_result);
+        const auto status           = sd_dgl_run(context.get(), source.c_str(), nullptr, 0, &raw_result);
         log_callback.flush();
         check_dgl(status == SD_STATUS_OK);
         std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_free)> result(raw_result, sd_dgl_result_free);

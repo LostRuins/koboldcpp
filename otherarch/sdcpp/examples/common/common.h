@@ -162,6 +162,7 @@ struct SDContextParams {
     std::optional<std::string> sampler_rng_type;
     bool offload_params_to_cpu = false;
     std::optional<std::string> max_vram;
+    std::optional<std::string> max_ram;
     std::optional<bool> disable_prefetch;
     std::optional<bool> disable_segmented_compute;
     std::optional<bool> eager_load;
@@ -180,9 +181,10 @@ struct SDContextParams {
     bool control_net_cpu = false;
     bool clip_on_cpu     = false;
     bool vae_on_cpu      = false;
-    std::optional<std::string> flash_attn_mode;
+    // --attn-type and its aliases append to this spec in command-line order; later defaults
+    // and module assignments override earlier ones.
+    std::optional<std::string> attn_type;
     std::optional<std::string> conv_direct_mode;
-    std::optional<bool> sage_attn;
     std::optional<std::string> linear_type;
     std::optional<bool> diffusion_conv_direct;
     std::optional<bool> vae_conv_direct;
@@ -206,6 +208,7 @@ struct SDContextParams {
     SDOptPtr to_context_opt();
     bool configure_dgl(sd_dgl_ctx_t* ctx) const;
     bool register_rpc_devices() const;
+    bool append_attn_type(const char* option, const std::string& spec);
 };
 
 struct SDGenerationParams {

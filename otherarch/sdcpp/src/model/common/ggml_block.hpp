@@ -157,14 +157,30 @@ public:
     }
 
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+        return forward_rows(ctx, x, 0, out_features);
+    }
+
+    ggml_tensor* forward_rows(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t begin, int64_t end) {
+        GGML_ASSERT(begin >= 0 && begin < end && end <= out_features);
+        const bool sliced = begin != 0 || end != out_features;
+        if (sliced && (ctx->weight_adapter || w4_convrot_kind)) {
+            // Adapter updates and W4 metadata still describe the complete output axis.
+            return ggml_ext_slice(ctx, forward(ctx, x), 0, begin, end, false);
+        }
+        auto select_rows = [&](ggml_tensor* tensor, int axis) {
+            return sliced ? ggml_ext_slice(ctx, tensor, axis, begin, end, false) : tensor;
+        };
         const bool force_prec_f32 = ggml_ext_force_prec_f32(ctx, this->force_prec_f32, precision_flags);
-        ggml_tensor* w            = params["weight"];
+        ggml_tensor* w            = select_rows(params["weight"], 1);
         const float scale         = ctx->linear_scale > 0.f ? ctx->linear_scale : this->scale;
         ggml_tensor* weight_scale = has_weight_scale ? params["weight_scale"] : nullptr;
-        w                         = ggml_ext_prepare_linear_weight(ctx, w, x, force_prec_f32);
-        ggml_tensor* b            = nullptr;
+        if (weight_scale != nullptr && weight_scale->ne[0] == out_features) {
+            weight_scale = select_rows(weight_scale, 0);
+        }
+        w              = ggml_ext_prepare_linear_weight(ctx, w, x, force_prec_f32);
+        ggml_tensor* b = nullptr;
         if (bias) {
-            b = params["bias"];
+            b = select_rows(params["bias"], 0);
         }
         ggml_tensor* linear_bias = has_weight_scale ? nullptr : b;
         ggml_tensor* out         = nullptr;

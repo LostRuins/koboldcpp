@@ -552,14 +552,23 @@ a separate file. `path` selects the main text encoder weights; use `clip_l_path`
 `clip_g_path` and `t5_path` when those components are in separate files.
 
 Component loaders accept `backend`, `params_backend`,
-`wtype`, `tensor_type_rules`, `split_mode`, `flash_attn_mode`, `conv_direct_mode`
-plus `sage_attn`. Pass one setting per loader parameter.
-Use `"auto"`, `"on"` or `"off"` for `flash_attn_mode` and `conv_direct_mode`.
+`wtype`, `tensor_type_rules`, `split_mode`, `attn_type` and `conv_direct_mode`.
+Pass one setting per loader parameter. `attn_type` accepts `"auto"`, `"flash"`,
+`"sage"`, `"int8"` (alias `"i8"`) or `"off"`; `"sage"` and `"int8"` select CUDA
+quantized attention in DiT and AnimateDiff models, and other loaders treat them as
+`"auto"`. See [SageAttention](guides/sage_attention.md). `conv_direct_mode` accepts
+`"auto"`, `"on"` or `"off"`. The former `flash_attn_mode` (`"auto"`, `"on"`, `"off"`)
+and `sage_attn` parameters remain as aliases; they are used when `attn_type` is
+`"auto"`, and each one that conflicts with a non-auto `attn_type` is an error;
+`flash_attn_mode = "on"` agrees with `"sage"` and `"int8"`. Alongside
+`sage_attn` or a quantized `attn_type`, `flash_attn_mode` selects attention for
+loaders without quantized attention.
 These options apply only to the model returned by that loader. For example:
 
 ```dgl
-unet = load_unet("sdxl.safetensors", flash_attn_mode = "on", conv_direct_mode = "off")
-vae = load_vae("sdxl.safetensors", flash_attn_mode = "off", conv_direct_mode = "on", conv_scale = 0.03125)
+unet = load_unet("sdxl.safetensors", attn_type = "flash", conv_direct_mode = "off")
+vae = load_vae("sdxl.safetensors", attn_type = "off", conv_direct_mode = "on", conv_scale = 0.03125)
+dit = load_dit("krea2.safetensors", attn_type = "int8")
 ```
 
 To place two components separately, set `backend = "cpu"` on the text encoder

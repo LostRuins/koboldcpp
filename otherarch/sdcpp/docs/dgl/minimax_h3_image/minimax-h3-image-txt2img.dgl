@@ -20,7 +20,7 @@ var {
 }
 
 fn main() {
-    model = load_dit(model_path, family = "minimax_h3_image", flash_attn_mode = "on", params_backend = "cpu")
+    model = load_dit(model_path, family = "minimax_h3_image", attn_type = "flash", params_backend = "cpu")
     text = load_text_encoder(text_path, family = "minimax_h3_image", params_backend = "cpu")
     vae = load_vae(vae_path, family = "minimax_h3_image", params_backend = "cpu")
 

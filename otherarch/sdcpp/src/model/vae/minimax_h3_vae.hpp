@@ -377,7 +377,7 @@ namespace MiniMaxH3VAE {
                                                     num_head,
                                                     nullptr,
                                                     true,
-                                                    ctx->flash_attn_enabled);
+                                                    ctx->attn_type);
             return to_out->forward(ctx, out);
         }
     };

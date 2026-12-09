@@ -123,6 +123,7 @@ namespace sd {
         const char* linear_type{};
         int conditioning_cache_size{};   // Maximum cached conditioning entries per context; 0 disables caching (default: 4)
         const char* flash_attn_mode{};   // on/off/auto or module assignments (e.g. "auto,te=off"); NULL/empty honors legacy flags.
+        const char* attn_type{};         // auto/flash/sage/int8/off or module assignments (e.g. "auto,diffusion=int8"); when set, flash_attn_mode, flash_attn, diffusion_flash_attn and sage_attn are ignored.
         const char* conv_direct_mode{};  // on/off/auto or diffusion/vae/controlnet assignments; NULL/empty honors legacy flags.
 
         ContextConfig();

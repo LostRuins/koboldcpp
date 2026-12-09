@@ -15,20 +15,20 @@
 // copies and commits them. Allocation, reading, leases, merges and rollback share one lifecycle,
 // so the flow and its intermediate state stay inside ModelManager.
 
-bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner) {
+sd::AllocStatus ModelManager::prepare_params_status(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner) {
     if (tensors.empty())
-        return true;
+        return sd::AllocStatus::Success;
     std::vector<TensorState*> states;
     if (!resolve_required_tensor_states(tensors, states))
-        return false;
+        return sd::AllocStatus::Failed;
     for (const auto* state : states) {
         if (state != nullptr && state->sources.empty()) {
             LOG_ERROR("required tensor '%s' is missing from model metadata", state->name.c_str());
-            return false;
+            return sd::AllocStatus::Failed;
         }
     }
     if (states.empty())
-        return true;
+        return sd::AllocStatus::Success;
 
     std::map<ggml_backend_t, std::vector<TensorState*>> by_compute;
     for (auto* state : states) {
@@ -77,12 +77,12 @@ bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors, uint
 
     // Readable copies of every weight. Merged copies are as large as their originals, so when
     // these do not fit, merging in batches would not fit at the end either.
-    const bool copies_ready = ensure_copies(states, nullptr, prefetch_owner);
+    const auto copies = ensure_copies(states, prefetch_owner);
     if (prefetch_owner)
         clear_prefetched_params(prefetch_owner);
-    if (!copies_ready) {
+    if (copies != sd::AllocStatus::Success) {
         release_unprepared(states);
-        return false;
+        return copies;
     }
 
     // Merge pending LoRA versions, then commit them on the copies written. The merge leases the
@@ -129,7 +129,13 @@ bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors, uint
             } restore{*this, yielding, use_epoch};
             capacity_failure = false;
             capacity_error.clear();
-            merged = merge(states, capacity_failure, capacity_error) && ensure_copies(states);
+            merged = merge(states, capacity_failure, capacity_error);
+            if (merged) {
+                const auto restored = ensure_copies(states);
+                if (restored != sd::AllocStatus::Success) {
+                    return restored;
+                }
+            }
         }
     }
     if (!merged && capacity_failure) {
@@ -142,8 +148,9 @@ bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors, uint
             merge_progress.clear();
             return merge(batch, failed, error);
         };
-        if (!merge_in_batches(states, merge_fresh))
-            return false;
+        const auto status = merge_in_batches(states, merge_fresh);
+        if (status != sd::AllocStatus::Success)
+            return status;
         lease_states(states, use_epoch);
         leases.held = true;
         if (const auto* missing = unmerged_weight(states)) {
@@ -151,17 +158,17 @@ bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors, uint
                 "immediate LoRA lost the merged copy of '%s': not enough RAM to keep merged weights off the device "
                 "(raise --max-ram or use --lora-apply-mode at_runtime)",
                 missing->name.c_str());
-            return false;
+            return sd::AllocStatus::Failed;
         }
     } else if (!merged) {
-        return false;
+        return sd::AllocStatus::Failed;
     }
     leases.held = false;
     check_residency();
-    return true;
+    return sd::AllocStatus::Success;
 }
 
-bool ModelManager::merge_in_batches(const std::vector<TensorState*>& states, const MergeFn& merge) {
+sd::AllocStatus ModelManager::merge_in_batches(const std::vector<TensorState*>& states, const MergeFn& merge) {
     // Only the batch being merged is leased, so the merge reclaims every other weight of the
     // request; merged copies leave the device through the merged RAM cache and stage again from it.
     const auto units            = pending_merges(states);
@@ -202,12 +209,13 @@ bool ModelManager::merge_in_batches(const std::vector<TensorState*>& states, con
     }
     // Stages, leases and merges one batch. Either step may run out of device memory; a failed
     // batch drops what it wrote.
-    auto merge_batch = [&](const std::vector<TensorState*>& batch, bool& capacity_failure, std::string& capacity_error) {
-        if (!ensure_copies(batch, &capacity_failure)) {
+    auto merge_batch = [&](const std::vector<TensorState*>& batch, std::string& capacity_error) {
+        const auto copies = ensure_copies(batch);
+        if (copies != sd::AllocStatus::Success) {
             release_unprepared(batch);
-            if (capacity_failure)
+            if (copies == sd::AllocStatus::DeviceAllocFailed)
                 capacity_error = "staging the batch's weights does not fit in device memory";
-            return false;
+            return copies;
         }
         lease_states(batch);
         struct BatchLeases {
@@ -220,8 +228,12 @@ bool ModelManager::merge_in_batches(const std::vector<TensorState*>& states, con
                     manager.abandon_merge(batch);
             }
         } leases{*this, batch};
-        leases.merged = merge(batch, capacity_failure, capacity_error);
-        return leases.merged;
+        bool capacity_failure = false;
+        leases.merged         = merge(batch, capacity_failure, capacity_error);
+        if (leases.merged) {
+            return sd::AllocStatus::Success;
+        }
+        return capacity_failure ? sd::AllocStatus::DeviceAllocFailed : sd::AllocStatus::Failed;
     };
     LOG_INFO("merging immediate LoRA in batches to fit device memory (%zu targets)", units.size());
     while (!batches.empty()) {
@@ -234,15 +246,15 @@ bool ModelManager::merge_in_batches(const std::vector<TensorState*>& states, con
             if (units[index].scale)
                 batch.push_back(units[index].scale);
         }
-        bool capacity_failure = false;
         std::string capacity_error;
-        if (merge_batch(batch, capacity_failure, capacity_error))
+        const auto status = merge_batch(batch, capacity_error);
+        if (status == sd::AllocStatus::Success)
             continue;
-        if (!capacity_failure)
-            return false;
+        if (status != sd::AllocStatus::DeviceAllocFailed)
+            return status;
         if (end - first == 1) {
             LOG_ERROR("immediate LoRA does not fit in device memory: %s", capacity_error.c_str());
-            return false;
+            return status;
         }
         const size_t middle = first + (end - first) / 2;
         batches.emplace_front(middle, end);
@@ -311,19 +323,17 @@ bool ModelManager::ready_for_compute(const TensorState& state) const {
             (state.param_source() == ParamSource::Backend && state.compute_backend == state.params_backend()));
 }
 
-bool ModelManager::ensure_copies(const std::vector<TensorState*>& states, bool* capacity_failure, uintptr_t prefetch_owner) {
+sd::AllocStatus ModelManager::ensure_copies(const std::vector<TensorState*>& states, uintptr_t prefetch_owner) {
     // Reclaims made for these weights may release some of them (reload bytes in the plan), so
     // loading repeats until a pass leaves every weight in place.
     for (int pass = 0; pass < 3; ++pass) {
         bool load_capacity = false, staging_capacity = false;
-        if (!load_tensors_to_params_backend(states, capacity_failure ? &load_capacity : nullptr, prefetch_owner) ||
+        if (!load_tensors_to_params_backend(states, &load_capacity, prefetch_owner) ||
             !stage_tensors_to_compute_backend(states, staging_capacity, prefetch_owner) || !ensure_host_capacity(0, states)) {
-            if (capacity_failure)
-                *capacity_failure = load_capacity || staging_capacity;
-            return false;
+            return load_capacity || staging_capacity ? sd::AllocStatus::DeviceAllocFailed : sd::AllocStatus::Failed;
         }
         if (std::all_of(states.begin(), states.end(), [&](const TensorState* state) { return ready_for_compute(*state); }))
-            return true;
+            return sd::AllocStatus::Success;
     }
     for (const auto* state : states) {
         if (!ready_for_compute(*state)) {
@@ -332,7 +342,7 @@ bool ModelManager::ensure_copies(const std::vector<TensorState*>& states, bool* 
             break;
         }
     }
-    return false;
+    return sd::AllocStatus::Failed;
 }
 
 void ModelManager::release_unprepared(const std::vector<TensorState*>& states) {
