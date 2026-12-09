@@ -413,7 +413,7 @@ struct SDLoadParams {
     std::string params_backend;
     std::string split_mode;
     std::string conv_direct_mode;
-    std::string flash_attn_mode;
+    std::string attn_type;
     std::string max_vram;
     std::string tensor_type_rules;
     int n_threads = -1;
@@ -2028,13 +2028,13 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         lp.tensor_type_rules = "^model.language_model.layers.[0-9]+.mlp.down_proj.weight=bf16";
     }
 
-    lp.flash_attn_mode = "off";
+    lp.attn_type = "off";
     if(klp.flash_attention) {
         if(bits.is_qwenimg) {
             // edit 14feb, breaks qwen image edit (moved from diffusion_engine)
-            lp.flash_attn_mode = "on,te=off";
+            lp.attn_type = "flash,te=off";
         } else {
-            lp.flash_attn_mode = "on";
+            lp.attn_type = "flash";
         }
     }
 
@@ -2113,7 +2113,7 @@ static const LoadI32 load_i32[] = {
 static const LoadBool load_bool[] = {
     {"use_mmap",           "enable_mmap",       &LoadParams::enable_mmap},
     {"auto_fit",           "auto_fit",          &LoadParams::auto_fit},
-    {"flash_attention",    "flash_attn_mode",   &LoadParams::flash_attention, false},
+    {"flash_attention",    "attn_type",         &LoadParams::flash_attention, false},
     {"taesd",              nullptr,             &LoadParams::taesd},
 };
 
@@ -2175,7 +2175,7 @@ static float get_default_eta(sample_method_t method) {
 }
 
 // resolve a per-module option the way the library's generation templates do:
-// backend/params_backend/split_mode/flash_attn_mode/conv_direct_mode are loader
+// backend/params_backend/split_mode/attn_type/conv_direct_mode are loader
 // arguments, so a spec such as "main=vulkan,te=cpu" must be reduced to the
 // value that applies to this module
 static std::string dgl_module_option(const std::string& spec, SDBackendModule module,
@@ -2207,7 +2207,7 @@ static std::string dgl_global_vars(const SDLoadParams& lp, const ModelDefinition
 // the loader arguments for one component, following the library's
 // component_bindings/loader_options (same values => same resource cache key).
 // Only the arguments that may differ between the components are kept here:
-// backend/params_backend/split_mode/flash_attn_mode/conv_direct_mode are
+// backend/params_backend/split_mode/attn_type/conv_direct_mode are
 // per-module assignment templates (e.g. "main=vulkan,te=cpu"), so each must be
 // reduced to the value that applies to this module. Defaults are filled in so
 // every argument is always present: DGL calls have no parameter splicing, and
@@ -2215,14 +2215,14 @@ static std::string dgl_global_vars(const SDLoadParams& lp, const ModelDefinition
 static nlohmann::json dgl_component_options(const SDLoadParams& lp, SDBackendModule module)
 {
     nlohmann::json options{{"backend", ""}, {"params_backend", ""}, {"split_mode", ""},
-                           {"flash_attn_mode", "auto"}, {"conv_direct_mode", "auto"}};
+                           {"attn_type", "auto"}, {"conv_direct_mode", "auto"}};
     for (const auto& [key, value] : std::map<std::string, const std::string*>{
              {"backend", &lp.backend}, {"params_backend", &lp.params_backend}, {"split_mode", &lp.split_mode}}) {
         const auto selected = dgl_module_option(*value, module);
         if (!selected.empty()) options[key] = selected;
     }
-    if (const auto mode = dgl_module_option(lp.flash_attn_mode, module, sd_parse_flash_attention_assignment); !mode.empty())
-        options["flash_attn_mode"] = mode;
+    if (const auto mode = dgl_module_option(lp.attn_type, module, sd_parse_attn_type_assignment); !mode.empty())
+        options["attn_type"] = mode;
     if (const auto mode = dgl_module_option(lp.conv_direct_mode, module, sd_parse_conv_direct_assignment); !mode.empty())
         options["conv_direct_mode"] = mode;
     return options;
@@ -2330,7 +2330,7 @@ static constexpr char dgl_loader_block[] = R"(
             , family = family, wtype = wtype
             , backend = unet_options.backend, params_backend = unet_options.params_backend
             , split_mode = unet_options.split_mode
-            , flash_attn_mode = unet_options.flash_attn_mode
+            , attn_type = unet_options.attn_type
             , conv_direct_mode = unet_options.conv_direct_mode
             , model_args = model_args
             , tensor_type_rules = tensor_type_rules)
@@ -2339,7 +2339,7 @@ static constexpr char dgl_loader_block[] = R"(
             , family = family, wtype = wtype
             , backend = unet_options.backend, params_backend = unet_options.params_backend
             , split_mode = unet_options.split_mode
-            , flash_attn_mode = unet_options.flash_attn_mode
+            , attn_type = unet_options.attn_type
             , conv_direct_mode = unet_options.conv_direct_mode
             , model_args = model_args
             , tensor_type_rules = tensor_type_rules)
@@ -2348,7 +2348,7 @@ static constexpr char dgl_loader_block[] = R"(
         , family = family, wtype = wtype
         , backend = text_encoder_options.backend, params_backend = text_encoder_options.params_backend
         , split_mode = text_encoder_options.split_mode
-        , flash_attn_mode = text_encoder_options.flash_attn_mode
+        , attn_type = text_encoder_options.attn_type
         , conv_direct_mode = text_encoder_options.conv_direct_mode
         , model_args = model_args
         , tensor_type_rules = tensor_type_rules
@@ -2363,7 +2363,7 @@ static constexpr char dgl_loader_block[] = R"(
             , family = family, wtype = wtype
             , backend = vae_options.backend, params_backend = vae_options.params_backend
             , split_mode = vae_options.split_mode
-            , flash_attn_mode = vae_options.flash_attn_mode
+            , attn_type = vae_options.attn_type
             , conv_direct_mode = vae_options.conv_direct_mode
             , model_args = model_args
             , tensor_type_rules = tensor_type_rules)
@@ -2372,7 +2372,7 @@ static constexpr char dgl_loader_block[] = R"(
             , family = family, wtype = wtype
             , backend = vae_options.backend, params_backend = vae_options.params_backend
             , split_mode = vae_options.split_mode
-            , flash_attn_mode = vae_options.flash_attn_mode
+            , attn_type = vae_options.attn_type
             , conv_direct_mode = vae_options.conv_direct_mode
             , model_args = model_args
             , tensor_type_rules = tensor_type_rules
@@ -2489,7 +2489,7 @@ static sd_ctx_t* create_sd_context(const LoadParams& lp, const std::set<std::str
     }
     sd_opt_check("eager_load", sd_opt_set_bool(opt, "eager_load", true));
     sd_opt_check("lora_apply_mode", sd_opt_set_string(opt, "lora_apply_mode", sd_lora_apply_mode_name(lp.lora_apply_mode)));
-    sd_opt_check("flash_attn_mode", sd_opt_set_string(opt, "flash_attn_mode", lp.flash_attn_mode.c_str()));
+    sd_opt_check("attn_type", sd_opt_set_string(opt, "attn_type", lp.attn_type.c_str()));
     for (const auto& f : load_str) {
         if (f.out != nullptr && !(lp.*f.p).empty()) {
             sd_opt_check(f.out, sd_opt_set_string(opt, f.out, (lp.*f.p).c_str()));
