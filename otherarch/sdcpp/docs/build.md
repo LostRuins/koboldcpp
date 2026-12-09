@@ -125,7 +125,7 @@ cmake --build . --config Release
 
 The sd.cpp SageAttention extension is included when using CUDA with patched
 GGML (`SD_USE_UPSTREAM_GGML=OFF`).
-See [SageAttention](guides/sage_attention.md) for GPU requirements and `--sage-attn` usage.
+See [SageAttention](guides/sage_attention.md) for GPU requirements and `--attn-type sage|int8` usage.
 
 This provides GPU acceleration using NVIDIA GPU. Make sure to have the CUDA toolkit installed. You can download it from your Linux distro's package manager (e.g. `apt install nvidia-cuda-toolkit`) or from here: [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads). Recommended to have at least 4 GB of VRAM.
 
@@ -260,6 +260,11 @@ mkdir build && cd build
 cmake .. -DSD_METAL=ON
 cmake --build . --config Release
 ```
+
+The Metal backend uses its own kernels for IM2COL, which the VAE convolutions
+use, and for large F32 and F16 copies (CONT and casts) in place of ggml's
+Metal kernels. They produce the same values. Set `SD_METAL_IM2COL_DISABLE=1`
+or `SD_METAL_COPY_DISABLE=1` to use ggml's kernels for comparison.
 
 ## Build with Vulkan
 

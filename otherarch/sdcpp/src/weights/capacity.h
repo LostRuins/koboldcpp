@@ -14,7 +14,7 @@ namespace sd::weights {
     public:
         virtual ~CapacityProvider() = default;
         // required: weights the allocation is for; protected_params stay through the reclaim.
-        virtual bool reserve(const DeviceMemoryRequest& request,
+        virtual AllocStatus reserve(const DeviceMemoryRequest& request,
                              const std::vector<ggml_tensor*>& required_params,
                              const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
                              const std::vector<ggml_tensor*>& protected_params,

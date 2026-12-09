@@ -9,13 +9,15 @@ eg.:
  - flux 768x768 ~600mb
  - SD2 768x768 ~1400mb
 
-`--flash-attn on|off|auto` controls flash attention. Its effect on speed depends
+`--attn-type auto|flash|off` controls flash attention. Its effect on speed depends
 on GPU architecture, backend, driver, model, and tensor shapes. Automatic
 selection uses backend rules and, for some paths, small probes; it does not
-guarantee the fastest end-to-end generation. Compare `on` and `off` with the
+guarantee the fastest end-to-end generation. Compare `flash` and `off` with the
 same model and generation settings over repeated runs, separating startup/probe
 time from steady-state generation time. See [backend selection](backend.md)
-for automatic selection rules and per-module overrides.
+for automatic selection rules and per-module overrides. On NVIDIA CUDA GPUs,
+`--attn-type sage` and `--attn-type int8` replace supported diffusion-model
+attention layers with quantized kernels; see [SageAttention](sage_attention.md).
 
 Watch for:
 ```
@@ -171,6 +173,7 @@ buffers, or 1 GiB on Windows CUDA. A graph that reuses its resident weights and
 workspace still checks the managed budget.
 
 - `--max-vram <GiB>` optionally lowers the live-memory limit. A positive value is a managed per-device budget, `0` uses the device's current free memory without an explicit budget, and a negative value snapshots free memory at startup while reserving that many GiB (`--max-vram -1` reserves about 1 GiB). Driver contexts and unrelated external allocations remain outside the managed budget.
+- `--max-ram <GiB>` caps host memory used by managed weight buffers in `sd-cli` and `sd-server`, including DGL runs. Use a nonnegative value. `0` disables the explicit cap. Temporary compute buffers are outside this budget.
 - `--disable-prefetch` disables asynchronous next-segment prefetch while retaining synchronous loading, eviction, and segmented execution.
 - `--disable-segmented-compute` forces monolithic graph execution for diagnostics or compatibility, even when the automatic memory check would select segments.
 

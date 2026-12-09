@@ -17,6 +17,7 @@
 #include "model/diffusion/minimax_h3_reference.hpp"
 
 struct GGMLRunner;
+enum class SDAttentionType;
 struct WeightAdapter;
 
 namespace sd {
@@ -129,7 +130,7 @@ public:
     virtual void set_graph_cut_layer_split_backend_vram_limits(const std::vector<size_t>& limits) {}
     virtual void get_layer_split_param_tensors(std::map<std::string, ggml_tensor*>& tensors) {}
     virtual void for_each_runner(const std::function<void(GGMLRunner&)>& visit) = 0;
-    void set_flash_attention_enabled(bool enabled);
+    void set_attention_type(SDAttentionType type);
     void set_linear_i8_enabled(bool enabled);
     virtual void set_scale_overrides(float linear_scale, float attn_scale) {}
     virtual void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) {}

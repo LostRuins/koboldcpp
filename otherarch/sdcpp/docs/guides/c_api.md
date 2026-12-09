@@ -179,11 +179,26 @@ The bundled CLI and server retain these modes as strings and pass them directly
 to setters. Enum parsers, enum name helpers, parameter configuration layouts and
 name tables are internal and are not exported by the shared library.
 
+## Logging
+
+Register a process-wide log callback with
+`sd_set_log_callback(callback, user_data, use_output_thread)`. Pass `false` to
+receive logs synchronously on their emitting threads, which can call the
+callback concurrently. Pass `true` to queue logs on the library's output
+thread. Normally, replacing or clearing a callback drains its queued logs and
+waits for its active invocations before returning. The caller can then release
+the previous `user_data`.
+
+Replacing or clearing a callback from inside a log callback or on the output
+thread discards pending deliveries to the previous callback and returns without
+waiting for its active invocations. Keep its `user_data` valid until those
+invocations finish.
+
 ## Progress and previews
 
-Register a progress callback on an idle context. Both context types use the
-same event and options. A DGL context borrowed from `sd_ctx_get_dgl_ctx()`
-shares the registration with its owning context.
+Register a progress callback on an idle generation, DGL, or upscaler context.
+All three use the same event and options. A DGL context borrowed from
+`sd_ctx_get_dgl_ctx()` shares the registration with its owning context.
 
 ```c
 const sd_progress_options_t options = {
@@ -195,6 +210,10 @@ sd_status_t status = sd_ctx_set_progress_callback(ctx, callback, user_data, &opt
 /* Clear registration when idle. */
 sd_ctx_set_progress_callback(ctx, NULL, NULL, NULL);
 ```
+
+After `sd_upscaler_create()`, call
+`sd_upscaler_set_progress_callback(upscaler, callback, user_data, NULL)` to
+receive upscaling progress events and suppress the built-in tile progress bars.
 
 With a callback registered, set `console_progress` to keep the library's
 progress bars visible. A null options pointer subscribes to progress with
@@ -414,6 +433,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | Key | Setter type | Operation |
 | --- | --- | --- |
 | `attn_scale` | `float` | context |
+| `attn_type` | `string` | context |
 | `audio_encoder_path` | `string` | context |
 | `audio_vae_path` | `string` | context |
 | `auto_fit` | `bool` | context |

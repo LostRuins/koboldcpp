@@ -37,6 +37,7 @@ namespace sd {
         ggml_status status = GGML_STATUS_FAILED;
         Tensor<float> output;
         std::string device_memory_error;
+        AllocStatus failure = AllocStatus::Failed;
     };
 
     class ExecutionSession {
@@ -74,7 +75,9 @@ namespace sd {
 
         RunnerCache& cache() { return cache_; }
         bool started() const { return started_; }
+        bool can_segment_graph() const { return segmented_compute_ && extra_backends_.empty(); }
         size_t compute_bytes() const { return workspace_.bytes(backend_); }
+        size_t max_backend_bytes() const { return max_backend_bytes_; }
         void clear_plan_cache() { plan_cache_.graph_cut_plans.clear(); }
         void set_max_backend_bytes(size_t bytes) { max_backend_bytes_ = bytes; }
         void set_layer_split_enabled(bool enabled);
@@ -100,19 +103,20 @@ namespace sd {
         void end(ExecutionSession& session);
         void clear_cache(ExecutionSession& session);
         void discard_graph(ExecutionSession& session);
-        bool ensure_capacity(DeviceResidencyManager& manager,
-                             const DeviceMemoryRequest& request,
-                             const std::vector<ggml_tensor*>& required_params,
-                             const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-                             const std::vector<ggml_tensor*>& protected_params,
-                             std::string* device_memory_error = nullptr);
-        bool reserve(const DeviceMemoryRequest& request,
-                     const std::vector<ggml_tensor*>& required_params,
-                     const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-                     const std::vector<ggml_tensor*>& protected_params,
-                     std::string* device_memory_error) override {
-            return manager_ && ensure_capacity(*manager_, request, required_params, preferred_eviction_order, protected_params,
-                                               device_memory_error);
+        AllocStatus ensure_capacity(DeviceResidencyManager& manager,
+                                    const DeviceMemoryRequest& request,
+                                    const std::vector<ggml_tensor*>& required_params,
+                                    const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                                    const std::vector<ggml_tensor*>& protected_params,
+                                    std::string* device_memory_error = nullptr);
+        AllocStatus reserve(const DeviceMemoryRequest& request,
+                            const std::vector<ggml_tensor*>& required_params,
+                            const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                            const std::vector<ggml_tensor*>& protected_params,
+                            std::string* device_memory_error) override {
+            return manager_ ? ensure_capacity(*manager_, request, required_params, preferred_eviction_order, protected_params,
+                                              device_memory_error)
+                            : AllocStatus::Failed;
         }
         // Graphs, input data and output callbacks remain borrowed until execute returns.
         ComputeResult execute(ExecutionSession& session, const ComputeTask& task);

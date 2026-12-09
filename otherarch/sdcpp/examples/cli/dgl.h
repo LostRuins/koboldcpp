@@ -23,7 +23,6 @@ struct DGLModeParams {
     std::string script_path;
     std::string write_builtins_path;
     std::string check_builtins_path;
-    std::string max_ram;
     std::vector<std::pair<std::string, std::string>> tensor_paths;
     DGLScriptArgs script_args;
     bool check_only = false;

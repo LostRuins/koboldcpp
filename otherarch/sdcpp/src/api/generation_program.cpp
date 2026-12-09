@@ -47,15 +47,28 @@ namespace sd::api {
             if (!selected.empty())
                 options[key] = selected;
         }
-        auto flash = module_option(settings.flash_attn_mode, module, sd_parse_flash_attention_assignment);
-        if (flash.empty()) {
-            if (settings.flash_attn)
-                flash = "on";
-            else if (settings.diffusion_flash_attn)
-                flash = module == SDBackendModule::DIFFUSION ? "on" : "off";
+        std::string attn;
+        if (settings.attn_type && *settings.attn_type) {
+            SDBackendAssignment assignment;
+            std::string error;
+            if (!sd_parse_attn_type_assignment(settings.attn_type, &assignment, &error))
+                throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, error);
+            attn = sd_attn_type_for_module(assignment, module);
+        } else {
+            auto flash = module_option(settings.flash_attn_mode, module, sd_parse_flash_attention_assignment);
+            if (flash.empty()) {
+                if (settings.flash_attn)
+                    flash = "on";
+                else if (settings.diffusion_flash_attn)
+                    flash = module == SDBackendModule::DIFFUSION ? "on" : "off";
+            }
+            attn = flash == "on" ? "flash" : flash == "off" ? "off"
+                                                            : "";
+            if (module == SDBackendModule::DIFFUSION && settings.sage_attn)
+                attn = "sage";
         }
-        if (!flash.empty())
-            options["flash_attn_mode"] = flash;
+        if (!attn.empty() && attn != "auto")
+            options["attn_type"] = attn;
         auto conv = module_option(settings.conv_direct_mode, module, sd_parse_conv_direct_assignment);
         if (conv.empty() && (module == SDBackendModule::VAE ? settings.vae_conv_direct : settings.diffusion_conv_direct))
             conv = "on";
@@ -70,8 +83,6 @@ namespace sd::api {
             options["linear_scale"] = settings.linear_scale;
         if (settings.attn_scale)
             options["attn_scale"] = settings.attn_scale;
-        if (module == SDBackendModule::DIFFUSION && settings.sage_attn)
-            options["sage_attn"] = true;
         return options;
     }
 

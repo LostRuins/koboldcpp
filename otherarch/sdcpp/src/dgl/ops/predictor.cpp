@@ -311,7 +311,7 @@ namespace sd::dgl::ops {
                 };
                 auto* key   = input(kv.key);
                 auto* value = input(kv.value);
-                auto* image = ggml_ext_attention_ext(&ctx, query, key, value, heads, nullptr, false, ctx.flash_attn_enabled);
+                auto* image = ggml_ext_attention_ext(&ctx, query, key, value, heads, nullptr, false, ctx.attn_type);
                 output      = ggml_add(ctx.ggml_ctx, output, ggml_scale(ctx.ggml_ctx, image, strength));
             }
             return output;

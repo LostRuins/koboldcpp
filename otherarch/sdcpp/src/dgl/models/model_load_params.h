@@ -12,6 +12,14 @@ namespace sd::dgl::models {
                               On,
                               Off };
 
+    // Sage and Int8 apply to diffusion models and use flash attention for unsupported
+    // layers; other components use ModelLoadParams::fallback_attn_type.
+    enum class AttnType { Auto,
+                          Flash,
+                          Sage,
+                          Int8,
+                          Off };
+
     struct ModelLoadParams {
         std::string path;
         std::string weights_override;
@@ -23,9 +31,10 @@ namespace sd::dgl::models {
         sd_type_t wtype = SD_TYPE_COUNT;
         std::string tensor_type_rules;
         std::string model_args;
-        OperatorMode flash_attn_mode  = OperatorMode::Auto;
+        AttnType attn_type = AttnType::Auto;
+        // Replaces Sage and Int8 for components without quantized attention.
+        AttnType fallback_attn_type   = AttnType::Auto;
         OperatorMode conv_direct_mode = OperatorMode::Auto;
-        bool sage_attn                = false;
         bool linear_i8                = false;
         float conv_scale              = 0.f;
         float linear_scale            = 0.f;

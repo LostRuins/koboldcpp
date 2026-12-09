@@ -114,8 +114,7 @@ namespace sd::lora {
                     next = end;
                     continue;
                 }
-                capacity_failure = !lora->device_memory_error().empty() ||
-                                   lora->last_compute_status() == GGML_STATUS_ALLOC_FAILED;
+                capacity_failure = lora->device_capacity_failure();
                 if (capacity_failure && batch.size() == 1) {
                     progress.capacity_error = lora->device_memory_error().empty() ? "graph allocation failed"
                                                                                   : lora->device_memory_error();

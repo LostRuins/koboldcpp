@@ -84,11 +84,13 @@ Image and video generation release each model after its last use as well,
 except for image batches (`-b` greater than 1), which keep models loaded across
 the batch.
 
-`--flash-attn on|off|auto` defaults to `auto`, selecting flash attention for each
-compute backend during context creation. See [Backend selection](../../docs/guides/backend.md#flash-attention---flash-attn-onoffauto)
-for probing behavior.
-Use module assignments such as `--flash-attn auto,te=off,vae=on` to override
-individual modules.
+`--attn-type auto|flash|sage|int8|off` defaults to `auto`, selecting flash
+attention for each compute backend during context creation. `sage` and `int8`
+(alias `i8`) use CUDA quantized attention in the diffusion model. See
+[Backend selection](../../docs/guides/backend.md#attention-type---attn-type) for
+probing behavior and the aliases `--flash-attn`, `--sage-attn`, `--fa`, and
+`--diffusion-fa`. Use module assignments such as `--attn-type auto,te=off,vae=flash`
+to override individual modules.
 
 `--conv-direct on|off|auto` also defaults to `auto`, enabling direct convolution
 on backends with implicit GEMM implementations. Use `--conv-direct auto,vae=off`

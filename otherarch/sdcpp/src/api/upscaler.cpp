@@ -66,6 +66,18 @@ void sd_upscaler_free(sd_upscaler_t* upscaler) {
     delete upscaler;
 }
 
+sd_status_t sd_upscaler_set_progress_callback(sd_upscaler_t* upscaler, sd_generation_progress_cb_t callback, void* userdata, const sd_progress_options_t* options) {
+    return sd::api::call([&] {
+        if (!upscaler)
+            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "upscaler is required");
+        auto& context = upscaler->context;
+        std::unique_lock<std::recursive_mutex> lock(context.mutex, std::try_to_lock);
+        if (!lock.owns_lock() || context.executing)
+            return sd::api::error(SD_STATUS_BUSY, nullptr, "upscaler is busy");
+        return sd_dgl_ctx_set_progress_callback(&context.execution, callback, userdata, options);
+    });
+}
+
 int sd_upscaler_get_scale(const sd_upscaler_t* upscaler) {
     sd::api::clear_error();
     if (!upscaler || !upscaler->model) {

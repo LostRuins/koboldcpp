@@ -225,7 +225,7 @@ namespace SeedVR2 {
                 std::vector<ggml_tensor*> joined;
                 for (int i = 0; i < 3; ++i)
                     joined.push_back(ggml_concat(c, ggml_ext_slice(ctx, vp[i], 1, start, start + length), tp[i], 1));
-                auto out = ggml_ext_attention_ext(ctx, joined[0], joined[1], joined[2], heads, nullptr, false, ctx->flash_attn_enabled);
+                auto out = ggml_ext_attention_ext(ctx, joined[0], joined[1], joined[2], heads, nullptr, false, ctx->attn_type);
                 auto vo  = ggml_ext_slice(ctx, out, 1, 0, length);
                 auto to  = ggml_ext_slice(ctx, out, 1, length, length + txt->ne[1]);
                 video_windows.push_back(vo);

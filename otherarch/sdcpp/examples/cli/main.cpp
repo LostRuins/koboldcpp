@@ -768,7 +768,7 @@ int main(int argc, const char* argv[]) {
 
         if (sd_ctx == nullptr) {
             log_callback.flush();
-            LOG_INFO("sd_ctx_create failed");
+            LOG_ERROR("sd_ctx_create failed: %s", sd_get_last_error());
             return 1;
         }
 

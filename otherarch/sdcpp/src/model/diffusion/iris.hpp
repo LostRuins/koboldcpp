@@ -111,7 +111,7 @@ namespace Iris {
             } else {
                 q = ggml_reshape_3d(c, ggml_cont(c, ggml_permute(c, q, 0, 2, 1, 3)), head_dim, x->ne[1], heads * x->ne[2]);
                 k = ggml_reshape_3d(c, ggml_cont(c, ggml_permute(c, k, 0, 2, 1, 3)), head_dim, x->ne[1], heads * x->ne[2]);
-                x = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, true, ctx->flash_attn_enabled);
+                x = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, true, ctx->attn_type);
             }
             return std::dynamic_pointer_cast<Linear>(blocks["proj"])->forward(ctx, x);
         }

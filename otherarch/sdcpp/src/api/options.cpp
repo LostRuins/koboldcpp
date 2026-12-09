@@ -335,6 +335,14 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.choice("vae_format", &sd::ContextConfig::vae_format, parse_vae_format, SD_VAE_FORMAT_COUNT);
     ctx.choice("wtype", &sd::ContextConfig::wtype, str_to_sd_type, SD_TYPE_COUNT, true);
 
+    auto attn_type = parameter<std::string>(
+        "attn_type", ParamType::String, Context, [](const std::string& value, sd::OptConfig& config) { config.context.attn_type = value.c_str(); });
+    attn_type.valid = [](const ParamValue& value) {
+        SDBackendAssignment assignment;
+        return sd_parse_attn_type_assignment(std::get<std::string>(value), &assignment, nullptr);
+    };
+    attn_type.invalid_reason = "expected auto, flash, sage, int8 (i8), off, or module assignments such as auto,diffusion=int8; sage and int8 are diffusion-only";
+    specs.push_back(std::move(attn_type));
     specs.push_back(parameter<std::string>("backend", ParamType::String, Context | Upscaler, [](const std::string& value, sd::OptConfig& config) { config.context.backend = value.c_str(); }));
     specs.push_back(parameter<std::string>("conv_direct_mode", ParamType::String, Context, [](const std::string& value, sd::OptConfig& config) { config.context.conv_direct_mode = value.c_str(); }));
     specs.push_back(parameter<std::string>("diffusion_model_path", ParamType::String, Context, [](const std::string& value, sd::OptConfig& config) { config.context.diffusion_model_path = value.c_str(); }));

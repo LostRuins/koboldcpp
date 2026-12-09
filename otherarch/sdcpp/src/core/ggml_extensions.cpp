@@ -544,35 +544,68 @@ bool sd_ggml_w4_describe(const ggml_tensor* node, SDW4Operation* op) {
     return true;
 }
 
+static bool sage_shape_valid(const ggml_tensor* t) {
+    int64_t elements = 1;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] <= 0 || t->ne[d] > INT64_MAX / int64_t(sizeof(float)) / elements)
+            return false;
+        elements *= t->ne[d];
+    }
+    return true;
+}
+
+static void sage_mask_class_shape(const ggml_tensor* mask, int64_t block_rows, int64_t* ne) {
+    ne[0] = (mask->ne[0] + 63) / 64;
+    ne[1] = mask->ne[1] == 1 ? 1 : (mask->ne[1] + block_rows - 1) / block_rows;
+    ne[2] = mask->ne[2];
+    ne[3] = 1;
+}
+
+static bool sage_mask_valid(const ggml_tensor* mask) {
+    return mask && mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) && sage_shape_valid(mask) && mask->ne[3] == 1;
+}
+
 static bool sage_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
-    if (count != 3 || !attributes)
+    if ((count != 3 && count != 5) || !attributes)
         return false;
     SDSageAttentionParams params;
     std::memcpy(&params, attributes, sizeof(params));
-    if (!std::isfinite(params.scale) || params.scale <= 0.f || params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_2_PLUS_PLUS)
+    if (!std::isfinite(params.scale) || params.scale <= 0.f || !std::isfinite(params.v_scale) || params.v_scale <= 0.f ||
+        params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_INT8)
         return false;
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < 3; ++i) {
         const auto* t = inputs[i];
-        if (!t || !ggml_is_contiguous(t) || t->type != (i == 2 ? GGML_TYPE_F16 : GGML_TYPE_F32))
+        if (!t || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) || t->nb[0] != ggml_type_size(t->type) || !sage_shape_valid(t))
             return false;
-        int64_t elements = 1;
-        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-            if (t->ne[d] <= 0 || t->ne[d] > INT64_MAX / int64_t(sizeof(float)) / elements)
+        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+            if (t->nb[d] % t->nb[0] != 0)
                 return false;
-            elements *= t->ne[d];
         }
     }
     const auto* q = inputs[0];
     const auto* k = inputs[1];
     if (q->ne[0] != k->ne[0] || !ggml_are_same_shape(k, inputs[2]) || q->ne[2] % k->ne[2] != 0 || q->ne[3] != k->ne[3])
         return false;
+    if (count == 5) {
+        const auto* mask    = inputs[3];
+        const auto* classes = inputs[4];
+        if (!sage_mask_valid(mask) || mask->ne[0] != k->ne[1] || (mask->ne[1] != 1 && mask->ne[1] != q->ne[1]) ||
+            (q->ne[2] * q->ne[3]) % mask->ne[2] != 0)
+            return false;
+        if (!classes || classes->type != GGML_TYPE_I8 || !ggml_is_contiguous(classes))
+            return false;
+        int64_t ne[4];
+        sage_mask_class_shape(mask, sd_ggml_sage_mask_block_rows(q->ne[0], mask->ne[1]), ne);
+        if (classes->ne[0] != ne[0] || classes->ne[1] != ne[1] || classes->ne[2] != ne[2] || classes->ne[3] != 1)
+            return false;
+    }
     *out = {GGML_TYPE_F32, {q->ne[0], q->ne[2], q->ne[1], q->ne[3]}};
     return true;
 }
 
 ggml_ext_op_t sd_ggml_sage_attn_op() {
     static const auto op = [] {
-        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.sage_attn.v1", sizeof(SDSageAttentionParams), sage_attn_infer};
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.sage_attn.v3", sizeof(SDSageAttentionParams), sage_attn_infer};
         auto result                 = ggml_ext_register_op(&desc);
         GGML_ASSERT(result);
         return result;
@@ -581,11 +614,53 @@ ggml_ext_op_t sd_ggml_sage_attn_op() {
 }
 
 bool sd_ggml_sage_attn_describe(const ggml_tensor* node, SDSageAttentionParams* params) {
-    if (!node || ggml_ext_op_get(node) != sd_ggml_sage_attn_op() || node->src[3] || !ggml_is_contiguous(node))
+    if (!node || ggml_ext_op_get(node) != sd_ggml_sage_attn_op() || !ggml_is_contiguous(node))
+        return false;
+    const int count = node->src[3] ? 5 : 3;
+    if (count == 5 ? node->src[5] != nullptr : node->src[4] != nullptr)
         return false;
     ggml_ext_tensor_desc output;
     const auto* attributes = ggml_ext_op_attributes(node);
-    if (!sage_attn_infer(node->src, 3, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
+    if (!sage_attn_infer(node->src, count, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+static bool sage_mask_class_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 1 || !attributes || !sage_mask_valid(inputs[0]))
+        return false;
+    SDSageMaskClassParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    if (params.block_rows <= 0)
+        return false;
+    int64_t ne[4];
+    sage_mask_class_shape(inputs[0], params.block_rows, ne);
+    *out = {GGML_TYPE_I8, {ne[0], ne[1], ne[2], ne[3]}};
+    return true;
+}
+
+int32_t sd_ggml_sage_mask_block_rows(int64_t head_dim, int64_t mask_rows) {
+    return mask_rows == 1 ? 1 : head_dim > 128 ? 64
+                                               : 128;
+}
+
+ggml_ext_op_t sd_ggml_sage_mask_class_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.sage_mask_class.v1", sizeof(SDSageMaskClassParams), sage_mask_class_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_sage_mask_class_describe(const ggml_tensor* node, SDSageMaskClassParams* params) {
+    if (!node || ggml_ext_op_get(node) != sd_ggml_sage_mask_class_op() || !ggml_is_contiguous(node) || node->src[1])
+        return false;
+    ggml_ext_tensor_desc output;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    if (!sage_mask_class_infer(node->src, 1, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
         return false;
     std::memcpy(params, attributes, sizeof(*params));
     return true;
