@@ -134,7 +134,7 @@ struct ConsoleLog {
     std::string message;
     std::shared_ptr<ConsoleLogCallback> callback;
 
-    void deliver() const { callback->deliver(level, message.c_str()); }
+    void deliver() const { if (callback) callback->deliver(level, message.c_str()); } // kcpp
 };
 
 struct ConsoleLogFlush {};
@@ -752,7 +752,7 @@ void sd_set_log_callback(sd_log_cb_t cb, void* data, bool use_output_thread) {
 
 namespace kcpp_sd {
     void sd_raw_log(const std::string& message) {
-        console_output().submit(ConsoleLog{SD_LOG_WARN, std::move(message)});
+        console_output().write_log(ConsoleLog{SD_LOG_WARN, std::move(message), {}});
     }
 }
 

@@ -51,7 +51,7 @@ static void host_log_callback(sd_log_level_t level, const char* text, void*) {
 
 void kcpp_sd::set_sd_log_level(int log) {
     sdloglevel = log;
-    sd_set_log_callback(sdloglevel != INT_MAX ? host_log_callback : nullptr, nullptr);
+    sd_set_log_callback(sdloglevel != INT_MAX ? host_log_callback : nullptr, nullptr, true);
 }
 
 // Level filtering for the custom (KoboldCpp-controlled) logging mode. The
