@@ -190,7 +190,7 @@ namespace sd::dgl::ops {
             : run_(run), decoder_(std::move(decoder)), mode_(mode), circular_x_(circular_x), circular_y_(circular_y) {}
 
         void before_prediction(const SamplingStep& step, const Tensor<float>& x) override {
-            if (!selected(step) || !run_.events.callbacks().noisy)
+            if (!selected(step) || !(run_.events.uses_legacy_preview() ? sd_should_preview_noisy() : run_.events.callbacks().noisy))
                 return;
             auto noisy = x * run_.parameterization.scalings(step.sigma)[2];
             if (step.prediction.mask_input)
@@ -199,7 +199,7 @@ namespace sd::dgl::ops {
         }
 
         void after_prediction(const SamplingStep& step, const Tensor<float>&, const sd::guidance::GuiderOutput& prediction) override {
-            if (selected(step) && run_.events.callbacks().denoised)
+            if (selected(step) && (run_.events.uses_legacy_preview() ? sd_should_preview_denoised() : run_.events.callbacks().denoised))
                 show(step, prediction.pred, false);
         }
     };
@@ -209,7 +209,7 @@ namespace sd::dgl::ops {
 
     std::unique_ptr<SamplingObserverSession> PreviewObserver::start(const SamplingRun& run) const {
         const auto& callbacks = run.events.callbacks();
-        if (callbacks.mode == PREVIEW_NONE || !run.events.preview_callback() || (!callbacks.noisy && !callbacks.denoised))
+        if (callbacks.mode == PREVIEW_NONE || !run.events.preview_callback() || (!run.events.uses_legacy_preview() && !callbacks.noisy && !callbacks.denoised))
             return {};
         return std::make_unique<PreviewSession>(run, decoder_, decoder_ ? callbacks.mode : PREVIEW_PROJ, circular_x_, circular_y_);
     }
