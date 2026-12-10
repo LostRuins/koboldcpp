@@ -5446,7 +5446,11 @@ def apply_ollama_options(genparams):
     if not isinstance(ollamaopts, dict):
         return
     if "num_predict" in ollamaopts:
-        genparams["max_length"] = ollamaopts.get('num_predict', args.defaultgenamt)
+        # Ollama uses -1 (its default) for no limit and -2 to fill the context,
+        # so keep the default length for those, like max_tokens <= 0 on the OpenAI endpoints.
+        num_predict = tryparseint(ollamaopts.get('num_predict'), 0)
+        if num_predict > 0:
+            genparams["max_length"] = num_predict
     if "num_ctx" in ollamaopts:
         genparams["max_context_length"] = ollamaopts.get('num_ctx', maxctx)
     if "temperature" in ollamaopts:
