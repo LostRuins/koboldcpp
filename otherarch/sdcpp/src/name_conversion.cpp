@@ -1134,6 +1134,31 @@ std::string convert_diffusers_dit_to_original_minimax_h3(std::string name) {
     return name;
 }
 
+static std::string convert_diffusers_to_original_wan(std::string name) {
+    static const std::vector<std::pair<std::string, std::string>> mappings = {
+        {"condition_embedder.time_embedder.linear_1.", "time_embedding.0."},
+        {"condition_embedder.time_embedder.linear_2.", "time_embedding.2."},
+        {"condition_embedder.time_proj.", "time_projection.1."},
+        {"condition_embedder.text_embedder.linear_1.", "text_embedding.0."},
+        {"condition_embedder.text_embedder.linear_2.", "text_embedding.2."},
+        {"proj_out.", "head.head."},
+        {".norm2.", ".norm3."},
+        {".attn1.", ".self_attn."},
+        {".attn2.", ".cross_attn."},
+        {".to_q.", ".q."},
+        {".to_k.", ".k."},
+        {".to_v.", ".v."},
+        {".to_out.0.", ".o."},
+        {".ffn.net.0.proj.", ".ffn.0."},
+        {".ffn.net.2.", ".ffn.2."},
+        {".scale_shift_table", ".modulation"},
+    };
+    if (name == "scale_shift_table")
+        return "head.modulation";
+    replace_with_name_map(name, mappings);
+    return name;
+}
+
 std::string convert_diffusion_model_name(std::string name, std::string prefix, SDVersion version) {
     if (sd_version_is_sd1(version) || sd_version_is_sd2(version)) {
         name = convert_diffusers_unet_to_original_sd1(name);
@@ -1163,6 +1188,8 @@ std::string convert_diffusion_model_name(std::string name, std::string prefix, S
         name = convert_diffusers_dit_to_original_krea2(name);
     } else if (sd_version_is_pixart(version)) {
         name = convert_diffusers_dit_to_original_pixart(name);
+    } else if (sd_version_is_wan(version)) {
+        name = convert_diffusers_to_original_wan(name);
     } else if (sd_version_is_minimax_h3(version)) {
         name = convert_diffusers_dit_to_original_minimax_h3(name);
     }
@@ -1920,6 +1947,15 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
                 {"ssm_a", "linear_attn.A"},
             };
             replace_with_name_map(name, qwen35_name_map);
+        }
+    }
+
+    if (version == VERSION_IDEOGRAM4_6) {
+        static const std::set<std::string> blocks{
+            "input_proj", "ref_latent_proj", "llm_cond_norm", "llm_cond_proj", "t_embedding", "adaln_proj",
+            "embed_image_indicator", "reference_latent_indicator", "layers", "final_layer"};
+        if (blocks.count(name.substr(0, name.find('.')))) {
+            name = "model.diffusion_model." + name;
         }
     }
 

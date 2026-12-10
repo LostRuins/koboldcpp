@@ -81,34 +81,34 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to video](../dgl/ltx2/ltx-2-3-dev-txt2video.dgl) | LTX-2.3 dev with audio. |
-| [Image to video](../dgl/ltx2/ltx-2-3-dev-img2video.dgl) | Condition the initial frame. |
-| [First/last-frame conditioning](../dgl/ltx2/ltx-2-3-dev-first-last-frame.dgl) | Set both endpoint images. |
-| [Spatial latent upscaling](../dgl/ltx2/ltx-2-3-spatial-upscale.dgl) | Refine a low-resolution draft with a learned upscaler. |
+| [Text to video](../../dgl-templates/ltx2/ltx-2-3-dev-txt2video.dgl) | LTX-2.3 dev with audio. |
+| [Image to video](../../dgl-templates/ltx2/ltx-2-3-dev-img2video.dgl) | Condition the initial frame. |
+| [First/last-frame conditioning](../../dgl-templates/ltx2/ltx-2-3-dev-first-last-frame.dgl) | Set both endpoint images. |
+| [Spatial latent upscaling](../../dgl-templates/ltx2/ltx-2-3-spatial-upscale.dgl) | Refine a low-resolution draft with a learned upscaler. |
 
 #### LTX-2.5
 
 | Example | Description |
 | --- | --- |
-| [Text to video](../dgl/ltx2/ltx-2-5-dev-txt2video.dgl) | LTX-2.5 dev with audio. |
-| [Image to video](../dgl/ltx2/ltx-2-5-dev-img2video.dgl) | Condition the initial frame. |
-| [Spatial latent upscaling](../dgl/ltx2/ltx-2-5-spatial-upscale.dgl) | Refine a low-resolution draft with a learned upscaler. |
+| [Text to video](../../dgl-templates/ltx2/ltx-2-5-dev-txt2video.dgl) | LTX-2.5 dev with audio. |
+| [Image to video](../../dgl-templates/ltx2/ltx-2-5-dev-img2video.dgl) | Condition the initial frame. |
+| [Spatial latent upscaling](../../dgl-templates/ltx2/ltx-2-5-spatial-upscale.dgl) | Refine a low-resolution draft with a learned upscaler. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\ltx2\ltx-2-3-dev-txt2video.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\ltx2\ltx-2-3-dev-txt2video.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/ltx2/ltx-2-3-dev-txt2video.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/ltx2/ltx-2-3-dev-txt2video.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -130,7 +130,7 @@ with `dit_to_vae_latents`, run `upscale_latent`, then convert back
 with `vae_to_dit_latents` before the refine pass. The checkpoint
 determines the scale and which axis to upscale. Repack the audio in the
 script when the refine pass uses both video and audio latents.
-See the [Video Hires example](../dgl/ltx2/ltx-2-3-spatial-upscale.dgl).
+See the [Video Hires example](../../dgl-templates/ltx2/ltx-2-3-spatial-upscale.dgl).
 The CLI/C API render the same stages for `--hires`. LTX-2.3 temporal
 upscaling also adjusts the output frame count and audio latent duration;
 spatial or temporal refinement re-encodes supplied keyframes at the output size.
@@ -529,7 +529,7 @@ contains additional static conditioning weights, including LTX-2.5 connectors.
 The CLI/C API and DGL share this text conditioner. Connector computation
 runs during prompt encoding. The text encoder caches the final video and audio conditions;
 `load_dit` only loads the diffusion network. See the
-[LTX DGL example](../dgl/ltx2/ltx-2-3-dev-txt2video.dgl).
+[LTX DGL example](../../dgl-templates/ltx2/ltx-2-3-dev-txt2video.dgl).
 
 Not implemented:
 

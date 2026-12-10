@@ -538,15 +538,20 @@ layers; a custom Sage node itself does not silently change algorithms.
 ## Sol-Attn
 
 The `ggml_ext_sol_attn` entry point lives in the common sd.cpp graph construction
-files and constructs `sd.sol_attn.v1`. It accepts contiguous F32 Q/K/V tensors
-with shape `[128, tokens, heads, batch]`, a positive finite scale, and finite tau.
-The output remains F32 `[128, heads, tokens, batch]`. No current sd.cpp model or
-CLI path calls this entry point; the migration preserves its low-level behavior.
+files and constructs `sd.sol_attn.v1`. It accepts F32 Q/K/V tensors of identical
+shape `[128, tokens, heads, batch]` with contiguous rows and strided higher
+dimensions, a positive finite scale, and finite tau. The F32 output is
+`[128, heads, tokens, batch]`. The shared attention builder passes Q/K/V as
+views and falls back to flash attention when the layer or backend is unsupported.
+MiniMax H3 sets the exact key prefix to the start of the target video tokens.
+A key block intersecting this prefix always uses exact attention, including a
+partial block.
 
-`src/core/cuda/sol_attention.cu` owns packing, block summaries, threshold
-selection, and the BF16 tensor-core kernel. Temporary storage is separate
-scheduler workspace, so the output allocation contains only the output tensor.
-The kernel uses the public backend stream service and direct CUDA/PTX operations.
+`src/core/cuda/sol_attention.cu` computes the block summaries, threshold, and
+routing mask. Unselected blocks contribute BF16 summaries. Selected blocks use
+the shared INT8 attention preprocessing and CUDA kernel for token-level QK and
+PV. The INT8 kernel merges both branches by their softmax normalization weights.
+The kernels use the public backend stream service and scheduler workspace.
 Registration requires CUDA 12 or newer, an SM80-or-newer device, and an application
 kernel compiled for SM80 or newer. CPU, HIP, MUSA, and Vulkan do not advertise
 support. ggml no longer contains a Sol-Attn opcode, constructor, allocation rule,
