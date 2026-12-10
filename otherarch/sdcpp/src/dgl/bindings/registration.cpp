@@ -59,8 +59,8 @@ namespace sd::dgl {
         auto argument     = optional("attn_type", Kind::String, "auto");
         argument.validate = [](const Value& value) {
             const auto type = trim(value.scalar.get_ref<const std::string&>());
-            if (type != "auto" && type != "flash" && type != "sage" && type != "int8" && type != "i8" && type != "off")
-                throw std::runtime_error("attn_type expects auto, flash, sage, int8 (i8), or off");
+            if (type != "auto" && type != "flash" && type != "sage" && type != "int8" && type != "i8" && type != "sol" && type != "off")
+                throw std::runtime_error("attn_type expects auto, flash, sage, int8 (i8), sol, or off");
         };
         return argument;
     }
@@ -439,7 +439,7 @@ namespace sd::dgl {
         registry["load_lora"] = make_resource_operation({model_path("path")}, {Kind::Lora}, load_lora);
         OutputSignature output{Kind::Model};
         output.same_type_as    = "model";
-        auto mode              = choice("mode", {"auto", "immediately", "at_runtime"});
+        auto mode              = choice("mode", {"auto", "merge", "forward", "immediately", "at_runtime"});
         mode.required          = false;
         registry["apply_lora"] = make_operation(
             {required("model", Kind::Model), required("lora", Kind::Lora), optional("weight", Kind::Number, 1.0), std::move(mode)},

@@ -45,7 +45,7 @@ namespace sd::weights {
         if (queue == nullptr) {
             // Not cached, so a later prefetch retries; warn once per device.
             if (failed_.insert(compute_backend).second)
-                LOG_WARN("model manager failed to create a prefetch backend for %s", ggml_backend_name(compute_backend));
+                LOG_WARN("weight transfer failed to create a prefetch backend for %s", ggml_backend_name(compute_backend));
             return nullptr;
         }
         queues_[compute_backend] = queue;

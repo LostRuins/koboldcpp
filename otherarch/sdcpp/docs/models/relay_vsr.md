@@ -28,24 +28,24 @@ No separate text encoder or ordinary Wan VAE is needed.
 
 | Example | Description |
 | --- | --- |
-| [Upscale a video](../dgl/relay_vsr/relayvsr-x2-video-upscale.dgl) | Process overlapping windows with the 2x model. |
-| [Upscale an image](../dgl/relay_vsr/relayvsr-x2-image-upscale.dgl) | Run the same 2x model on one image. |
+| [Upscale a video](../../dgl-templates/relay_vsr/relayvsr-x2-video-upscale.dgl) | Process overlapping windows with the 2x model. |
+| [Upscale an image](../../dgl-templates/relay_vsr/relayvsr-x2-image-upscale.dgl) | Run the same 2x model on one image. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\relay_vsr\relayvsr-x2-video-upscale.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\relay_vsr\relayvsr-x2-video-upscale.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/relay_vsr/relayvsr-x2-video-upscale.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/relay_vsr/relayvsr-x2-video-upscale.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -58,7 +58,7 @@ Set `input_path` to a numbered-frame directory or a video supported by
 
 Frame directories are read in filename order. Set the script's `fps` to the
 desired output rate. `video::save` writes AVI and receives the original audio
-separately. The [single-image script](../dgl/relay_vsr/relayvsr-x2-image-upscale.dgl)
+separately. The [single-image script](../../dgl-templates/relay_vsr/relayvsr-x2-image-upscale.dgl)
 uses `image::load` / `image::save` instead.
 
 ## Notes and limitations

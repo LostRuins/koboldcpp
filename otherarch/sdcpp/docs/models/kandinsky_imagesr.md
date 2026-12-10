@@ -17,20 +17,20 @@ The files share a name. Keep them in separate `transformer/` and `vae/` director
 
 | Example | Description |
 | --- | --- |
-| [Upscale an image](../dgl/kandinsky_imagesr/upscale.dgl) | Set `upscale_4x = false` for 2× (default) or `true` for 4×. |
+| [Upscale an image](../../dgl-templates/kandinsky_imagesr/upscale.dgl) | Set `upscale_4x = false` for 2× (default) or `true` for 4×. |
 
-Set the model paths, `input_path` and `output_path` in the script's `var` block. Run from the build directory. Relative paths resolve from that directory.
+Set the model paths, `input_path` and `output_path` in the script's `var` block. Run from the repository root. Relative paths resolve from that directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\kandinsky_imagesr\upscale.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\kandinsky_imagesr\upscale.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/kandinsky_imagesr/upscale.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/kandinsky_imagesr/upscale.dgl
 ```
 
 The script enlarges each source tile to 1024×1024, takes the VAE posterior mode and applies one Euler step at the checkpoint's calibrated timestep (0.15 for 2× or 0.244 for 4×). It blends overlapping tiles and crops edge padding to give exactly the requested output dimensions. The full-resolution RGB accumulator must fit the DGL limit of 1 GiB per tensor.

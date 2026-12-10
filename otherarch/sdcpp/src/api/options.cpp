@@ -341,7 +341,7 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
         SDBackendAssignment assignment;
         return sd_parse_attn_type_assignment(std::get<std::string>(value), &assignment, nullptr);
     };
-    attn_type.invalid_reason = "expected auto, flash, sage, int8 (i8), off, or module assignments such as auto,diffusion=int8; sage and int8 are diffusion-only";
+    attn_type.invalid_reason = "expected auto, flash, sage, int8 (i8), sol, off, or module assignments such as auto,diffusion=sol; sage, int8, and sol are diffusion-only";
     specs.push_back(std::move(attn_type));
     specs.push_back(parameter<std::string>("backend", ParamType::String, Context | Upscaler, [](const std::string& value, sd::OptConfig& config) { config.context.backend = value.c_str(); }));
     specs.push_back(parameter<std::string>("conv_direct_mode", ParamType::String, Context, [](const std::string& value, sd::OptConfig& config) { config.context.conv_direct_mode = value.c_str(); }));
