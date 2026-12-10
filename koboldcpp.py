@@ -2431,6 +2431,22 @@ def normalize_sampler_order(value):
         return None
     return list(value)
 
+def log_adapted_generation_inputs(genparams, inputs):
+    details = {}
+    for name, field_type in generation_inputs._fields_:
+        if field_type in (ctypes.c_int, ctypes.c_bool):
+            details[name] = getattr(inputs, name)
+        elif field_type == ctypes.c_float:
+            # Keep the log readable at single-precision accuracy.
+            details[name] = float(format(getattr(inputs, name), ".7g"))
+
+    # Streaming and disconnect handlers can update genparams during generation.
+    # Keep resolved settings first in case the log is truncated.
+    for name, value in genparams.copy().items():
+        details.setdefault(name, value)
+
+    utfprint("\nAdapted Input: " + json.dumps(truncate_long_json(details, 40000)), 0)
+
 def generate(genparams, stream_flag=False):
     global maxctx, args, currentusergenkey, totalgens, pendingabortkey
 
@@ -2686,6 +2702,8 @@ def generate(genparams, stream_flag=False):
         pendingabortkey = ""
         return {"text":"","status":-1,"stopreason":-1, "prompt_tokens":0, "completion_tokens": 0, "total_tokens": 0}
     else:
+        if args.debugmode >= 1 and not args.quiet:
+            log_adapted_generation_inputs(genparams, inputs)
         batch_request_id = -1
         if args.parallelrequests > 1:
             try:
@@ -5594,7 +5612,7 @@ ws ::= | " " | "\n" [ \t]{0,20}
             else:
                 genparams["stop_sequence"] = [genparams.get('stop')]
 
-        genparams["sampler_seed"] = tryparseint(genparams.get('seed', -1),-1)
+        genparams["sampler_seed"] = tryparseint(genparams.get('seed', genparams.get('sampler_seed', -1)), -1)
         genparams["mirostat"] = genparams.get('mirostat_mode', 0)
 
         if api_format==7: # ollama chat passes sampler settings inside "options", same as /api/generate
@@ -9150,10 +9168,6 @@ Change Mode<br>
                     self.end_headers(content_type='application/json')
                     self.wfile.write(genresp)
                     return
-
-                if args.debugmode >= 1:
-                    printablegenparams = truncate_long_json(genparams,trunc_len)
-                    utfprint("\nAdapted Input: " + json.dumps(printablegenparams),1)
 
                 if args.foreground:
                     bring_terminal_to_foreground()
