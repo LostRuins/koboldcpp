@@ -27,23 +27,23 @@ using the same model path as the CLI examples below. The browser then uses
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/sensenova_u1/sensenova-u1-cuda-txt2img.dgl) | SenseNova U1.5 on CUDA. |
+| [Text to image](../../dgl-templates/sensenova_u1/sensenova-u1-cuda-txt2img.dgl) | SenseNova U1.5 on CUDA. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\sensenova_u1\sensenova-u1-cuda-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sensenova_u1\sensenova-u1-cuda-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/sensenova_u1/sensenova-u1-cuda-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/sensenova_u1/sensenova-u1-cuda-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -53,7 +53,7 @@ and the server's file-access rules.
 
 #### Prompt formatting
 
-The [DGL example](../dgl/sensenova_u1/sensenova-u1-cuda-txt2img.dgl)
+The [DGL example](../../dgl-templates/sensenova_u1/sensenova-u1-cuda-txt2img.dgl)
 uses the default system message for its positive prompt and passes the complete
 negative input with `raw=true`. Edit the user text inside that raw string to
 change its negative prompt. An empty negative still includes the user/assistant

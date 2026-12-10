@@ -32,11 +32,13 @@ fn main() {
 ./build-dgl/bin/sd-cli -M dgl --script tensor-example.dgl --tensor result tensor.npy
 ```
 
-For generation, edit the model path, prompt and seed in the [SD 1.5 example](dgl/sd/sd1-5-txt2img.dgl).
+For generation, edit the model path, prompt and seed in the [SD 1.5 example](../dgl-templates/sd/sd1-5-txt2img.dgl).
+Run from the repository root so the template can use `models/` and `output/`.
 
 ```sh
-./build-dgl/bin/sd-cli -M dgl --script docs/dgl/sd/sd1-5-txt2img.dgl --check
-./build-dgl/bin/sd-cli -M dgl --script docs/dgl/sd/sd1-5-txt2img.dgl --tensor latent latent.npy
+mkdir -p output
+./build-dgl/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --check
+./build-dgl/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --tensor latent output/latent.npy
 ```
 
 To repeat a run, execute the same `.dgl` file again with the same input files.
@@ -244,7 +246,7 @@ double-quoted strings with DGL escapes and separate fields with commas. The
 optional `sha256` field is an unquoted 64-digit hexadecimal SHA-256 digest.
 
 Declarations with a digest can be used for automatic downloads. See the
-[SD 1.5 example](dgl/sd/sd1-5-txt2img.dgl),
+[SD 1.5 example](../dgl-templates/sd/sd1-5-txt2img.dgl),
 [CLI usage](../examples/cli/README.md#automatic-dgl-model-downloads), and
 [server setup](../examples/server/README.md#dgl-model-downloads).
 
@@ -542,7 +544,7 @@ Use `load_unet` for UNet architectures such as SD 1.x, SD 2.x and SDXL,
 and `load_dit` for diffusion transformers. The names resolve to the same loader.
 `load_text_encoder` loads the text encoder and `load_vae` loads the VAE.
 A single checkpoint can supply all three components, as in
-[SD 1.5 text-to-image](dgl/sd/sd1-5-txt2img.dgl).
+[SD 1.5 text-to-image](../dgl-templates/sd/sd1-5-txt2img.dgl).
 For standalone weights whose tensor names are shared across model families,
 set `family` to a lowercase [model family ID](dgl-builtins.md#model-family-ids)
 such as `"sd1"`, `"flux"` or `"qwen_image_2_1"`. With `family = "auto"`,
@@ -554,15 +556,16 @@ a separate file. `path` selects the main text encoder weights; use `clip_l_path`
 Component loaders accept `backend`, `params_backend`,
 `wtype`, `tensor_type_rules`, `split_mode`, `attn_type` and `conv_direct_mode`.
 Pass one setting per loader parameter. `attn_type` accepts `"auto"`, `"flash"`,
-`"sage"`, `"int8"` (alias `"i8"`) or `"off"`; `"sage"` and `"int8"` select CUDA
-quantized attention in DiT and AnimateDiff models, and other loaders treat them as
-`"auto"`. See [SageAttention](guides/sage_attention.md). `conv_direct_mode` accepts
+`"sage"`, `"int8"` (alias `"i8"`), `"sol"`, or `"off"`. `"sage"` and `"int8"`
+select CUDA quantized attention in DiT and AnimateDiff models. `"sol"` selects
+[Sol-Attn](guides/backend.md#attention-type---attn-type) for compatible diffusion
+layers and falls back to flash attention elsewhere. Other
+component loaders use their fallback attention mode. `conv_direct_mode` accepts
 `"auto"`, `"on"` or `"off"`. The former `flash_attn_mode` (`"auto"`, `"on"`, `"off"`)
 and `sage_attn` parameters remain as aliases; they are used when `attn_type` is
 `"auto"`, and each one that conflicts with a non-auto `attn_type` is an error;
-`flash_attn_mode = "on"` agrees with `"sage"` and `"int8"`. Alongside
-`sage_attn` or a quantized `attn_type`, `flash_attn_mode` selects attention for
-loaders without quantized attention.
+`flash_attn_mode = "on"` agrees with `"sage"`, `"int8"`, and `"sol"`. Alongside
+these settings, `flash_attn_mode` selects attention for non-diffusion components.
 These options apply only to the model returned by that loader. For example:
 
 ```dgl
@@ -611,7 +614,7 @@ second adapter for refinement.
 base = load_unet("sd15.safetensors")
 style = load_lora("style.safetensors")
 detail = load_lora("detail.safetensors")
-draft = apply_lora(base, style, weight = 0.8, mode = "immediately")
+draft = apply_lora(base, style, weight = 0.8, mode = "merge")
 refine = apply_lora(draft, detail, weight = 0.4)
 ```
 
@@ -619,17 +622,20 @@ The optional `mode` applies to the entire returned combination. Omitting it
 inherits the input model's mode. The same adapter handle can be used on any
 weighted model when the adapter contains matching parameters for that model.
 
-`at_runtime` applies adapters in the forward graph. `immediately` builds and
+`forward` applies adapters in the forward graph. `merge` builds and
 caches merged buffers for the affected parameters on first use. Compatible
 combinations share the original parameter buffers and the adapter tensors
 across both modes. Changing mode or strength can reuse the original weights
 while they remain resident. Persistent contexts retain idle buffers subject
 to RAM and VRAM pressure. Run-once contexts can release shared buffers after
 their last use.
-In both persistent and run-once contexts, `auto` selects `immediately` for
+In both persistent and run-once contexts, `auto` selects `merge` for
 unquantized and [INT8 tensorwise weights](guides/int8_convrot.md) on the compute
-backend without row splitting. It selects `at_runtime` for other quantized
+backend without row splitting. It selects `forward` for other quantized
 formats, offloaded weights, or row-split weights.
+
+The deprecated names `immediately` (use `merge`) and `at_runtime` (use
+`forward`) are still accepted and will be removed in a future release.
 
 ### Prompt encoding
 
@@ -791,9 +797,9 @@ consumed by `predictor`, including model-specific token and reference metadata.
 ### Predictors and guidance
 
 `predictor` binds a condition to a diffusion network, with optional `concat` and `ref_latents` inputs. The
-[Qwen Image 2.1 editing program](dgl/qwen_image_2.1/qwen-image-2-1-edit.dgl) passes the
+[Qwen Image 2.1 editing program](../dgl-templates/qwen_image_2.1/qwen-image-2-1-edit.dgl) passes the
 reference pixels to the text encoder and their VAE latent to the predictor.
-[Text-to-image](dgl/qwen_image_2.1/qwen-image-2-1-txt2img.dgl) uses the same
+[Text-to-image](../dgl-templates/qwen_image_2.1/qwen-image-2-1-txt2img.dgl) uses the same
 components with text conditions.
 Reference images are prepared by the script. DGL does not select reference
 presets or apply a reference resize policy based on the model family.
@@ -821,7 +827,7 @@ the supplied `transform_args`. The step contains `sigma`, the model's
 `timestep`, and `input_scale`, `skip_scale`, and `output_scale`. Return a
 dictionary with the timestep or scale fields to override. `denoiser_scalings`
 returns the standard coefficients for a supplied sigma. The
-[NitroFusion example](dgl/sd/nitrosd-realism-nitrofusion.dgl) defines its timestep
+[NitroFusion example](../dgl-templates/sd/nitrosd-realism-nitrofusion.dgl) defines its timestep
 rounding and output scaling in this function.
 
 `cfg(pos, neg, scale=4.5, schedule=[7, 6, 5])` uses a scale per step and
@@ -939,11 +945,11 @@ low-noise end of the model's time mapping. A model with a discrete training
 grid can have a positive minimum sigma. Pass `latent` or `sequence_length`
 for time mappings that depend on the latent size.
 
-In the [Wan 2.2 image-to-video program](dgl/wan/wan2-2-i2v-a14b.dgl), bracket slices
+In the [Wan 2.2 image-to-video program](../dgl-templates/wan/wan2-2-i2v-a14b.dgl), bracket slices
 include the same boundary sigma in both sampling segments. The second Euler segment
 takes the first segment's noisy output. Its final latent, the handoff and the
 decoded pixel tensor can all be returned. The
-[Wan 2.1 text-to-video program](dgl/wan/wan2-1-t2v-1-3b.dgl) uses one predictor
+[Wan 2.1 text-to-video program](../dgl-templates/wan/wan2-1-t2v-1-3b.dgl) uses one predictor
 and the full schedule. `video::save` accepts a video dict containing decoded RGB
 frame tensors and `fps_num`/`fps_den`, and writes AVI.
 
@@ -1435,7 +1441,7 @@ and its zero-based `index` among nonempty masks. Set `only_masked=false` to
 use the whole canvas. Choose prompts and seeds in the script. Use `index` to
 look up per-region values or to preserve seed offsets when selecting a subset.
 
-The [ADetailer program](dgl/adetailer/adetailer-existing-image.dgl) uses `fold` to crop and
+The [ADetailer program](../dgl-templates/adetailer/adetailer-existing-image.dgl) uses `fold` to crop and
 resize pixels from the latest canvas before inpainting each region. It
 defines sampler settings in DGL and uses `tensor::gaussian_blur` on the
 full-canvas mask for feathering. It resizes the decoded patch to the box,
@@ -1506,8 +1512,8 @@ fn main() {
 
 ### Conditioning, inpainting and adapters
 
-- [SD 1.5 ControlNet](dgl/sd/sd1-5-controlnet.dgl) and
-  [Z-Image ControlNet](dgl/z_image/z-image-turbo-controlnet.dgl) load control
+- [SD 1.5 ControlNet](../dgl-templates/sd/sd1-5-controlnet.dgl) and
+  [Z-Image ControlNet](../dgl-templates/z_image/z-image-turbo-controlnet.dgl) load control
   weights with `controlnet::load`. Use `controlnet::apply(condition, model, hint)`
   to attach a control to a condition before passing it to `predictor`. Apply
   it again on the returned condition to add another control. Set each binding's
@@ -1519,56 +1525,56 @@ fn main() {
   checkpoint. Supply RGB float pixels for SD 1.5 or a packed 33-channel
   diffusion latent for Z-Image. Z-Image runs control blocks on the DiT compute
   backend as part of its graph.
-- [Inpainting](dgl/sd/sd1-5-inpainting.dgl) separately encodes the original and
+- [Inpainting](../dgl-templates/sd/sd1-5-inpainting.dgl) separately encodes the original and
   masked pixels. Its `latent_mask` function resizes and broadcasts the mask.
   `tensor::max_pool2d` expands it for per-step blending. Pass the clean
   `base` and the `denoise_mask` to `sample`.
   Set `mask_input=true` for a program that anchors known pixels or keyframes at the
   input of each prediction as well.
-- [IP-Adapter](dgl/ip_adapter/ip-adapter-sd1-5.dgl) encodes the image with
+- [IP-Adapter](../dgl-templates/ip_adapter/ip-adapter-sd1-5.dgl) encodes the image with
   `encode_vision` and projects both the conditional and unconditional vision
   embeddings with `ip_adapter::project`. Attach each set of tokens with
   `ip_adapter::apply(condition, adapter, tokens)` before constructing its
   predictor. Each call adds an adapter with its own `strength` and optional
   `start_sigma` and `end_sigma` bounds.
   [Classic and Plus use different vision inputs](models/ip_adapter.md#dgl).
-- [PuLID](dgl/pulid/pulid-flux1-schnell.dgl) loads the attention weights with
+- [PuLID](../dgl-templates/pulid/pulid-flux1-schnell.dgl) loads the attention weights with
   `pulid::load` and the precomputed `.npy` identity with `tensor::load`.
   See [PuLID embedding preparation](models/pulid.md#prepare-the-identity-embedding)
   for converting existing `.pulidembd` files.
   `pulid::apply(condition, pulid, embedding)` binds an identity to one
   predictor branch. Set its `strength` and optional `start_sigma` and
   `end_sigma` bounds.
-- [PhotoMaker](dgl/photo_maker/photomaker-v1-sdxl.dgl) precomputes reusable identity
+- [PhotoMaker](../dgl-templates/photo_maker/photomaker-v1-sdxl.dgl) precomputes reusable identity
   tokens with `photomaker::encode_images`. `photomaker::encode_prompt` returns the
   plain condition, the prompt with identity slots, and a slot mask.
   `photomaker::apply` fuses the identity into that condition.
   `switch_predictor` selects when to use it.
-  [PhotoMaker v2](dgl/photo_maker/photomaker-v2-sdxl.dgl) also passes the
+  [PhotoMaker v2](../dgl-templates/photo_maker/photomaker-v2-sdxl.dgl) also passes the
   float32 face embeddings from `tensor::load` to `photomaker::encode_images`.
 - [Inline prompt images](guides/prompt_images.md#dgl) use
   `<image:path>` in `encode_prompt`. DGL reads the file during execution.
   `image_bindings` can also supply tensors produced earlier in the graph.
 
-- [ADetailer](dgl/adetailer/adetailer-existing-image.dgl) filters detections, rasterizes
+- [ADetailer](../dgl-templates/adetailer/adetailer-existing-image.dgl) filters detections, rasterizes
   boxes and uses tensor pooling and blur to transform the masks. Use
   `tensor::maximum` in a `fold` to merge selected masks before planning regions.
   A separate `fold` composites each result before cropping the next one.
 
 ### Model-specific sampling
 
-- [SeFi](dgl/sefi_image/sefi-image-5b-rl.dgl) uses `sefi::make_sigmas` for the texture and semantic
+- [SeFi](../dgl-templates/sefi_image/sefi-image-5b-rl.dgl) uses `sefi::make_sigmas` for the texture and semantic
   schedules as F32 tensors and passes both explicitly to `sefi::sample`.
   The SeFi solver uses Euler and accepts repeated sigma values in either
   schedule. It shares mask, finish, cache and callback handling with `sample`.
   Slice out texture channels `[16, 144)` before converting them for the VAE.
-- [AnimateDiff](dgl/animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl) loads a motion module with
+- [AnimateDiff](../dgl-templates/animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl) loads a motion module with
   `animatediff::load` and attaches it to a compatible SD 1.5 UNet with
   `animatediff::apply`. The frame count comes from the batch axis of the UNet
-  latent. [Wan I2V](dgl/wan/wan2-1-i2v-14b.dgl),
-  [VACE](dgl/wan/wan2-1-vace-1-3b-video2video.dgl) and [S2V](dgl/wan/wan2-2-s2v-14b.dgl)
+  latent. [Wan I2V](../dgl-templates/wan/wan2-1-i2v-14b.dgl),
+  [VACE](../dgl-templates/wan/wan2-1-vace-1-3b-video2video.dgl) and [S2V](../dgl-templates/wan/wan2-2-s2v-14b.dgl)
   show the vision, control and driving-audio ports respectively.
-- [LTX](dgl/ltx2/ltx-2-3-dev-txt2video.dgl) and [MiniMax-H3](dgl/minimax_h3/minimax-h3-text-to-av.dgl)
+- [LTX](../dgl-templates/ltx2/ltx-2-3-dev-txt2video.dgl) and [MiniMax-H3](../dgl-templates/minimax_h3/minimax-h3-text-to-av.dgl)
   build video and audio latents separately. Their `pack_av` and `unpack_audio`
   functions pack unbatched latents for joint prediction and recover the audio.
   Zero-padding the audio tail fills whole video channels. For a packed AV mask, broadcast
@@ -1601,7 +1607,7 @@ zero-based nonnegative integers, and list order determines reference order.
 Set a block's optional `frame_index` to anchor it to a zero-based output frame.
 Blocks without this field precede the output timeline. Keep `frame_index`
 below the aligned output frame count; it is not validated. The
-[frame-indexed guide program](dgl/minimax_h3/minimax-h3-reference-guides.dgl)
+[frame-indexed guide program](../dgl-templates/minimax_h3/minimax-h3-reference-guides.dgl)
 combines an image reference with first and last frame guides and an audio guide.
 It slices the audio latent, 5 latents per 3 output frames, to the duration
 left after its anchor frame.
@@ -1637,7 +1643,7 @@ use `latent_frames = tensor::shape(base)[2]` to follow the generated video.
 - Image hires resizes the first-pass latent and chooses a second-pass sigma
   tail with tensor indexing. Keep the last `floor(steps * strength)` steps
   and the terminal sigma.
-  [Video Hires](dgl/ltx2/ltx-2-3-spatial-upscale.dgl) loads a separate
+  [Video Hires](../dgl-templates/ltx2/ltx-2-3-spatial-upscale.dgl) loads a separate
   `load_latent_upscaler` resource, runs `upscale_latent`, then repacks
   the audio and samples a second time. LTX upscalers take and return VAE
   latents, with the scale inferred from the weights. MiniMax H3 upscalers
@@ -1649,13 +1655,13 @@ use `latent_frames = tensor::shape(base)[2]` to follow the generated video.
   separate pixel-resize, VAE encode, DiT sampling and VAE decode workflow;
   it is not a `load_latent_upscaler` backend. The former `upscale_video_latent`
   name is removed without an alias.
-- [RelayVSR](dgl/relay_vsr/relayvsr-x2-video-upscale.dgl) selects keyframes with tensor
+- [RelayVSR](../dgl-templates/relay_vsr/relayvsr-x2-video-upscale.dgl) selects keyframes with tensor
   functions and assembles a predictor condition with the checkpoint's
   `crossattn` embedding and the low-resolution `lq_frames` tensor. A single
   Euler step produces exportable keyframe latents. `relayvsr::decode` reads
   those latents, the I64 keyframe indices, and the original U8 frames to
   reconstruct the video. Use a matching 2x or 4x DiT and Flash VAE.
-- [SeedVR2](dgl/seedvr2/seedvr2-3b-video-upscale.dgl) loads its DiT and VAE with
+- [SeedVR2](../dgl-templates/seedvr2/seedvr2-3b-video-upscale.dgl) loads its DiT and VAE with
   `load_dit` and `load_vae`. The example resizes and pads each pixel window
   with tensor functions, encodes it with `vae_encode`, and explicitly
   assembles the predictor's `crossattn` embedding and `concat` condition.

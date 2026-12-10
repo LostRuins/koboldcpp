@@ -12,13 +12,14 @@
 
 struct GGMLRunnerContext;
 
-// SAGE and INT8 use the quantized CUDA kernel where the layer shape is supported and flash
+// SAGE, INT8, and SOL use the selected CUDA kernel where supported and flash
 // attention for the remaining layers.
 enum class SDAttentionType {
     DEFAULT,
     FLASH,
     SAGE,
     INT8,
+    SOL,
 };
 
 constexpr uint32_t GGML_PRECISION_F32_VULKAN = 1u << 0;
@@ -204,7 +205,8 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     bool skip_reshape         = false,
                                     SDAttentionType attn_type = SDAttentionType::DEFAULT,
                                     float kv_scale            = 1.0f,
-                                    bool* used_flash_attn     = nullptr);
+                                    bool* used_flash_attn     = nullptr,
+                                    int64_t sol_exact_prefix  = 0);
 
 struct GGMLAttentionTile {
     ggml_tensor* input;  // contiguous rows of inputs[input_index]
@@ -296,13 +298,15 @@ ggml_tensor* ggml_ext_sage_attn(GGMLRunnerContext* runner_ctx,
 // Block classes of a sage attention mask for query blocks of block_rows rows.
 ggml_tensor* ggml_ext_sage_mask_class(GGMLRunnerContext* runner_ctx, ggml_tensor* mask, int32_t block_rows);
 
-// Noncausal Sol-Attn: contiguous F32 Q/K/V [128, tokens, heads, batch], output [128, heads, tokens, batch].
+// Noncausal Sol-Attn: F32 Q/K/V [128, tokens, heads, batch] with contiguous rows.
+// Output: [128, heads, tokens, batch]. Blocks intersecting the key prefix are evaluated exactly.
 ggml_tensor* ggml_ext_sol_attn(GGMLRunnerContext* runner_ctx,
                                ggml_tensor* q,
                                ggml_tensor* k,
                                ggml_tensor* v,
                                float scale,
-                               float tau);
+                               float tau,
+                               int64_t exact_prefix);
 
 // Contiguous F32 Q [D*heads, W*H], K/V [D*kv_heads, W*H*planes].
 // Returns Q's layout, or nullptr when the backend has no compatible kernel.

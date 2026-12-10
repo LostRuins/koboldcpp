@@ -33,25 +33,25 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Qwen Image Edit](../dgl/qwen_image_edit/qwen-image-edit.dgl) | Edit a reference image. |
-| [Qwen Image Edit 2509](../dgl/qwen_image_edit/qwen-image-edit-2509.dgl) | Use the 2509 checkpoint. |
-| [Qwen Image Edit 2511](../dgl/qwen_image_edit/qwen-image-edit-2511.dgl) | Use the 2511 checkpoint. |
+| [Qwen Image Edit](../../dgl-templates/qwen_image_edit/qwen-image-edit.dgl) | Edit a reference image. |
+| [Qwen Image Edit 2509](../../dgl-templates/qwen_image_edit/qwen-image-edit-2509.dgl) | Use the 2509 checkpoint. |
+| [Qwen Image Edit 2511](../../dgl-templates/qwen_image_edit/qwen-image-edit-2511.dgl) | Use the 2511 checkpoint. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\qwen_image_edit\qwen-image-edit.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\qwen_image_edit\qwen-image-edit.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/qwen_image_edit/qwen-image-edit.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/qwen_image_edit/qwen-image-edit.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
