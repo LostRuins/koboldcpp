@@ -97,6 +97,7 @@ struct load_model_inputs
     const int moe_cache_mib = 0;
     const int parallel_total_context = 0;
     const bool no_op_offload = false;
+    const char * model_shards = nullptr; // JSON array of additional GGUF paths
 };
 struct generation_inputs
 {

@@ -579,7 +579,7 @@ static bool has_tensor_split(const float* ratios, int num_ratios, ggml_backend_t
 }
 
 static size_t estimate_draft_autofit_tax_mb(
-    const std::string & main_model_filename,
+    const std::vector<std::string> & main_model_paths,
     const std::string & spec_model_filename,
     const llama_model_params & base_model_params,
     const llama_context_params & base_ctx_params,
@@ -622,9 +622,8 @@ static size_t estimate_draft_autofit_tax_mb(
         draft_model_params.tensor_split = draft_gpusplit;
     }
 
-    const std::vector<std::string> estimate_model_paths = {
-        has_draft_model ? spec_model_filename : main_model_filename
-    };
+    const std::vector<std::string> estimate_model_paths = has_draft_model
+        ? std::vector<std::string>{spec_model_filename} : main_model_paths;
     bool measure_model_bytes = true;
     common_speculative_type draft_spec_type_estimate = !has_draft_model && use_mtp ? COMMON_SPECULATIVE_TYPE_DRAFT_MTP : COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
 
@@ -679,7 +678,7 @@ static size_t estimate_draft_autofit_tax_mb(
         ctx_other_model_params.no_alloc = true;
         ctx_other_model_params.load_mode = LLAMA_LOAD_MODE_NONE;
 
-        ctx_other_model = llama_model_load_from_file(main_model_filename.c_str(), ctx_other_model_params);
+        ctx_other_model = common_model_load(main_model_paths, ctx_other_model_params);
         if(ctx_other_model != nullptr)
         {
             ctx_other = llama_init_from_model(ctx_other_model, base_ctx_params);
@@ -3507,6 +3506,21 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
     }
     else if(file_format==FileFormat::GGUF_GENERIC)
     {
+        common_params_model model_files;
+        model_files.path = kcpp_data->model_filename;
+        if(inputs.model_shards && inputs.model_shards[0])
+        {
+            try
+            {
+                model_files.shards = common_json::parse(inputs.model_shards).get<std::vector<std::string>>();
+            }
+            catch(const std::exception & e)
+            {
+                printf("Invalid GGUF shard paths: %s\n", e.what());
+                return ModelLoadResult::FAIL;
+            }
+        }
+        const auto model_paths = model_files.get_paths();
         llama_backend_init();
         int num_backends = ggml_backend_reg_count();
         printf("Number of Backends: %d\n",num_backends);
@@ -3810,7 +3824,7 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
                 try
                 {
                     size_t drafttax = estimate_draft_autofit_tax_mb(
-                        kcpp_data->model_filename,
+                        model_paths,
                         draftmodel_filename,
                         model_params,
                         llama_ctx_params,
@@ -3849,7 +3863,7 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
                 common_log_set_verbosity_thold(GGML_LOG_LEVEL_NONE);
             }
             fit_params_target[0] = taxmb*1024*1024;
-            bool success = (common_fit_params({kcpp_data->model_filename}, &model_params, &llama_ctx_params,
+            bool success = (common_fit_params(model_paths, &model_params, &llama_ctx_params,
             tensor_split_temp.data(), fit_tensor_overrides.data(), fit_params_target.data(), kcpp_data->n_ctx, nullptr,
             dospam?GGML_LOG_LEVEL_DEBUG:GGML_LOG_LEVEL_NONE, mmproj_reserves)==COMMON_PARAMS_FIT_STATUS_SUCCESS);
             if(!dospam)
@@ -3870,7 +3884,7 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
             }
         }
 
-        llama_model * llamamodel = llama_model_load_from_file(kcpp_data->model_filename.c_str(), model_params);
+        llama_model * llamamodel = common_model_load(model_paths, model_params);
         if (llamamodel == nullptr)
         {
             fprintf(stderr, "%s: error: failed to load model '%s'\n", __func__, kcpp_data->model_filename.c_str());

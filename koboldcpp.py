@@ -15,6 +15,7 @@ except Exception:
     pass
 import copy
 import ctypes
+import csv
 import multiprocessing
 import math
 import re
@@ -458,7 +459,8 @@ class load_model_inputs(ctypes.Structure):
                 ("lazy_mode", ctypes.c_int),
                 ("moe_cache_mib", ctypes.c_int),
                 ("parallel_total_context", ctypes.c_int),
-                ("no_op_offload", ctypes.c_bool)]
+                ("no_op_offload", ctypes.c_bool),
+                ("model_shards", ctypes.c_char_p)]
 
 class generation_inputs(ctypes.Structure):
     _fields_ = [("seed", ctypes.c_int),
@@ -2248,6 +2250,24 @@ def auto_set_backend_cli():
     if not found_new_backend:
         print(f"Auto Selected Default Backend (flag={cpusupport})\n")
 
+def parse_model_shards(value):
+    # Config files can supply either a single CSV string or a list of strings.
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError("--ple/--shard must contain GGUF file paths")
+    paths = []
+    for item in value:
+        if not item:
+            raise ValueError("--ple/--shard contains an empty path")
+        for path in next(csv.reader([item])):
+            if not path or '\x00' in path:
+                raise ValueError("--ple/--shard contains an empty or invalid path")
+            if path not in paths:
+                paths.append(path)
+    return paths
+
+
 def load_model(model_filename):
     global args, calulated_gpu_overhead, savestate_limit
     # Config files bypass argparse's choices/type checks.
@@ -2261,6 +2281,7 @@ def load_model(model_filename):
     inputs.lazy_mode = {"off": 0, "auto": 1, "on": 2}[args.lazy_mode]
     inputs.moe_cache_mib = args.moe_cache_mib
     inputs.model_filename = model_filename.encode("UTF-8")
+    inputs.model_shards = json.dumps(parse_model_shards(args.ple)).encode("UTF-8")
     inputs.max_context_length = maxctx #initial value to use for ctx, can be overwritten
     inputs.threads = args.threads
     inputs.low_vram = True if args.lowvram else False
@@ -10373,6 +10394,7 @@ def show_gui():
 
     model_var = ctk.StringVar()
     lora_var = ctk.StringVar()
+    ple_var = ctk.StringVar()
     loramult_var = ctk.StringVar(value="1.0")
     preloadstory_var = ctk.StringVar()
     savedatafile_var = ctk.StringVar()
@@ -11274,6 +11296,7 @@ def show_gui():
     ctk.CTkButton(model_tab, width=70, text = "HF Search", command = model_searcher ).grid(row=1,column=0, stick="nw", padx=(370), pady=2)
     makefileentry(model_tab, "Text Lora:", "Select Lora File",lora_var, 3,width=160,singlerow=True,tooltiptxt="Select an optional GGML Text LoRA adapter to use.\nLeave blank to skip.")
     makelabelentry(model_tab, "Multiplier: ", loramult_var, 3, 50,padx=(390),singleline=True,tooltip="Scale multiplier for Text LoRA Strength. Default is 1.0", labelpadx=(330))
+    makefileentry(model_tab, "PLE Files:", "Select PLE / GGUF Shard Files", ple_var, 5, width=280, singlerow=True, filetypes=[("GGUF models", "*.gguf")], multiple=True, tooltiptxt="Select extra GGUF shards for the text model, including PLE files.\nSeparate multiple paths with |. Files may be on different drives.\nLeave blank to skip.")
     makefileentry(model_tab, "Mmproj File:", "Select Audio or Vision mmproj File", mmproj_var, 7,width=280,singlerow=True,tooltiptxt="Select a mmproj file to use for multimodal models for vision and audio recognition.\nLeave blank to skip.")
     makelabelentry(model_tab, "Vision MaxRes:", visionmaxres_var, 9, width=40, padx=(100), singleline=True, tooltip=f"Clamp MMProj vision maximum allowed resolution. Allowed values are between 512 to 2048 px (default {default_visionmaxres}).")
     makelabelentry(model_tab, "V.Min/Max Tok:", vision_min_tokens_var, 9, width=36, padx=(244), singleline=True, tooltip="Override the minimum tokens for the MMProj embedding (default -1).", labelpadx=(150))
@@ -11807,6 +11830,9 @@ def show_gui():
 
         args.model_param = None if model_var.get() == "" else model_var.get()
         args.lora = None if lora_var.get() == "" else ([lora_var.get()])
+        # Each CLI/config item is CSV; quote literal commas from picked filenames.
+        args.ple = ['"' + path.replace('"', '""') + '"' if ',' in path or '"' in path else path
+                    for path in ple_var.get().split("|") if path]
         args.loramult = (float(loramult_var.get()) if loramult_var.get()!="" else 1.0)
         pls_str_or_obj = None if preloadstory_var.get() == "" else preloadstory_var.get()
         if pls_str_or_obj and isinstance(pls_str_or_obj,str):
@@ -11944,6 +11970,8 @@ def show_gui():
         global importvars_in_progress
         importvars_in_progress = True
         mydict = convert_invalid_args(mydict)
+
+        ple_var.set("|".join(parse_model_shards(mydict.get("ple", []))))
 
         if "threads" in mydict:
             threads_var.set(mydict["threads"])
@@ -14767,7 +14795,7 @@ def mk_lora_info(imgloras, multipliers):
     return preloaded_table, lora_path_map, lora_name_map
 
 autoswap_model_fields = {
-    "text": ["model", "model_param", "lora", "mmproj", "draftmodel"],
+    "text": ["model", "model_param", "lora", "mmproj", "draftmodel", "ple"],
     "stt": ["transcribemodel", "transcribealigner"],
     "tts": ["ttsmodel", "ttswavtokenizer"],
     "embed": ["embeddingsmodel"],
@@ -14796,7 +14824,7 @@ def getAutoswapModelSize(args, model_type):
     paths = set()
     for field in autoswap_model_fields[model_type]:
         value = getattr(args, field, None)
-        values = value if isinstance(value, (list, tuple)) else [value]
+        values = parse_model_shards(value) if field == "ple" and value else (value if isinstance(value, (list, tuple)) else [value])
         for path in values:
             if isinstance(path, str) and path:
                 fullpath = os.path.abspath(path)
@@ -14833,7 +14861,7 @@ def disableSwappedFieldsInConfig(args, swapReqType):
     for model_type, fields in autoswap_model_fields.items():
         if model_type not in keep_types:
             for field in fields:
-                setattr(args, field, "")
+                setattr(args, field, [] if field == "ple" else "")
 
 
 def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
@@ -15990,6 +16018,7 @@ if __name__ == '__main__':
     compatgroup.add_argument("--usecpu", help="Do not use any GPU acceleration (CPU Only)", action='store_true')
     modelgroup = parser.add_mutually_exclusive_group() #we want to be backwards compatible with the unnamed positional args
     modelgroup.add_argument("--model","-m", metavar=('[filenames]'), help="Model file to load. Accepts multiple values if they are URLs.", type=str, nargs='+', default=[])
+    parser.add_argument("--ple", "--shard", metavar="FNAME,...", action="append", default=[], help="Extra GGUF shards for the model, comma separated. May be repeated; paths can be on different drives.")
     modelgroup.add_argument("model_param", help="Model file to load (positional)", nargs="?")
     parser.add_argument("--config", metavar=('[filename]'), help="Load settings from a .kcpps file. Explicit command-line arguments override the file", type=str, nargs=1)
     parser.add_argument("--contextsize","--ctx-size", "-c", help=f"Controls the memory allocated for maximum context size, only change if you need more RAM for big contexts. (default {default_maxctx}).",metavar=('[256 to 524288]'), type=check_range(int,256,524288), default=default_maxctx)
