@@ -1140,7 +1140,7 @@ def init_library():
     handle.sd_get_info.restype = sd_info_outputs
     handle.sd_abort_generation.argtypes = []
     handle.sd_abort_generation.restype = None
-    handle.sd_get_ongoing_generation_info.argtypes = []
+    handle.sd_get_ongoing_generation_info.argtypes = [ctypes.c_int]
     handle.sd_get_ongoing_generation_info.restype = sd_info_outputs
     handle.whisper_load_model.argtypes = [whisper_load_model_inputs]
     handle.whisper_load_model.restype = ctypes.c_bool
@@ -3507,8 +3507,8 @@ def sd_generate(genparams):
     info["job_timestamp"] = job_timestamp
     return {"animated": animated, "data":data_main, "data_extra":data_extra, "final_frame":final_frame, "info": info}
 
-def sd_get_ongoing_generation_info():
-    info = handle.sd_get_ongoing_generation_info()
+def sd_get_ongoing_generation_info(preview):
+    info = handle.sd_get_ongoing_generation_info(1 if preview else 0)
     if info.status == 0:
         try:
             return json.loads(info.data)
@@ -3523,7 +3523,7 @@ def sdcpp_get_job(job_id):
         current = copy.deepcopy(sdcpp_current_job) if sdcpp_current_job else None
         last = copy.deepcopy(sdcpp_last_job) if sdcpp_last_job else None
     if current and current['id'] == job_id:
-        info = sd_get_ongoing_generation_info()
+        info = sd_get_ongoing_generation_info(True)
         step, steps = info.get('step', 0), info.get('steps', 0)
         elapsed = int(info.get('elapsed_time', 0) * 1000)
         current['progress'] = {
@@ -3638,7 +3638,7 @@ def build_a1111_progress_response(
     }
 
 def a1111_progress_response(preview=False):
-    status = sd_get_ongoing_generation_info()
+    status = sd_get_ongoing_generation_info(preview)
     result = build_a1111_progress_response(
         status.get('status', 0),
         status.get('step', 0),

@@ -817,10 +817,11 @@ static void set_progress_callback(sd_ctx_t* ctx, bool enable_preview)
     sd_ctx_set_progress_callback(ctx, generation_progress_callback, nullptr, &options);
 }
 
-// Releases the retained preview frames (the caller holds geninfo.mux)
+// Releases the retained preview frames and base64 cache (the caller holds geninfo.mux)
 static void release_preview_frames()
 {
     geninfo.preview_frames.clear();
+    geninfo.gendata.preview = "";
 }
 
 static inline double get_time_delta(const std::chrono::steady_clock::time_point& start) {
@@ -3300,7 +3301,6 @@ void sdtype_abort_generation() {
         std::lock_guard<std::mutex> lock(geninfo.mux);
         geninfo.aborted = true;
         geninfo.gendata.status = 0;
-        geninfo.gendata.preview = "";
         release_preview_frames();
     }
     {
@@ -3935,7 +3935,6 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             {
                 std::lock_guard<std::mutex> lock(geninfo.mux);
                 geninfo.gendata.status = 0;
-                geninfo.gendata.preview = "";
                 release_preview_frames();
                 geninfo.aborted = false;
             }
@@ -4520,7 +4519,7 @@ sd_info_outputs sdtype_get_info()
     return output;
 }
 
-sd_info_outputs sdtype_get_ongoing_generation_info()
+sd_info_outputs sdtype_get_ongoing_generation_info(int preview)
 {
     double elapsed_time = 0.0;
     int steps = 0;
@@ -4529,20 +4528,21 @@ sd_info_outputs sdtype_get_ongoing_generation_info()
         std::lock_guard<std::mutex> lock(geninfo.mux);
         gendata = geninfo.gendata;
         steps = geninfo.steps;
-        if (!geninfo.preview_frames.empty()) {
+        if (preview && !geninfo.preview_frames.empty()) {
             // convert and encode the retained frames here, while holding the
             // lock: the frames are released right after, so the encode and
             // the release must not race with the next step replacing them
             // (this typically overlaps with the next generation step, which
-            // takes far longer than the encoding)
+            // takes far longer than the encoding). When skipping, the frames
+            // are left retained for a later call that wants the preview
             KcppImages imgs;
             KcppImages::from_tensors(imgs, geninfo.preview_frames,
                                      preview_max_dimension);
+            release_preview_frames();
             if (!imgs.empty()) {
                 geninfo.gendata.preview = encode_preview_frames(imgs);
                 gendata.preview = geninfo.gendata.preview;
             }
-            release_preview_frames();
         }
         if (gendata.status != 0) {
             elapsed_time = get_time_delta(geninfo.start_time);
@@ -4564,7 +4564,7 @@ sd_info_outputs sdtype_get_ongoing_generation_info()
         j["status"] = "idle";
     else
         j["status"] = "UNKNOWN";
-    j["preview"] = gendata.preview;
+    j["preview"] = preview ? gendata.preview : "";
 
     static thread_local std::string recent_info;
     recent_info = j.dump();
