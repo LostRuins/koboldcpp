@@ -806,8 +806,14 @@ std::string load_umt5_tokenizer_json()
 }
 static void step_callback(int step, int frame_count, const sd_tensor_t* const* frames, bool is_noisy, void* data);
 
-static void set_preview_images(bool enabled) {
-    sd_set_preview_callback(step_callback, "proj", 1, enabled, false, nullptr);
+// 0 disable, 1 initial, 2 denoised
+// the first noisy call is used to detect the inference phase
+static void set_preview_images(int enable) {
+    bool denoised = (enable == 2);
+    bool noisy = (enable == 1);
+    // The sampler captures the mode at the start of the pass. The flags can
+    // still enable denoised previews when a request arrives during sampling.
+    sd_set_preview_callback(step_callback, "proj", 1, denoised, noisy, nullptr);
 }
 
 static inline double get_time_delta(const std::chrono::steady_clock::time_point& start) {
@@ -845,12 +851,12 @@ static void generation_progress_callback(const sd_generation_progress_t* progres
                 geninfo.gendata.status = 2;
                 if (geninfo.preview_on_demand && !geninfo.preview_requested) {
                     /* previews are only generated on demand */
-                    set_preview_images(false);
+                    set_preview_images(0);
                 }
             }
             if (geninfo.preview_requested && !geninfo.preview_enabled) {
                 geninfo.preview_enabled = true;
-                set_preview_images(true);
+                set_preview_images(2);
             }
         } else if (stage == "vae_decode") {
             geninfo.gendata.status = 3;
@@ -2427,7 +2433,7 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
         }
     }
 
-    set_preview_images(false);
+    set_preview_images(0);
 
     sd_set_progress_callback(progress_callback, nullptr);
     sd_set_generation_progress_callback(new_params->sd_ctx, generation_progress_callback, nullptr);
@@ -3467,7 +3473,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 geninfo.preview_enabled = false;
                 geninfo.aborted = false;
             }
-            set_preview_images(false);
+            set_preview_images(0);
         }
     } cleanup_info_on_exit;
 
@@ -3549,10 +3555,10 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             // decoding knobs only select among the fixed-callback modes
             geninfo.preview_resize_on_callback = true;
             geninfo.preview_encode_on_callback = true;
-            set_preview_images(false);
+            set_preview_images(1);
         } else {
             geninfo.preview_enabled = true;
-            set_preview_images(true);
+            set_preview_images(2);
         }
     }
 
@@ -3908,9 +3914,9 @@ static void step_callback(int step, int frame_count, const sd_tensor_t* const* f
             if (geninfo.preview_on_demand) {
                 if (geninfo.preview_requested && !geninfo.preview_enabled) {
                     geninfo.preview_enabled = true;
-                    set_preview_images(true);
+                    set_preview_images(2);
                 } else {
-                    set_preview_images(false);
+                    set_preview_images(0);
                 }
             }
         }
