@@ -5885,7 +5885,11 @@ ws ::= | " " | "\n" [ \t]{0,20}
         except Exception as e:
             utfprint("Ollama Context Error: " + str(e))
         ollamasysprompt = genparams.get('system', "")
-        ollamabodyprompt = f"{detokstr}{user_message_start}{genparams.get('prompt', '')}{assistant_message_gen}"
+        ollama_raw = genparams.get('raw', False) is True # raw mode: the prompt is already fully formatted, so no template is added
+        if ollama_raw:
+            ollamabodyprompt = f"{detokstr}{genparams.get('prompt', '')}"
+        else:
+            ollamabodyprompt = f"{detokstr}{user_message_start}{genparams.get('prompt', '')}{assistant_message_gen}"
         ollama_stop = genparams.get('stop', [])
         if isinstance(ollama_stop, list):
             genparams["stop_sequence"] = list(ollama_stop)
@@ -5894,8 +5898,9 @@ ws ::= | " " | "\n" [ \t]{0,20}
         else:
             genparams["stop_sequence"] = []
         apply_ollama_options(genparams)
-        genparams["stop_sequence"].append(user_message_start.strip())
-        genparams["stop_sequence"].append(assistant_message_start.strip())
+        if not ollama_raw:
+            genparams["stop_sequence"].append(user_message_start.strip())
+            genparams["stop_sequence"].append(assistant_message_start.strip())
         genparams["trim_stop"] = True
         genparams["ollamasysprompt"] = ollamasysprompt
         genparams["ollamabodyprompt"] = ollamabodyprompt
