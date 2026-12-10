@@ -209,8 +209,10 @@ latent transformations and previews through the existing helper functions.
 ### Sampling And Geometry
 
 `ModelSamplingPolicy` groups the defaults first: `default_prediction`,
-`default_flow_shift`, `default_sample_method`, and `default_scheduler`. Set only
-the values that differ from the struct defaults. `prediction_from_weights` and
+`default_flow_shift`, `default_sample_method`, `default_scheduler`, and the
+optional image-generation defaults `default_sample_steps` and `default_txt_cfg`.
+The image defaults apply when the caller omits the corresponding options. Set
+only the values that differ from the struct defaults. `prediction_from_weights` and
 `flow_shift_from_weights` preserve checkpoint-dependent defaults during automatic
 prediction selection; `probe_v_prediction` enables SD2's runtime v-prediction
 probe. Explicit prediction settings take precedence over automatic selection.

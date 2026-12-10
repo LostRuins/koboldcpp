@@ -56,17 +56,6 @@ namespace sd::ggml_graph_cut {
     static constexpr const char* GGML_RUNNER_CUT_PREFIX = "ggml_runner_cut:";
     static constexpr const char* GGML_RUNNER_CUT_SUFFIX = "|";
 
-    struct MaxVramAssignment {
-        float default_gib = 0.f;
-        std::unordered_map<std::string, float> backend_gib;
-        std::unordered_map<std::string, size_t> resolved_backend_bytes;
-
-        void reset(float fallback_gib);
-        bool parse(const std::string& raw_spec, std::string* error);
-        bool canonicalize_backend_keys(std::string* error);
-        size_t bytes_for_backend(ggml_backend_t backend);
-    };
-
     bool is_graph_cut_tensor(const ggml_tensor* tensor);
     std::string make_graph_cut_name(const std::string& group, const std::string& output);
     void mark_graph_cut(ggml_tensor* tensor, const std::string& group, const std::string& output);
@@ -88,8 +77,6 @@ namespace sd::ggml_graph_cut {
                                           ggml_cgraph* gf,
                                           const Segment& segment,
                                           const char* log_desc);
-    size_t max_vram_gib_to_bytes(float max_vram);
-    float resolve_max_vram_gib(float max_vram, ggml_backend_t backend);
     Plan build_plan(ggml_backend_t backend,
                     ggml_cgraph* gf,
                     const std::unordered_set<const ggml_tensor*>& params_tensor_set,

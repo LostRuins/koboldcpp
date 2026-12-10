@@ -4,11 +4,11 @@
 #include <set>
 
 #include "context.h"
-#include "core/backend_fit.h"
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "executor.h"
 #include "model_value.h"
+#include "weights/memory_budget.h"
 
 namespace sd::dgl {
     static constexpr size_t MiB = 1024ULL * 1024;
@@ -43,7 +43,7 @@ namespace sd::dgl {
                 return is_model_kind(call.operation->second.output.type.kind) && empty_argument(call.arguments, "backend");
             })) {
             SDBackendManager backends(state.context.backends);
-            default_backend_ = enabled_ ? sd::backend_fit::select_default_backend(state.context.models->max_vram(), [&](auto device, auto free, auto total) {
+            default_backend_ = enabled_ ? sd::weights::select_default_backend(state.context.models->max_vram(), [&](auto device, auto free, auto total) {
                 return state.context.models->available_vram_for_fit(backends.existing_backend(device), free, total);
             })
                                         : sd_backend_resolve_name("");
@@ -160,10 +160,10 @@ namespace sd::dgl {
         });
         if (!uses_gpu)
             return;
-        for (const auto& budget : sd::backend_fit::gpu_device_budgets(models.max_vram(), [&](auto device, auto free, auto total) {
+        for (const auto& budget : sd::weights::gpu_device_budgets(models.max_vram(), [&](auto device, auto free, auto total) {
                  return models.available_vram_for_fit(backends.existing_backend(device), free, total);
              })) {
-            const auto key     = sd::backend_fit::physical_device_key(budget.device);
+            const auto key     = sd::weights::physical_device_key(budget.device);
             budgets_[key]      = budget.bytes;
             device_names_[key] = budget.name;
         }
@@ -221,7 +221,7 @@ namespace sd::dgl {
         auto device_of = [](const ModelEntry& entry) {
             return entry.memory.compute_backends.empty()
                        ? std::string()
-                       : sd::backend_fit::physical_device_key(ggml_backend_get_device(entry.memory.compute_backends.front()));
+                       : sd::weights::physical_device_key(ggml_backend_get_device(entry.memory.compute_backends.front()));
         };
         auto disk = [](const ModelEntry& entry) {
             return entry.memory.mode == ModelManager::ResidencyMode::Disk;
@@ -247,7 +247,7 @@ namespace sd::dgl {
                 // Split layouts are not known yet, so a split component counts in full on every card it uses.
                 std::set<std::string> devices;
                 for (auto backend : entry.memory.compute_backends) {
-                    const auto device = sd::backend_fit::physical_device_key(ggml_backend_get_device(backend));
+                    const auto device = sd::weights::physical_device_key(ggml_backend_get_device(backend));
                     if (budgets_.count(device))
                         devices.insert(device);
                 }

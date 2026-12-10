@@ -58,29 +58,29 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Dev: image editing](../dgl/flux2/flux2-dev-edit.dgl) | Edit a reference image. |
-| [Klein 4B: text to image](../dgl/flux2/flux2-klein-4b-txt2img.dgl) | Distilled 4B checkpoint. |
-| [Klein 4B: image editing](../dgl/flux2/flux2-klein-4b-edit.dgl) | Distilled 4B checkpoint. |
-| [Klein Base 4B: text to image](../dgl/flux2/flux2-klein-base-4b-txt2img.dgl) | Base 4B checkpoint. |
-| [Klein 9B: text to image](../dgl/flux2/flux2-klein-9b-txt2img.dgl) | Distilled 9B checkpoint. |
-| [Klein 9B: image editing](../dgl/flux2/flux2-klein-9b-edit.dgl) | Distilled 9B checkpoint. |
-| [Klein Base 9B: text to image](../dgl/flux2/flux2-klein-base-9b-txt2img.dgl) | Base 9B checkpoint. |
+| [Dev: image editing](../../dgl-templates/flux2/flux2-dev-edit.dgl) | Edit a reference image. |
+| [Klein 4B: text to image](../../dgl-templates/flux2/flux2-klein-4b-txt2img.dgl) | Distilled 4B checkpoint. |
+| [Klein 4B: image editing](../../dgl-templates/flux2/flux2-klein-4b-edit.dgl) | Distilled 4B checkpoint. |
+| [Klein Base 4B: text to image](../../dgl-templates/flux2/flux2-klein-base-4b-txt2img.dgl) | Base 4B checkpoint. |
+| [Klein 9B: text to image](../../dgl-templates/flux2/flux2-klein-9b-txt2img.dgl) | Distilled 9B checkpoint. |
+| [Klein 9B: image editing](../../dgl-templates/flux2/flux2-klein-9b-edit.dgl) | Distilled 9B checkpoint. |
+| [Klein Base 9B: text to image](../../dgl-templates/flux2/flux2-klein-base-9b-txt2img.dgl) | Base 9B checkpoint. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\flux2\flux2-dev-edit.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\flux2\flux2-dev-edit.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/flux2/flux2-dev-edit.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/flux2/flux2-dev-edit.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

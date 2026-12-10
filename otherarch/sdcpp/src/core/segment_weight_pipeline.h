@@ -4,16 +4,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
-#include "core/alloc_status.h"
-#include "ggml-backend.h"
+#include "weights/device_residency_manager.h"
+#include "weights/prefetcher.h"
 
-struct DeviceMemoryRequest;
-struct DeviceResidencyManager;
 struct ggml_cgraph;
 struct ggml_tensor;
 
@@ -22,22 +21,16 @@ namespace sd::ggml_graph_cut {
 }
 
 namespace sd {
+    // Adapts a graph-cut plan to weight residency: extracts each segment's weights from the graph,
+    // and drives preparation, release and prefetch of them around segment execution.
     class SegmentWeightPipeline {
     private:
         std::weak_ptr<DeviceResidencyManager> residency_manager_;
         ggml_backend_t compute_backend_ = nullptr;
         uintptr_t owner_id_             = 0;
         std::vector<std::vector<ggml_tensor*>> segment_params_;
-        std::vector<ggml_tensor*> queued_params_;
         std::vector<ggml_tensor*> pinned_params_;
-        size_t queued_segment_     = SIZE_MAX;
-        bool queued_after_compute_ = false;
-        bool enabled_              = true;
-
-        size_t next_parameter_segment(size_t segment_index) const;
-        std::vector<std::vector<ggml_tensor*>> preferred_eviction_order() const;
-        void activate(size_t segment_index);
-        void clear();
+        bool enabled_ = true;
 
     public:
         SegmentWeightPipeline(
@@ -48,6 +41,8 @@ namespace sd {
             const ggml_graph_cut::Plan& plan,
             const std::unordered_set<const ggml_tensor*>& params,
             bool enabled = true);
+        SegmentWeightPipeline(const SegmentWeightPipeline&)            = delete;
+        SegmentWeightPipeline& operator=(const SegmentWeightPipeline&) = delete;
         ~SegmentWeightPipeline();
 
         const std::vector<ggml_tensor*>& params(size_t index) const { return segment_params_[index]; }
@@ -57,10 +52,8 @@ namespace sd {
         AllocStatus segment_start(size_t segment_index, const std::function<AllocStatus()>& ensure_capacity);
         void segment_end();
         // Prefetch is best effort; segment_start falls back to synchronous loading.
-        void enqueue_next(size_t segment_index,
-                          const DeviceMemoryRequest& request);
-        bool submit_after_compute() const { return queued_segment_ != SIZE_MAX && queued_after_compute_; }
-        void submit_next();
+        void enqueue_ahead(size_t segment_index, const DeviceMemoryRequest& request, const std::vector<size_t>& segment_workspace_bytes, size_t workspace_bytes);
+        void submit_queued(weights::UploadPhase phase);
     };
 }
 

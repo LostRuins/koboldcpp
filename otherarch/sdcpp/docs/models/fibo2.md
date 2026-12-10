@@ -37,25 +37,25 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Dev: text to image](../dgl/fibo2/fibo2-dev-txt2img.dgl) | Generate an image from a prompt. |
-| [Dev: image editing](../dgl/fibo2/fibo2-dev-edit.dgl) | Edit a reference image. |
-| [Edit Turbo](../dgl/fibo2/fibo2-edit-turbo.dgl) | Image editing with distilled weights. |
+| [Dev: text to image](../../dgl-templates/fibo2/fibo2-dev-txt2img.dgl) | Generate an image from a prompt. |
+| [Dev: image editing](../../dgl-templates/fibo2/fibo2-dev-edit.dgl) | Edit a reference image. |
+| [Edit Turbo](../../dgl-templates/fibo2/fibo2-edit-turbo.dgl) | Image editing with distilled weights. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\fibo2\fibo2-dev-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\fibo2\fibo2-dev-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/fibo2/fibo2-dev-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/fibo2/fibo2-dev-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

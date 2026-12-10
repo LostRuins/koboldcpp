@@ -128,30 +128,30 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to audio/video](../dgl/minimax_h3/minimax-h3-text-to-av.dgl) | Generate video and its soundtrack together. |
-| [pi-H3 text to audio/video](../dgl/minimax_h3/pi-h3-text-to-av.dgl) | Generate video and its soundtrack in four Euler steps with the native H3 VAEs. |
-| [First/last-frame conditioning](../dgl/minimax_h3/minimax-h3-first-last-frame.dgl) | Guide the video with endpoint images. |
-| [Reference to audio/video](../dgl/minimax_h3/minimax-h3-reference-to-av.dgl) | Use image, video and audio references. |
-| [Reference with frame-indexed guides](../dgl/minimax_h3/minimax-h3-reference-guides.dgl) | Combine a reference with first/last-frame guides and audio anchored at a frame. |
-| [Interpolated latent hires](../dgl/minimax_h3/minimax-h3-latent-hires.dgl) | Resize the draft latent, then run a second sampling pass. |
-| [Learned latent hires](../dgl/minimax_h3/minimax-h3-learned-hires.dgl) | Use a learned latent upscaler between sampling passes. |
-| [Audio/video continuation](../dgl/minimax_h3/minimax-h3-av-continuation.dgl) | Generate and join two clips with shared audio and video context. |
+| [Text to audio/video](../../dgl-templates/minimax_h3/minimax-h3-text-to-av.dgl) | Generate video and its soundtrack together. |
+| [pi-H3 text to audio/video](../../dgl-templates/minimax_h3/pi-h3-text-to-av.dgl) | Generate video and its soundtrack in four Euler steps with the native H3 VAEs. |
+| [First/last-frame conditioning](../../dgl-templates/minimax_h3/minimax-h3-first-last-frame.dgl) | Guide the video with endpoint images. |
+| [Reference to audio/video](../../dgl-templates/minimax_h3/minimax-h3-reference-to-av.dgl) | Use image, video and audio references. |
+| [Reference with frame-indexed guides](../../dgl-templates/minimax_h3/minimax-h3-reference-guides.dgl) | Combine a reference with first/last-frame guides and audio anchored at a frame. |
+| [Interpolated latent hires](../../dgl-templates/minimax_h3/minimax-h3-latent-hires.dgl) | Resize the draft latent, then run a second sampling pass. |
+| [Learned latent hires](../../dgl-templates/minimax_h3/minimax-h3-learned-hires.dgl) | Use a learned latent upscaler between sampling passes. |
+| [Audio/video continuation](../../dgl-templates/minimax_h3/minimax-h3-av-continuation.dgl) | Generate and join two clips with shared audio and video context. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\minimax_h3\minimax-h3-text-to-av.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\minimax_h3\minimax-h3-text-to-av.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/minimax_h3/minimax-h3-text-to-av.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/minimax_h3/minimax-h3-text-to-av.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -172,9 +172,9 @@ The adapter with `dwd` in its name requires a separate decoder head.
 
 #### Audio/video continuation
 
-The continuation example saves the finished video as `continuation-joined.avi`
-at 24 fps. It also writes `continuation-part-a.avi`,
-`continuation-part-b.avi` with its overlap removed, and `continuation-part-a.npy`
+The continuation example saves the finished video as `output/continuation-joined.avi`
+at 24 fps. It also writes `output/continuation-part-a.avi`,
+`output/continuation-part-b.avi` with its overlap removed, and `output/continuation-part-a.npy`
 with A's latent.
 
 Set `overlap_frames` to the maximum overlap you want. The script rounds down
@@ -362,7 +362,7 @@ latents condition the diffusion transformer. Paired video and audio references
 share the same timeline. Ref2VA cannot be combined with `--init-img` or
 `--end-img` in one request. To combine references with guides anchored at
 output frames, use the
-[frame-indexed guide DGL program](../dgl/minimax_h3/minimax-h3-reference-guides.dgl).
+[frame-indexed guide DGL program](../../dgl-templates/minimax_h3/minimax-h3-reference-guides.dgl).
 
 Reference images preserve their aspect ratio and are downscaled only when
 their pixel area exceeds the generation canvas. Each axis is then snapped to
@@ -373,6 +373,20 @@ the nearest 32-pixel multiple, with a minimum of 32. An axis may grow by up to
 The C API exposes the same inputs through `ref_images`, `ref_videos`, and
 the `ref_audios` video-option key. Each `sd_video_t` supplies its own
 frame rate and optional soundtrack; non-24-fps inputs are resampled internally.
+
+#### Sol-Attn
+
+Add `--attn-type diffusion=sol` to use Sol-Attn for the MiniMax H3 video diffusion
+transformer. In DGL, pass `attn_type = "sol"` to `load_dit`. The CUDA build needs
+patched GGML, CUDA Toolkit 12 or newer, and a compiled target matching an NVIDIA
+GPU with compute capability 8.0 or newer.
+
+Sol-Attn approximates part of the attention over video tokens with block
+summaries. Selected blocks, including the packed conditioning prefix, use
+token-level INT8 attention. Output can differ from FlashAttention with the
+same seed. Unsupported layers and devices use FlashAttention when available.
+With segmented execution, the model can retry with tiled FlashAttention if the
+Sol-Attn graph exceeds the device memory budget.
 
 #### Sol-H3-VAE decoding
 

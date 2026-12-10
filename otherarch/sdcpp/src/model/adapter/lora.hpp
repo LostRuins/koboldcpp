@@ -1000,7 +1000,8 @@ struct LoraModel : public GGMLRunner {
 
     ggml_cgraph* build_lora_graph(const std::map<std::string, ggml_tensor*>& model_tensors,
                                   const std::set<std::string>& model_tensor_names,
-                                  const std::map<ggml_tensor*, LoraInt8Weight>& int8_weights) {
+                                  const std::map<ggml_tensor*, LoraInt8Weight>& int8_weights,
+                                  uint32_t adapter_index) {
         const size_t lora_graph_size = LORA_GRAPH_BASE_SIZE + lora_tensors.size() * 10 + int8_weights.size() * 12;
         ggml_cgraph* gf              = ggml_new_graph_custom(compute_ctx, lora_graph_size, false);
 
@@ -1024,7 +1025,7 @@ struct LoraModel : public GGMLRunner {
             if (int8 != int8_weights.end()) {
                 if (diff->type != GGML_TYPE_F32)
                     diff = ggml_ext_cast_f32(&runner_ctx, diff);
-                auto* merged = build_lora_int8_merge(compute_ctx, model_tensor, int8->second, diff);
+                auto* merged = build_lora_int8_merge(compute_ctx, model_tensor, int8->second, diff, model_tensor_name, adapter_index);
                 if (!merged) {
                     LOG_ERROR("invalid INT8 LoRA merge layout for '%s'", model_tensor_name.c_str());
                     return nullptr;
@@ -1073,10 +1074,11 @@ struct LoraModel : public GGMLRunner {
                SDVersion version,
                int n_threads,
                bool warn_unused                                           = true,
-               const std::map<ggml_tensor*, LoraInt8Weight>& int8_weights = {}) {
+               const std::map<ggml_tensor*, LoraInt8Weight>& int8_weights = {},
+               uint32_t adapter_index                                     = 0) {
         applied_lora_tensors.clear();
         auto get_graph = [&]() {
-            return build_lora_graph(model_tensors, model_tensor_names, int8_weights);
+            return build_lora_graph(model_tensors, model_tensor_names, int8_weights, adapter_index);
         };
         auto read_outputs = [&]() {
             for (const auto& [weight, status] : int8_merge_status) {
@@ -1112,7 +1114,7 @@ struct LoraModel : public GGMLRunner {
         return apply(model_tensors, tensor_names(model_tensors), version, n_threads, warn_unused);
     }
 
-    void stat(bool at_runtime, const char* component = nullptr) {
+    void stat(bool in_forward, const char* component = nullptr) {
         size_t total_lora_tensors_count   = 0;
         size_t applied_lora_tensors_count = 0;
         size_t skipped_lora_tensors_count = 0;
@@ -1122,7 +1124,7 @@ struct LoraModel : public GGMLRunner {
             if (skipped_incompatible_lora_tensors.find(kv.first) != skipped_incompatible_lora_tensors.end()) {
                 skipped_lora_tensors_count++;
             } else if (applied_lora_tensors.find(kv.first) == applied_lora_tensors.end()) {
-                if (!at_runtime) {
+                if (!in_forward) {
                     LOG_WARN("unused lora tensor |%s|", kv.first.c_str());
                     //print_ggml_tensor(kv.second, true);
                 }
@@ -1132,7 +1134,7 @@ struct LoraModel : public GGMLRunner {
         }
         const std::string prefix             = component ? std::string(component) + ": " : "";
         size_t compatible_lora_tensors_count = total_lora_tensors_count - skipped_lora_tensors_count;
-        if (!at_runtime && applied_lora_tensors_count != compatible_lora_tensors_count) {
+        if (!in_forward && applied_lora_tensors_count != compatible_lora_tensors_count) {
             LOG_WARN("Only (%zu / %zu) LoRA tensors have been applied, lora_file_path = %s",
                      applied_lora_tensors_count, compatible_lora_tensors_count, file_path.c_str());
         } else {

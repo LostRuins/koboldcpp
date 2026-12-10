@@ -51,7 +51,7 @@ pos = predictor(dit, condition, ref_latents = [reference], ref_index_mode = "inc
 ```
 
 These lines belong inside a complete DGL program with explicit model and RNG
-loading. Start from the [Qwen Image 2.1 edit example](../dgl/qwen_image_2.1/qwen-image-2-1-edit.dgl).
+loading. Start from the [Qwen Image 2.1 edit example](../../dgl-templates/qwen_image_2.1/qwen-image-2-1-edit.dgl).
 Vision and VAE inputs can be prepared separately when a workflow needs different
 reference images on those paths. Required model alignment and encoder-native
 preprocessing still apply.

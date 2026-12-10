@@ -158,13 +158,17 @@ directly before compute when all its sources can upload without host staging.
 For batches with pageable weights, it submits after compute is queued and uses
 two reusable host staging slots of up to 64 MiB each per device when available.
 
-When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute, and the next parameter-bearing segment is prefetched when the device supports asynchronous transfer. No opt-in streaming flag is required.
+When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute. On devices that support asynchronous transfer, the runner can prefetch several upcoming segments as memory allows. Space for the next segment takes priority over uploads for later segments. No opt-in streaming flag is required.
 
-For disk-backed weights, the runner can read a batch for the next segment
-while the current segment runs. It uploads the batch early when pinned host
-memory and space for both segments are available. When only one segment fits
-on the GPU, the next segment can still use the batch already read into RAM.
-Weights outside the read budget load on demand.
+For disk-backed weights, the runner can read ahead for several segments while
+the current segment runs. With pinned host memory and available VRAM, it
+queues each batch for upload and continues reading while the device copies
+it. When VRAM fills, upcoming segments can still use batches read into RAM.
+CPU-offloaded weights can use the same pipeline on first use. The runner can
+keep the prefetched host buffer as the RAM copy for later iterations. CUDA
+parameters can also use this pipeline during segmented execution and keep
+the uploaded buffer as the device copy. Weights outside the read budget load
+on demand.
 
 When planning a new monolithic workspace allocation, the runner requires an
 additional 128 MiB in both available device memory and any explicit managed
@@ -174,7 +178,7 @@ workspace still checks the managed budget.
 
 - `--max-vram <GiB>` optionally lowers the live-memory limit. A positive value is a managed per-device budget, `0` uses the device's current free memory without an explicit budget, and a negative value snapshots free memory at startup while reserving that many GiB (`--max-vram -1` reserves about 1 GiB). Driver contexts and unrelated external allocations remain outside the managed budget.
 - `--max-ram <GiB>` caps host memory used by managed weight buffers in `sd-cli` and `sd-server`, including DGL runs. Use a nonnegative value. `0` disables the explicit cap. Temporary compute buffers are outside this budget.
-- `--disable-prefetch` disables asynchronous next-segment prefetch while retaining synchronous loading, eviction, and segmented execution.
+- `--disable-prefetch` disables asynchronous weight prefetch while retaining synchronous loading, eviction, and segmented execution.
 - `--disable-segmented-compute` forces monolithic graph execution for diagnostics or compatibility, even when the automatic memory check would select segments.
 
 Single-device monolithic execution also reclaims unpinned weight replicas before

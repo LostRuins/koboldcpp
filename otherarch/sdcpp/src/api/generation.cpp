@@ -233,6 +233,11 @@ namespace sd::api {
         if (status != SD_STATUS_OK)
             return status;
         context.check_cancelled();
+        const auto& sampling = context.model.definition(context).sampling;
+        if (sampling.default_sample_steps && !is_set(snapshot.get(), "sample.steps"))
+            config.image.sample_params.sample_steps = *sampling.default_sample_steps;
+        if (sampling.default_txt_cfg && !is_set(snapshot.get(), "sample.guidance.txt_cfg"))
+            config.image.sample_params.guidance.txt_cfg = *sampling.default_txt_cfg;
         const auto seed = resolved_seed(config.image.seed);
         auto result     = std::make_unique<sd_result_t>();
         for (int i = 0; i < config.image.batch_count; ++i) {

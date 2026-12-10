@@ -40,7 +40,7 @@ namespace sd::dgl::models {
     public:
         void end();
         void reset();
-        bool prepare(const LoraConfig& config, const std::shared_ptr<ModelManager::ResourceHandle>& weights, SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool immediately);
+        bool prepare(const LoraConfig& config, const std::shared_ptr<ModelManager::ResourceHandle>& weights, SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool merge_weights);
         const std::shared_ptr<WeightAdapter>& adapter() const { return adapter_; }
     };
 

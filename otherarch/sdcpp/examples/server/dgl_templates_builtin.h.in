@@ -1,0 +1,15 @@
+#ifndef __SD_EXAMPLES_SERVER_DGL_TEMPLATES_BUILTIN_H__
+#define __SD_EXAMPLES_SERVER_DGL_TEMPLATES_BUILTIN_H__
+
+#include <array>
+#include <string_view>
+
+struct BuiltinDglTemplate {
+    std::string_view id;
+    std::string_view source;
+};
+
+static constexpr std::array<BuiltinDglTemplate, @SD_BUILTIN_DGL_TEMPLATE_COUNT@> k_builtin_dgl_templates{{
+@SD_BUILTIN_DGL_TEMPLATES@}};
+
+#endif

@@ -30,24 +30,24 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [CUDA](../dgl/minit2i/minit2i-cuda-txt2img.dgl) | Text-to-image generation on CUDA. |
-| [Metal](../dgl/minit2i/minit2i-metal-txt2img.dgl) | Run with `--threads 8`. |
+| [CUDA](../../dgl-templates/minit2i/minit2i-cuda-txt2img.dgl) | Text-to-image generation on CUDA. |
+| [Metal](../../dgl-templates/minit2i/minit2i-metal-txt2img.dgl) | Run with `--threads 8`. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\minit2i\minit2i-cuda-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\minit2i\minit2i-cuda-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/minit2i/minit2i-cuda-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/minit2i/minit2i-cuda-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

@@ -1,6 +1,7 @@
-# Ideogram4
+# Ideogram 4
 
 Ideogram4 generates images from text. Classifier-free guidance uses a separate matching unconditional transformer.
+Ideogram 4.6 dev also edits with one or more reference images and runs at CFG scale 1.
 
 ## Model files
 
@@ -10,6 +11,10 @@ Ideogram4 generates images from text. Classifier-free guidance uses a separate m
 | Ideogram4 uncond | [Safetensors](https://huggingface.co/ideogram-ai/ideogram-4-fp8/tree/main/unconditional_transformer) | `--uncond-diffusion-model` | Required |
 | vae | [Safetensors](https://huggingface.co/black-forest-labs/FLUX.2-dev/tree/main) | `--vae` | Use matching VAE |
 | Qwen3-VL-8B-Instruct | [GGUF](https://huggingface.co/unsloth/Qwen3-VL-8B-Instruct-GGUF/tree/main) | `--llm` | Use matching text encoder |
+| Ideogram 4.6 dev | [GGUF](https://huggingface.co/leejet/Ideogram-4.6-dev-GGUF), [INT8 ConvRot](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy), [BF16](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev), or [FP8](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-fp8) | `--diffusion-model` | Required for 4.6. For sharded weights, pass the transformer `.safetensors.index.json` and keep its shards beside it. |
+| Ideogram 4.6 VAE | [FLUX.2 VAE](https://huggingface.co/black-forest-labs/FLUX.2-dev/tree/main) as `flux2_ae.safetensors`, or `vae/diffusion_pytorch_model.safetensors` from the 4.6 model repository | `--vae` | Choose one compatible VAE |
+
+Ideogram 4.6 uses the same Qwen3-VL-8B-Instruct text encoder. Accept the access terms on Hugging Face to download the official weights.
 
 ### Use original FP8 weights
 
@@ -101,6 +106,11 @@ Use the files and compatibility requirements in [Model files](#model-files).
 | Recipe | Component slots |
 | --- | --- |
 | Ideogram 4 (`ideogram4`) | `diffusion_model`, `uncond_diffusion_model`, `llm`, `vae`, `tae` |
+| Ideogram 4.6 dev (`ideogram4-6`) | `diffusion_model`, `llm`, `vae` |
+
+The Ideogram 4.6 dev recipe uses a single-file diffusion checkpoint such as the
+[ComfyUI INT8 ConvRot weights](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy).
+For editing, add one or more inputs under **Reference Images**.
 
 Slot IDs correspond to CLI component options: `diffusion_model` uses
 `--diffusion-model`, `llm` uses `--llm`, and `model` uses `-m` / `--model`.
@@ -110,23 +120,25 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/ideogram4/ideogram4-txt2img.dgl) | Ideogram4 generation. |
+| [Text to image](../../dgl-templates/ideogram4/ideogram4-txt2img.dgl) | Ideogram4 generation. |
+| [4.6 text to image](../../dgl-templates/ideogram4/ideogram4-6-txt2img.dgl) | Ideogram 4.6 generation with a natural-language or JSON prompt. |
+| [4.6 reference editing](../../dgl-templates/ideogram4/ideogram4-6-edit.dgl) | Edit an image with Ideogram 4.6. Keep the chat markers when editing the template's prompt. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\ideogram4\ideogram4-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\ideogram4\ideogram4-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/ideogram4/ideogram4-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/ideogram4/ideogram4-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -169,3 +181,50 @@ CLI examples use the [shared path and shell conventions](README.md#example-conve
 ```
 
 <img alt="ideogram4 image example" src="../../assets/ideogram4/example.png" />
+
+#### Ideogram 4.6 dev
+
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-cli.exe `
+  --diffusion-model ..\models\diffusion_models\ideogram_4.6_int8_convrot.safetensors `
+  --llm ..\models\text_encoders\Qwen3VL-8B-Instruct-Q4_K_M.gguf `
+  --vae ..\models\vae\flux2_ae.safetensors `
+  -p 'A ginger cat in a tiny wizard hat reading a spellbook' `
+  --steps 12 `
+  -W 1024 -H 1024 `
+  --offload-to-cpu `
+  -s 42 -o ideogram4-6.png
+```
+
+**Linux/macOS**
+
+```sh
+./bin/sd-cli \
+  --diffusion-model ../models/diffusion_models/ideogram_4.6_int8_convrot.safetensors \
+  --llm ../models/text_encoders/Qwen3VL-8B-Instruct-Q4_K_M.gguf \
+  --vae ../models/vae/flux2_ae.safetensors \
+  -p 'A ginger cat in a tiny wizard hat reading a spellbook' \
+  --steps 12 \
+  -W 1024 -H 1024 \
+  --offload-to-cpu \
+  -s 42 -o ideogram4-6.png
+```
+
+To edit, add `--ref-image ideogram4-6.png`, update the prompt to describe the
+change, and choose a new output filename. Repeat `--ref-image` to pass more
+images. Set `-W` and `-H` to the desired output size.
+
+## Notes and limitations
+
+- Ideogram 4.6 defaults to 12 Euler steps with the `logit_normal` scheduler and
+  a CFG scale of 1, which uses one conditional prediction per step. Use
+  `--steps` and `--cfg-scale` to override those defaults.
+- For 4.6 output, use dimensions divisible by 16, with each side from 256 to
+  8192 pixels, a maximum area of 4096 × 4096 pixels, and an aspect ratio up to
+  6:1. CLI reference images are resized to a multiple of 32 on each side. The
+  combined reference budget is 20,480 tokens, with one token per 32 × 32 pixels.
+- The 4.6 workflow accepts natural-language prompts and structured JSON captions
+  directly. The official Magic Prompt and Snapback features are unavailable.
+- Official NF4 checkpoints are unsupported.

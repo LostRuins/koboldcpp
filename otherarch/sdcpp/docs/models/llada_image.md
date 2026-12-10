@@ -143,24 +143,24 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/llada_image/llada-image-turbo-txt2img.dgl) | LLaDA-Image Turbo. |
-| [Image editing](../dgl/llada_image/llada-image-turbo-edit.dgl) | Edit a reference image. |
+| [Text to image](../../dgl-templates/llada_image/llada-image-turbo-txt2img.dgl) | LLaDA-Image Turbo. |
+| [Image editing](../../dgl-templates/llada_image/llada-image-turbo-edit.dgl) | Edit a reference image. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\llada_image\llada-image-turbo-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\llada_image\llada-image-turbo-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/llada_image/llada-image-turbo-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/llada_image/llada-image-turbo-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "id": "ideogram4-6",
+  "name": "Ideogram 4.6 dev",
+  "size_multiple": 16,
+  "description": "Supports text-to-image and reference-image editing.",
+  "model_url": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
+  "slots": [
+    {
+      "id": "diffusion_model",
+      "required": true
+    },
+    {
+      "id": "llm",
+      "required": true,
+      "label": "Qwen 3 VL 8B Text Encoder"
+    },
+    {
+      "id": "vae",
+      "required": true,
+      "label": "Ideogram 4.6 or FLUX.2 VAE"
+    }
+  ],
+  "defaults": {
+    "cfg_scale": 1,
+    "steps": 12,
+    "width": 1024,
+    "height": 1024,
+    "sampling_method": "euler",
+    "scheduler": "logit_normal"
+  },
+  "features": [
+    "ref_images"
+  ]
+}

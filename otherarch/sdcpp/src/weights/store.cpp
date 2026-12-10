@@ -37,6 +37,22 @@ namespace sd::weights {
         return added;
     }
 
+    void WeightStore::adopt_storage(ggml_backend_buffer_t buffer, const LoadedTensors& tensors) {
+        auto storage = std::make_unique<ParamsStorageBlock>();
+        storage->states.reserve(tensors.size());
+        for (const auto& [state, _] : tensors)
+            storage->states.push_back(state);
+        auto* block = add_storage(std::move(storage));
+        block->buffer = buffer;
+        ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (const auto& [state, source] : tensors) {
+            state->tensor->buffer = source->buffer;
+            state->tensor->data = source->data;
+            state->tensor->extra = source->extra;
+        }
+        bind_loaded(*block);
+    }
+
     void WeightStore::bind_loaded(const std::vector<TensorState*>& states) {
         std::unordered_map<const TensorState*, ParamsStorageBlock*> blocks;
         for (const auto& block : params_storage_blocks_) {
@@ -49,6 +65,12 @@ namespace sd::weights {
             const auto found = blocks.find(state);
             state->bind_storage(found != blocks.end() && !state->tensor->view_src ? found->second : &view_storage_);
         }
+        check_residency();
+    }
+
+    void WeightStore::bind_loaded(ParamsStorageBlock& block) {
+        for (auto* state : block.states)
+            state->bind_storage(&block);
         check_residency();
     }
 
@@ -75,13 +97,20 @@ namespace sd::weights {
         erase_params_storage_block(block);
     }
 
-    ComputeStagingBlock* WeightStore::add_compute(std::unique_ptr<ComputeStagingBlock> block,
-                                                  const std::vector<uint64_t>& epochs) {
+    void WeightStore::commit_compute(std::unique_ptr<ComputeStagingBlock>&& block,
+                                     const std::vector<uint64_t>& epochs,
+                                     uint64_t use_epoch) {
         auto* added = block.get();
-        for (size_t i = 0; i < added->staged_tensors.size(); ++i)
-            added->staged_tensors[i].first->bind_compute(added, epochs[i]);
         compute_staging_blocks_.push_back(std::move(block));
-        return added;
+        for (size_t i = 0; i < added->staged_tensors.size(); ++i) {
+            auto& [state, tensor] = added->staged_tensors[i];
+            std::swap(state->tensor->buffer, tensor->buffer);
+            std::swap(state->tensor->data, tensor->data);
+            std::swap(state->tensor->extra, tensor->extra);
+            if (use_epoch != 0)
+                state->last_use_epoch = use_epoch;
+            state->bind_compute(added, epochs[i]);
+        }
     }
 
     ggml_backend_buffer_t WeightStore::release_compute(ComputeStagingBlock* block, bool keep_buffer) {
@@ -181,7 +210,7 @@ namespace sd::weights {
             }
         }
         for (const auto& entry : released) {
-            LOG_DEBUG("model manager released compute params (%6.2f MB, %zu tensors, %zu blocks) from %s",
+            LOG_DEBUG("weight store released compute params (%6.2f MB, %zu tensors, %zu blocks) from %s",
                       entry.second.bytes / (1024.f * 1024.f),
                       entry.second.tensors, entry.second.blocks,
                       entry.first != nullptr ? ggml_backend_name(entry.first) : "unknown");

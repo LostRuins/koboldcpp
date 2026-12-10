@@ -105,7 +105,7 @@ namespace sd {
         enum sd_vae_format_t vae_format {};
         const char* max_vram{};  // Optional per-device GiB budget for managed weights and runner buffers; 0 uses live free VRAM without an explicit budget
         const char* max_ram{};
-        bool disable_prefetch{};  // Disable asynchronous next-segment weight prefetch
+        bool disable_prefetch{};  // Disable asynchronous weight prefetch
         bool eager_load{};        // Read params at model-load time into free residency capacity instead of on first use
         bool run_once{};          // Release each model after its last use in a generation run; read at context creation
         const char* backend{};
@@ -123,7 +123,7 @@ namespace sd {
         const char* linear_type{};
         int conditioning_cache_size{};   // Maximum cached conditioning entries per context; 0 disables caching (default: 4)
         const char* flash_attn_mode{};   // on/off/auto or module assignments (e.g. "auto,te=off"); NULL/empty honors legacy flags.
-        const char* attn_type{};         // auto/flash/sage/int8/off or module assignments (e.g. "auto,diffusion=int8"); when set, flash_attn_mode, flash_attn, diffusion_flash_attn and sage_attn are ignored.
+        const char* attn_type{};         // auto/flash/sage/int8/sol/off or module assignments (e.g. "auto,diffusion=sol"); when set, flash_attn_mode, flash_attn, diffusion_flash_attn and sage_attn are ignored.
         const char* conv_direct_mode{};  // on/off/auto or diffusion/vae/controlnet assignments; NULL/empty honors legacy flags.
 
         ContextConfig();
