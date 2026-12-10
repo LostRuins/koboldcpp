@@ -58,28 +58,28 @@ inside its `output/` directory. See the [Web UI guide](../../examples/server/REA
 
 | Example | Description |
 | --- | --- |
-| [Text to video with CPU offload](../dgl/animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl) | 8 frames at 512 x 512. |
-| [Text to video, 16 frames](../dgl/animatediff/animatediff-realisticvision-v6-txt2video-16-frames.dgl) | Native motion-module context at 384 x 384. |
-| [Text to video with a VRAM budget](../dgl/animatediff/animatediff-realisticvision-v6-txt2video-vram-budget.dgl) | Run with `--max-vram 2.0`. |
-| [Domain Adapter LoRA](../dgl/animatediff/animatediff-realisticvision-v6-domain-lora.dgl) | Add the v3 adapter before sampling. |
-| [Generate the initial image](../dgl/animatediff/realisticvision-v6-txt2img.dgl) | Prepare a still image for the image-to-video example. |
-| [Image to video](../dgl/animatediff/animatediff-realisticvision-v6-img2video.dgl) | Animate an existing image. |
+| [Text to video with CPU offload](../../dgl-templates/animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl) | 8 frames at 512 x 512. |
+| [Text to video, 16 frames](../../dgl-templates/animatediff/animatediff-realisticvision-v6-txt2video-16-frames.dgl) | Native motion-module context at 384 x 384. |
+| [Text to video with a VRAM budget](../../dgl-templates/animatediff/animatediff-realisticvision-v6-txt2video-vram-budget.dgl) | Run with `--max-vram 2.0`. |
+| [Domain Adapter LoRA](../../dgl-templates/animatediff/animatediff-realisticvision-v6-domain-lora.dgl) | Add the v3 adapter before sampling. |
+| [Generate the initial image](../../dgl-templates/animatediff/realisticvision-v6-txt2img.dgl) | Prepare a still image for the image-to-video example. |
+| [Image to video](../../dgl-templates/animatediff/animatediff-realisticvision-v6-img2video.dgl) | Animate an existing image. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\animatediff\animatediff-realisticvision-v6-txt2video-cpu-offload.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\animatediff\animatediff-realisticvision-v6-txt2video-cpu-offload.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

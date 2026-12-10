@@ -1,9 +1,11 @@
 #include "core/segment_weight_pipeline.h"
 
-#include <utility>
+#include <algorithm>
+#include <iterator>
 
 #include "core/ggml_graph_cut.h"
-#include "device_residency_manager.h"
+#include "core/util.h"
+#include "weights/residency.h"
 
 namespace sd {
     static ggml_tensor* canonical_param(
@@ -44,31 +46,8 @@ namespace sd {
 
     SegmentWeightPipeline::~SegmentWeightPipeline() {
         segment_end();
-        clear();
-    }
-
-    size_t SegmentWeightPipeline::next_parameter_segment(size_t segment_index) const {
-        for (size_t next = segment_index + 1; next < segment_params_.size(); ++next) {
-            if (!segment_params_[next].empty()) {
-                return next;
-            }
-        }
-        return SIZE_MAX;
-    }
-
-    std::vector<std::vector<ggml_tensor*>> SegmentWeightPipeline::preferred_eviction_order() const {
-        return {segment_params_.rbegin(), segment_params_.rend()};
-    }
-
-    void SegmentWeightPipeline::activate(size_t segment_index) {
-        if (queued_segment_ != segment_index) {
-            return;
-        }
-        if (auto manager = residency_manager_.lock()) {
-            manager->activate_prefetched_params(owner_id_);
-        }
-        queued_params_.clear();
-        queued_segment_ = SIZE_MAX;
+        if (auto manager = residency_manager_.lock())
+            manager->residency().prefetch().finish(owner_id_);
     }
 
     AllocStatus SegmentWeightPipeline::ensure_segment_capacity(
@@ -82,11 +61,10 @@ namespace sd {
         if (manager == nullptr) {
             return segment_params_[segment_index].empty() ? AllocStatus::Success : AllocStatus::Failed;
         }
-        std::vector<ggml_tensor*> protected_params = segment_params_[segment_index];
-        protected_params.insert(protected_params.end(), queued_params_.begin(), queued_params_.end());
+        const auto& params        = segment_params_[segment_index];
+        const auto eviction_order = weights::SegmentPrefetch::eviction_order(segment_params_);
         for (const auto& request : requests) {
-            const auto status = manager->reserve_compute_backend_capacity(request, segment_params_[segment_index],
-                                                                          preferred_eviction_order(), protected_params, device_memory_error);
+            const auto status = manager->residency().reserve_compute_backend_capacity(request, params, eviction_order, params, device_memory_error);
             if (status != AllocStatus::Success) {
                 return status;
             }
@@ -96,17 +74,26 @@ namespace sd {
 
     AllocStatus SegmentWeightPipeline::segment_start(size_t segment_index, const std::function<AllocStatus()>& ensure_capacity) {
         GGML_ASSERT(pinned_params_.empty());
-        const bool prefetched = queued_segment_ == segment_index;
-        activate(segment_index);
+        auto manager = residency_manager_.lock();
+        auto* loader = manager ? &manager->residency().prefetch() : nullptr;
+        if (loader)
+            loader->enter(owner_id_, segment_index);
+        struct ActiveSegment {
+            weights::SegmentPrefetch* loader;
+            uintptr_t owner;
+            ~ActiveSegment() {
+                if (loader)
+                    loader->leave(owner);
+            }
+        } active{loader, owner_id_};
         const auto capacity = ensure_capacity();
         if (capacity != AllocStatus::Success) {
             return capacity;
         }
-        auto manager = residency_manager_.lock();
         if (manager == nullptr) {
             return segment_params_[segment_index].empty() ? AllocStatus::Success : AllocStatus::Failed;
         }
-        const auto status = manager->prepare_params_status(segment_params_[segment_index], prefetched ? owner_id_ : 0);
+        const auto status = manager->residency().prepare(segment_params_[segment_index]);
         if (status == AllocStatus::Success) {
             pinned_params_ = segment_params_[segment_index];
         }
@@ -115,90 +102,24 @@ namespace sd {
 
     void SegmentWeightPipeline::segment_end() {
         if (auto manager = residency_manager_.lock()) {
-            manager->release_compute_backend_params(pinned_params_);
+            manager->residency().release(pinned_params_);
         }
         pinned_params_.clear();
     }
 
-    void SegmentWeightPipeline::enqueue_next(
-        size_t segment_index,
-        const DeviceMemoryRequest& request) {
-        if (!enabled_ || queued_segment_ != SIZE_MAX) {
-            return;
-        }
-
-        const size_t next_segment = next_parameter_segment(segment_index);
-        if (next_segment == SIZE_MAX) {
-            return;
-        }
-
-        std::unordered_set<ggml_tensor*> active_params(
-            segment_params_[segment_index].begin(),
-            segment_params_[segment_index].end());
-        std::vector<ggml_tensor*> params;
-        params.reserve(segment_params_[next_segment].size());
-        for (ggml_tensor* param : segment_params_[next_segment]) {
-            if (active_params.find(param) == active_params.end()) {
-                params.push_back(param);
-            }
-        }
-        if (params.empty()) {
-            return;
-        }
-
+    void SegmentWeightPipeline::enqueue_ahead(size_t segment_index, const DeviceMemoryRequest& request, const std::vector<size_t>& segment_workspace_bytes, size_t workspace_bytes) {
         auto manager = residency_manager_.lock();
-        if (manager == nullptr) {
+        if (!enabled_ || !manager)
             return;
-        }
-        auto residency = manager->inspect_compute_backend_params(params);
-        if (residency.upload_params.empty() && residency.file_params.empty()) {
-            return;
-        }
-
-        PrefetchBuffer prefetch_buffer{residency.single_prefetch_buffer_type, residency.upload_bytes};
-        DeviceMemoryRequest backend_request        = request;
-        backend_request.compute_backend            = compute_backend_;
-        backend_request.owner_id                   = owner_id_;
-        backend_request.quiet                      = true;
-        std::vector<ggml_tensor*> protected_params = segment_params_[segment_index];
-        protected_params.insert(protected_params.end(), params.begin(), params.end());
-        auto reserve = [&](const std::vector<ggml_tensor*>& upload, PrefetchBuffer* reuse) {
-            backend_request.prefetch_buffer = reuse;
-            return manager->ensure_compute_backend_capacity(backend_request, upload,
-                                                            preferred_eviction_order(), protected_params);
-        };
-
-        if (residency.async_file_upload) {
-            auto upload = residency.upload_params;
-            upload.insert(upload.end(), residency.file_upload_params.begin(), residency.file_upload_params.end());
-            residency.async_file_upload = reserve(upload, nullptr);
-        }
-        if (!residency.async_file_upload && !residency.upload_params.empty() &&
-            !reserve(residency.upload_params, prefetch_buffer.type ? &prefetch_buffer : nullptr)) {
-            residency.upload_params.clear();
-        }
-
-        const auto result = manager->prepare_prefetch_params(owner_id_, residency, &prefetch_buffer);
-        if (result == WeightPrefetchResult::Scheduled || result == WeightPrefetchResult::ScheduledAfterCompute) {
-            queued_params_        = std::move(params);
-            queued_segment_       = next_segment;
-            queued_after_compute_ = result == WeightPrefetchResult::ScheduledAfterCompute;
-        }
+        auto memory            = request;
+        memory.compute_backend = compute_backend_;
+        memory.owner_id        = owner_id_;
+        manager->residency().prefetch().schedule(owner_id_, segment_index, segment_params_, memory,
+                                                 segment_workspace_bytes, workspace_bytes);
     }
 
-    void SegmentWeightPipeline::submit_next() {
-        if (queued_segment_ != SIZE_MAX) {
-            if (auto manager = residency_manager_.lock()) {
-                manager->submit_prefetched_params(owner_id_);
-            }
-        }
-    }
-
-    void SegmentWeightPipeline::clear() {
-        if (auto manager = residency_manager_.lock()) {
-            manager->clear_prefetched_params(owner_id_);
-        }
-        queued_params_.clear();
-        queued_segment_ = SIZE_MAX;
+    void SegmentWeightPipeline::submit_queued(weights::UploadPhase phase) {
+        if (auto manager = residency_manager_.lock())
+            manager->residency().prefetch().submit(owner_id_, phase);
     }
 }
