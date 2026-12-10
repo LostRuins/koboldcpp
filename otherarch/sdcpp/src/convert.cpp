@@ -515,7 +515,7 @@ static bool load_model_into_memory(ModelLoader& model_loader,
         LOG_ERROR("failed to set LoRAs for convert");
         return false;
     }
-    if (!manager.prepare_params(all_tensors)) {
+    if (manager.residency().prepare(all_tensors) != sd::AllocStatus::Success) {
         LOG_ERROR("failed to load model into memory for convert");
         return false;
     }

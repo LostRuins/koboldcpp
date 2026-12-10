@@ -77,23 +77,23 @@ inside its `output/` directory. See the [Web UI guide](../../examples/server/REA
 
 | Example | Description |
 | --- | --- |
-| [Identity-guided generation](../dgl/pulid/pulid-flux1-schnell.dgl) | Use a prepared identity embedding with FLUX.1 schnell. |
+| [Identity-guided generation](../../dgl-templates/pulid/pulid-flux1-schnell.dgl) | Use a prepared identity embedding with FLUX.1 schnell. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\pulid\pulid-flux1-schnell.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\pulid\pulid-flux1-schnell.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/pulid/pulid-flux1-schnell.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/pulid/pulid-flux1-schnell.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

@@ -11,6 +11,7 @@
 #include "ggml-backend.h"
 #include "model_component.h"
 #include "model_loader.h"
+#include "weights/resource.h"
 
 namespace sd::weights {
     enum class ResidencyMode {
@@ -41,8 +42,8 @@ namespace sd::weights {
     bool below_home(const ParamsStorageBlock& block);
 
     struct TensorState {
-        // Opaque identifier of the owning resource; the store never dereferences it.
-        void* resource = nullptr;
+        // The model resource that registered the weight.
+        Resource* resource = nullptr;
         std::string name;
         ggml_tensor* tensor      = nullptr;
         ModelComponent component = ModelComponent::Count;
@@ -135,6 +136,8 @@ namespace sd::weights {
         std::vector<std::pair<TensorState*, ggml_tensor*>> staged_tensors;
     };
 
+    using LoadedTensors = std::vector<std::pair<TensorState*, ggml_tensor*>>;
+
     // Owns the weights' index and copies. Every change to a copy binding, block membership, lease,
     // merged version or file source goes through it.
     class WeightStore {
@@ -157,7 +160,9 @@ namespace sd::weights {
 
         // A block joins residency when added; its weights bind once their data is loaded.
         ParamsStorageBlock* add_storage(std::unique_ptr<ParamsStorageBlock> block);
+        void adopt_storage(ggml_backend_buffer_t buffer, const LoadedTensors& tensors);
         void bind_loaded(const std::vector<TensorState*>& states);
+        void bind_loaded(ParamsStorageBlock& block);
         // Binds a sibling to an existing copy of the same weight.
         void share(TensorState& state, ParamsStorageBlock& block, const ggml_tensor& data, ggml_backend_t location);
         void detach_shared_weight(TensorState& state);
@@ -171,8 +176,9 @@ namespace sd::weights {
         void release_params_storage_blocks(bool force                                            = false,
                                            const std::unordered_set<TensorState*>* target_states = nullptr);
 
-        // Binds each staged weight to the block with the merged version its copy holds.
-        ComputeStagingBlock* add_compute(std::unique_ptr<ComputeStagingBlock> block, const std::vector<uint64_t>& epochs);
+        // Publishes each staged weight with the merged version its copy holds.
+        void commit_compute(std::unique_ptr<ComputeStagingBlock>&& block, const std::vector<uint64_t>& epochs, uint64_t use_epoch = 0);
+        uint64_t next_use_epoch() { return ++use_epoch_; }
         void free_compute_staging_block(ComputeStagingBlock& block);
         // Frees and removes the block; keep_buffer hands its allocation to the caller instead.
         ggml_backend_buffer_t release_compute(ComputeStagingBlock* block, bool keep_buffer = false);
@@ -203,6 +209,7 @@ namespace sd::weights {
         }
 
     private:
+        uint64_t use_epoch_ = 0;
         SeparateMerge separate_merge_;
         std::vector<std::unique_ptr<TensorState>> tensor_states_;
         std::map<const ggml_tensor*, TensorState*> tensor_states_by_tensor_;

@@ -66,7 +66,7 @@ namespace sd::dgl::models {
         bool has_loras() const;
         lora_apply_mode_t lora_mode() const;
         bool apply_loras();
-        bool prepare_loras(SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool immediately);
+        bool prepare_loras(SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool merge_weights);
         void reset_loras();
         bool load_weights_eagerly() const;
         // Release the resource while registered tensors and their backends are alive.

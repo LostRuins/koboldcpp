@@ -153,24 +153,24 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [SSD1B](../dgl/distilled_sd/ssd1b-txt2img.dgl) | Text-to-image generation. |
-| [SDXS-512-DreamShaper](../dgl/distilled_sd/sdxs-512-dreamshaper-txt2img.dgl) | Distilled text-to-image generation. |
+| [SSD1B](../../dgl-templates/distilled_sd/ssd1b-txt2img.dgl) | Text-to-image generation. |
+| [SDXS-512-DreamShaper](../../dgl-templates/distilled_sd/sdxs-512-dreamshaper-txt2img.dgl) | Distilled text-to-image generation. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\distilled_sd\ssd1b-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\distilled_sd\ssd1b-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/distilled_sd/ssd1b-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/distilled_sd/ssd1b-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

@@ -1831,20 +1831,27 @@ The server returns `403` when access is denied or the server was started with
 ## DGL editor API
 
 These endpoints follow the server's access rules and `--listen-ip`. The server
-uses `./dgl` in the working directory unless `--dgl-dir` is set.
+stores personal scripts in `./dgl` in the working directory unless `--dgl-dir`
+is set. Built-in templates are embedded in the server and available through the
+read endpoints below.
 
 | Method and path | Request or response |
 | --- | --- |
-| GET /sdcpp/v1/dgl/scripts | Returns directory and a list of scripts |
-| GET /sdcpp/v1/dgl/script?name=example.dgl | Returns the script as source |
-| POST /sdcpp/v1/dgl/script | Saves UTF-8 source with the given name. Pass previous_source to update an existing script. A conflict returns HTTP 409. |
+| GET /sdcpp/v1/dgl/scripts | Returns `directory` and `scripts`, an array of relative paths to scripts in the workspace and its subdirectories. |
+| GET /sdcpp/v1/dgl/script?name=wan%2Fexample.dgl | Returns the script as `source`. |
+| POST /sdcpp/v1/dgl/script | Saves UTF-8 `source` at the relative path `name`, creating missing directories. Pass `previous_source` to update an existing script. A conflict returns HTTP 409. |
+| GET /sdcpp/v1/dgl/templates | Returns `templates`, an array of IDs such as `sd/sd1-5-txt2img.dgl`. |
+| GET /sdcpp/v1/dgl/template?id=sd%2Fsd1-5-txt2img.dgl | Returns the template as `source`. An unknown ID returns HTTP 404. |
 | POST /sdcpp/v1/dgl/jobs | Queues the source and optional named inputs. Returns a job ID and `poll_url` with HTTP 202. |
 | GET /sdcpp/v1/jobs/{id} | Returns job status and progress, plus any error or result with tensor descriptions and inline encoded media |
 | POST /sdcpp/v1/jobs/{id}/cancel | Cancels a queued job or requests cancellation of a running job |
 
-Send an `application/json` body with the `source` string and an optional
-`inputs` object. Supply one entry for each parameter in `fn main(...)` and use
-the parameter name as the key. Each entry is an object with `type` and `value`.
+Script paths use `/` between folders and end in `.dgl`. The server lists and
+opens files within `--dgl-dir` and skips symbolic links and junctions inside it.
+
+To queue a job, send an `application/json` body with the `source` string and an
+optional `inputs` object. Supply one entry for each parameter in `fn main(...)`
+and use the parameter name as the key. Each entry is an object with `type` and `value`.
 For a script without parameters, omit `inputs` or pass an empty object.
 
 - For `"type": "string"`, `value` is a JSON string. It can be empty and

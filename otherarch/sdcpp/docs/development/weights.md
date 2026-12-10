@@ -1,10 +1,15 @@
 # Weight residency internals
 
-`src/weights/` holds weight residency logic that does not depend on runner or
-graph code. It currently contains the residency snapshot and the reclaim
-planner. `ModelManager` (`src/model_manager*.cpp`) still owns the allocations
-and executes the planned actions; it is expected to move into this directory
-later. For user-facing behavior, see
+`src/weights/` holds weight residency: every copy of every registered weight,
+loading and staging it for compute, the device and RAM budgets, and reclaim. It
+does not depend on runner, graph or execution code; from `src/core/` it uses
+only backend helpers, utilities and the per-backend VRAM budget configuration
+(`core/max_vram.h`). It receives weights as tensor lists, sessions as owner IDs
+and memory needs as `DeviceMemoryRequest`s. `ModelManager`
+(`src/model_manager*.cpp`) keeps the model resources: their files, registered
+weights and LoRA configuration. It owns one `weights::Residency`, which every
+runner of the manager shares through `DeviceResidencyManager::residency()`. For
+user-facing behavior, see
 [weight residency](../guides/backend.md#weight-residency).
 
 ## Responsibilities
@@ -12,7 +17,9 @@ later. For user-facing behavior, see
 | Responsibility | Owner |
 | --- | --- |
 | Component placement: compute devices and params backend | `dgl/run_plan` (auto-fit) |
-| Weight state: copies, shared aliases, leases, LoRA epochs, adapter weights | `ModelManager` |
+| Model resources: files, registration, LoRA configuration, adapter weights | `ModelManager` |
+| Weight copies: loading, staging, leases, budgets, executing reclaim | `weights/residency` |
+| What residency reads from a resource: model files, LoRA version, sharing | `weights/resource` |
 | Reclaim decisions | `weights/reclaim_planner` (pure) |
 | Reading weights from model files and mapping them | `weights/weight_reader` |
 | Merging LoRA adapters: target matching, INT8 scales, merge graphs | `model/adapter/lora_merge` |
@@ -20,37 +27,54 @@ later. For user-facing behavior, see
 | Capacity of devices from a snapshot | `weights/accounting` (pure) |
 | Source rules: which file data a weight reads, which weights share a copy | `weights/sources` (pure) |
 | Copying weights into another buffer type | `weights/weight_copy` |
-| When to prefetch | `core/segment_weight_pipeline` |
-| Capacity sum of weights, workspaces and buffer pools; trimming pools | `core/execution_engine` |
+| A graph-cut plan's weights per segment, and their preparation and prefetch around execution | `core/segment_weight_pipeline` |
+| What a runner holds: its execution policy, the shared residency and engine | `weights/device_residency_manager.h` |
+| Free RAM, and the weight and compute budget of each physical GPU | `weights/memory_budget` |
+| Prefetch: segment jobs, their planning and publication, in-flight reservations | `weights/prefetcher`, `weights/prefetch_job`, `weights/prefetch_reservations`, `residency_prefetch_policy.cpp` |
+| Device memory arbitration: capacity, reclaim order, buffer pool trimming | `weights/residency` (`residency_capacity.cpp`) |
+| Workspaces of idle sessions, counted and released on request | `core/execution_engine` (`weights::RuntimeMemory`) |
 
-`ModelManager` knows where every weight copy is and changes copies safely.
-Its `weights::WeightStore` (`weights/store`) owns the weight index, shared
-aliases and copy bindings, together with the `TensorState` and block types.
-`ModelManager` keeps its resources; a weight state holds its resource only as
-an opaque identifier, and the store asks the owner through one policy callback
-whether a weight's merge lives in a separate compute copy. Every
+`weights::Residency` knows where every weight copy is and changes copies
+safely. Its `weights::WeightStore` (`weights/store`) owns the weight index,
+shared aliases and copy bindings, together with the `TensorState` and block
+types. Each weight state points at the `weights::Resource` that registered it:
+the model files, the LoRA targets and version, and the shared-weights key.
+`ModelManager` derives its resources from that type and keeps the rest of their
+configuration. The store itself never reads a resource; it asks its owner
+through one policy callback whether a weight's merge lives in a separate
+compute copy. Every
 change to a binding, block membership, lease, merged version or file source goes
 through the store; `TensorState` makes its residency transitions private to it.
+Outside `src/weights/`, weight state is read-only: `Residency::store()` is
+const, and `ModelManager` changes weights only through `Residency` operations
+such as `add_weights()`, `relocate()`, `unregister()`, `reset_merges()` and
+`drop_merged_caches()`.
 A new block joins residency when it is handed to the store. Snapshot generation
-and the execution of reclaim actions live in `model_manager_reclaim.cpp` and
+and the execution of reclaim actions live in `residency_reclaim.cpp` and
 change copies only through the store. Capacity queries collect a snapshot of each
 device and evaluate it with `weights::evaluate_capacity()`, so a query reads no
 live state after the snapshot and uses the same reclaimable bytes as execution. The reader, the merger
 and the transfer receive destination tensors and never change bindings. The
 reader takes read targets (loader, file, sources, destination) and knows
 nothing about residency; staging from the model file reads straight into the
-compute copy. The merger receives the targets that need separate compute
-copies and returns success; `ModelManager` then records the merged epoch on
-those copies. Adapter weights stay registered with `ModelManager`.
+compute copy. Residency selects the merge units and passes them to a
+`weights::LoraMerge` that `ModelManager`'s factory creates for each preparation; it
+merges each resource's adapters into the copies and hands the copies written to
+a commit callback, through which residency records the resource's current LoRA
+version. A group commits before the next one merges, so a reclaim the next merge
+makes already sees it. Adapter weights stay registered with `ModelManager`.
 
-`prepare_params()` (`model_manager_prepare.cpp`) runs three phases. Allocation,
+`Residency::prepare()` (`residency_prepare.cpp`) runs three phases. Allocation,
 reading, leases, merges and rollback share one lifecycle, so the flow and its
-intermediate state stay inside `ModelManager`: `ensure_copies()` loads and stages the
-weights, the LoRA layer groups the merge candidates by device, pairs INT8
-weights with their scales and merges, and `commit_merged()` records the version
-on the copies of finished groups. `ensure_copies()` succeeds only when every
-weight passes `ready_for_compute()`; a view is ready when the weight it views is,
-and a loading or staging failure reports whether device memory ran out.
+intermediate state stay inside `Residency`: `ensure_copies()` loads and stages the
+weights, the supplied merge groups the units by resource and the LoRA layer
+pairs INT8 weights with their scales and merges, and residency records the
+version on the copies of finished groups (`model_manager_lora.cpp`). `ensure_copies()` succeeds only when every
+weight passes `ready_for_compute()`; a view is ready when the weight it views is.
+Loading and staging report why they failed: `AllocFailed` when host memory ran
+out, including an allocation that fails after the host precheck passed,
+`DeviceAllocFailed` when device memory ran out, and `Failed` for anything else,
+such as a read or metadata error.
 `lora_merge_target()` is the one place that decides which weights a resource's
 LoRA version merges into; `pending_merges()` groups the targets still missing
 the current version into units of a weight and its INT8 scale. The normal merge,
@@ -62,6 +86,14 @@ device memory, which happens before the graph writes anything, is halved and
 tried again. A batch writes its targets only after its graph succeeds, and later
 batches resume after the targets already written, so no adapter is merged twice.
 Capacity failures the merge recovers from are logged as information, not errors.
+
+When the request does not fit, `prepare()` falls back in a fixed order. For the
+copies (`ensure_copies_releasing_read_ahead()`): the current segment's host
+read-ahead is released after the first pass, which retries once if host memory
+ran out; a device shortage then revokes device prefetch and a host shortage
+reclaims queued host read-ahead, retrying after each step while one frees
+something. A `Failed` pass is not retried. For the merge (`merge_loras()`): let
+unmodified originals yield, then merge in batches from the originals.
 
 If a single target does not fit next to the leased request, the merge first lets
 unmodified params copies yield and resumes from its existing progress. If that
@@ -82,17 +114,23 @@ succeeds. On a failure or an exception, a scope guard releases them and drops
 the copies the merge may have written: compute copies are discarded, and
 weights merged in place reload from the model file.
 
-`ExecutionEngine` asks `ModelManager::plan_reclaim()` for actions, executes them
-one at a time through `evict_compute_backend_block()`, and checks the real
-capacity after each one. It does not rank candidates itself. Each action keeps
-its kind (`ReclaimAction::Drop`, `Move` or `Release`) through execution. A move
-releases the copy when no lower location has room.
+`Residency::reserve_compute_backend_capacity()` makes device room in a fixed
+order: trim idle buffer pools, revoke device read-ahead, execute the actions of
+`plan_reclaim()` one at a time, checking the real capacity after each, then
+release idle workspaces of other sessions through `weights::RuntimeMemory`. Each
+action keeps its kind (`ReclaimAction::Drop`, `Move` or `Release`) through
+execution. A move releases the copy when no lower location has room.
 
-Whole-graph capacity is summed by the engine. `fits_after_reclaim()` adds the
-idle workspaces of other sessions, which `ensure_capacity()` releases last, to
-the weights' reclaimable bytes. The segmentation decision uses this sum, so it
-counts the same memory that execution can free. The weight planner does not
-see workspaces and stays testable on its own.
+`fits_compute_backend_capacity(..., DeviceMemoryCheck::Reclaimable)` counts what
+the reservation can free: the weights' reclaimable bytes, the device prefetch
+it can revoke on the compute device, and the idle workspaces of other sessions.
+The prefetcher reports revocable prefetch without changing it
+(`WeightPrefetcher::revocable_device()`), by the same eligibility as revocation:
+every job except the segment its session runs now. A request weight whose every
+reserved device copy would be revoked loses its credit, so its allocation size
+is subtracted from the revocable bytes. The segmentation decision uses this
+sum, so it counts the same memory that reservation can free. The weight planner
+does not see workspaces or prefetch and stays testable on its own.
 
 ## Weight state
 
@@ -118,12 +156,12 @@ transitions on `TensorState`:
 | `lease`, `release_lease`, `clear_leases` | Graph use |
 | `cache_merged`, `drop_merged_cache` | RAM cache of merged weights |
 
-Debug builds check after loads and `prepare_params()` that every binding
+Debug builds check after loads and `Residency::prepare()` that every binding
 matches block membership.
 
 ## Snapshot
 
-`ModelManager::residency_snapshot()` describes one tier (a device or RAM) as
+`Residency::residency_snapshot()` describes one tier (a device or RAM) as
 `weights::Allocation`s. Each allocation is a real buffer and lists the weight
 `Copy`s it holds, so a buffer shared by several components counts once.
 
@@ -143,8 +181,8 @@ when a compute copy already holds it. Pins and protection of the weight do not
 keep a superseded copy. Originals that need a separate merged copy are
 allocated in storage blocks of their own, so a block of superseded originals
 never also holds weights the graph reads in place. On the device, the adapter
-weights of immediate LoRAs count as superseded while no merge uses them: they
-only feed merges, which load them again.
+weights in LoRA `merge` mode count as superseded while no merge uses them.
+They only feed merges, which load them again.
 
 ## Planner
 
@@ -160,7 +198,7 @@ Each action reports its bytes and the bytes of the request's own weights that
 must load again afterwards. Which allocations an action may touch does not
 depend on the order, so capacity checks (`weights::reclaimable_bytes()`) sum the
 net bytes of the same actions without ordering them, and only execution
-(`ModelManager::plan_reclaim()`) sorts them and resolves their weights. Both
+(`Residency::plan_reclaim()`) sorts them and resolves their weights. Both
 use the same `weights::Request` to build the snapshot, so the segmentation
 decision and the executed reclaim follow one rule set. Reload bytes use the device allocation size,
 including padding and alignment.
@@ -184,22 +222,60 @@ with its scale; otherwise it stages synchronously. An upload of an original
 records the original's merged version when it is queued, and activation drops
 the upload when a merge in place changed the original since.
 
-The segment pipeline can also read a bounded batch from the next segment's
-model files while the current segment runs. The batch uses available RAM
-within the weight budget, up to 256 MiB including reader scratch. The
-execution thread authorizes the file paths and allocates the buffers. The
-reader owns a snapshot of the source metadata and writes into temporary host
-tensors. With a pinned host buffer and enough device capacity, the reader
-queues an upload as soon as the batch is ready. Otherwise the next segment
-stages from the host tensors. Weights whose storage location is still
-undecided can also read ahead. Their first load uses the prefetched bytes
-after choosing a storage location through the normal residency policy. ZIP
+The segment scheduler supplies the weights used by each segment.
+`core/segment_weight_pipeline` extracts them from the graph-cut plan and drives
+the prefetch lifecycle through `weights::SegmentPrefetch` (`Residency::prefetch()`):
+entering and leaving a segment, scheduling ahead, submitting uploads and ending
+the session. The weight prefetcher owns the jobs, reader and upload queues and
+keys jobs by session and segment. The first upcoming segment with weights can reclaim resident weights.
+Later uploads use spare device capacity after accounting for that segment's
+missing weights and the estimated workspace growth before the upload is used.
+Reclaim chooses the farthest eligible job in segment order.
+Each job can retain file bytes in RAM when its upload is revoked.
+
+The prefetch policy builds the plan, admits host and device memory requests, and
+checks whether a source is still current at publication. A file read publishes
+as a compute copy, host storage or device storage, or serves only as read-ahead
+(`PrefetchPublication`). The job uses the same
+upload groups for resident tensors and file data, then publishes completed
+buffers to `WeightStore`.
+
+Each job holds reservations for its device buffers, host buffers and pending
+read scratch. Committing a buffer transfers its accounting to the weight
+store. Missing-weight estimates credit in-flight destinations on the compute
+device. Actual buffer allocations charge the full size even when a different
+session holds a reservation for the same weight. When this allocation needs
+room, the prefetcher can revoke that session's destination.
+
+Foreground preparation and read-ahead use the same `ReadBatch` operations.
+Placement, mmap and shared-storage reuse happen before building a foreground
+batch. Entering a segment makes that job's ready host data available to the
+batch. When preparation finishes it releases the remaining bytes. Nested
+segments can only see their own read-ahead data.
+
+The execution thread authorizes file paths and allocates buffers within the
+weight budget. A FIFO reader processes batches in order using snapshots
+of source metadata. Each read batch can use up to 1 GiB including reader
+scratch and up to four configured loader threads. Read-ahead can overlap
+compute on a backend that requires synchronous uploads. The host budget
+limits how many batches can be in flight.
+The segment adopts the host block for CPU params or the uploaded device block
+for CUDA params. It can queue a new upload from a ready CPU block as device
+capacity becomes available.
+
+With a pinned host buffer and enough device capacity, the reader queues each
+batch's upload on the file transfer queue and starts the next read while the
+upload runs. A segment can also stage from its prefetched host tensors.
+Reclaim can release a speculative device allocation while keeping its host
+batch available for the segment.
+When the destination needs a separate allocation, the normal weight
+preparation path copies from the prefetched host tensors. ZIP
 entries use the synchronous reader because a shared entry can decompress to
 more bytes than the requested tensor.
 
-The execution thread waits for the batch before activation and joins it
-before discarding buffers or invalidating its sources. A completed host batch
-can be discarded when normal weight preparation needs its RAM. Parameters
+The execution thread waits for the segment's own batch before activation.
+Destroying a read ticket cancels a queued read or waits for an active one.
+The batch waits for outstanding uploads before releasing its buffers. Parameters
 bound to a file mapping read from that mapping. The prefetched tensors
 are ordinary compute copies with the original weight epoch. LoRA preparation
 applies the current adapter version as needed.
@@ -221,27 +297,25 @@ plan.
 ## Call direction
 
 ```
-ExecutionEngine --implements--> weights::CapacityProvider <--reserve-- ModelManager
-ExecutionEngine --plan_reclaim / evict_compute_backend_block--> ModelManager
-ModelManager::prepare_params --merge_candidates--> lora_merge
+runner --DeviceResidencyManager--> policy (ResourceHandle) + residency() + execution_engine()
+ExecutionEngine / SegmentWeightPipeline --prepare / reserve / fits--> Residency
+SegmentWeightPipeline --enter / schedule / submit / leave / finish--> weights::SegmentPrefetch
+Residency --idle_workspace_bytes / release_idle_workspaces--> weights::RuntimeMemory (ExecutionEngine)
+Residency::prepare --LoraMerge--> ModelManager --merge_candidates--> lora_merge
+ModelManager --add_weights / relocate / unregister / reset_merges--> Residency
 ```
 
-Weight allocations reserve device memory through `CapacityProvider`. The
-runtime implements it, sums weights, workspaces and buffer pools, and executes
-the residency layer's reclaim plan. `ModelManager` does not call the execution
-engine otherwise.
+A runner holds a `DeviceResidencyManager`: its own policy (segmented compute,
+prefetch, context VRAM limit), the shared `Residency` and the shared engine.
+The runtime calls the residency directly. Residency decides how to make device
+room; the only runtime memory it does not own is the workspaces of idle
+sessions, which it reaches through `weights::RuntimeMemory`. The model manager
+registers its engine there when it creates it, and residency holds it weakly,
+so neither keeps the other alive.
 
 ## Execution
 
-`prepare_params()` loads, stages, and merges weights. A reclaim made for the
+`Residency::prepare()` loads, stages, and merges weights. A reclaim made for the
 request can release the request's own weights when the plan counts their reload
 bytes, so loading and staging repeat until a pass leaves every weight in place.
 During a merge, only compute copies and in-place targets are pinned.
-
-## Planned migration
-
-The remaining `ModelManager` files move into `src/weights/` without behavior
-changes, together with `device_residency_manager.h`,
-`core/segment_weight_pipeline` and the RAM and GPU budget helpers from
-`core/backend_fit`. `ExecutionEngine` then depends only on the residency
-interface header.

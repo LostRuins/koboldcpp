@@ -1,24 +1,21 @@
 #ifndef __SD_WEIGHTS_CAPACITY_H__
 #define __SD_WEIGHTS_CAPACITY_H__
 
-#include <string>
-#include <vector>
+#include <cstdint>
+#include <functional>
 
-#include "device_residency_manager.h"
+#include "ggml-backend.h"
 
 namespace sd::weights {
-    // Device memory the residency layer needs before it allocates weight copies. The runtime
-    // implements it: it sums weights, workspaces and buffer pools, and executes the residency
-    // layer's reclaim plan to make room. The residency layer never calls the runtime otherwise.
-    class CapacityProvider {
+    // Device memory the runtime holds besides weights and can give back: workspaces of idle
+    // sessions. Residency counts it in capacity checks and releases it when weights need room.
+    class RuntimeMemory {
     public:
-        virtual ~CapacityProvider() = default;
-        // required: weights the allocation is for; protected_params stay through the reclaim.
-        virtual AllocStatus reserve(const DeviceMemoryRequest& request,
-                             const std::vector<ggml_tensor*>& required_params,
-                             const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-                             const std::vector<ggml_tensor*>& protected_params,
-                             std::string* device_memory_error) = 0;
+        virtual ~RuntimeMemory() = default;
+        // Bytes held on the backend by idle sessions other than owner_id.
+        virtual size_t idle_workspace_bytes(uintptr_t owner_id, ggml_backend_t backend) const = 0;
+        // Releases idle workspaces of other sessions one at a time; stops and returns true once fits() holds.
+        virtual bool release_idle_workspaces(uintptr_t owner_id, const std::function<bool()>& fits) = 0;
     };
 }
 

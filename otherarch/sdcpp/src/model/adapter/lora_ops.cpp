@@ -8,16 +8,22 @@
 #include "core/ggml_runner.h"
 #include "core/util.h"
 
-ggml_tensor* build_lora_int8_merge(ggml_context* ctx, ggml_tensor* weight, const LoraInt8Weight& layout, ggml_tensor* diff) {
+ggml_tensor* build_lora_int8_merge(ggml_context* ctx, ggml_tensor* weight, const LoraInt8Weight& layout, ggml_tensor* diff, const std::string& weight_name, uint32_t adapter_index) {
 #ifndef SD_USE_UPSTREAM_GGML
-    ggml_tensor* inputs[] = {weight, layout.scale, diff};
-    const int32_t group   = layout.convrot_group;
-    return ggml_ext_op_create(ctx, sd_ggml_i8_lora_merge_op(), inputs, 3, &group);
+    // A merge can be retried in smaller batches or on another device.
+    uint32_t seed = 2166136261u ^ adapter_index;
+    for (unsigned char c : weight_name)
+        seed = (seed ^ c) * 16777619u;
+    const SDI8LoRAMergeAttributes attr = {layout.convrot_group, seed};
+    ggml_tensor* inputs[]              = {weight, layout.scale, diff};
+    return ggml_ext_op_create(ctx, sd_ggml_i8_lora_merge_op(), inputs, 3, &attr);
 #else
     GGML_UNUSED(ctx);
     GGML_UNUSED(weight);
     GGML_UNUSED(layout);
     GGML_UNUSED(diff);
+    GGML_UNUSED(weight_name);
+    GGML_UNUSED(adapter_index);
     return nullptr;
 #endif
 }

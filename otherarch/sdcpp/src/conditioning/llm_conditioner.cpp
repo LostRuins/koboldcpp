@@ -1218,6 +1218,9 @@ struct LLMEmbedder : public Conditioner {
         } else if (sd_version_is_ideogram4(version)) {
             prompt_template_encode_start_idx = 0;
             out_layers                       = {1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 36};
+            if (version == VERSION_IDEOGRAM4_6) {
+                max_length = 2048;
+            }
 
             prompt = system_prefix("<|im_start|>user\n");
             prompt += conditioner_params.text;

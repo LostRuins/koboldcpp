@@ -15,6 +15,7 @@ images, audio, and VACE conditioning.
 | Wan2.1 VACE 1.3B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/calcuis/wan-1.3b-gguf/tree/main) | `--diffusion-model` | Match the task and variant |
 | Wan2.1 VACE 14B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/QuantStack/Wan2.1_14B_VACE-GGUF/tree/main) | `--diffusion-model` | Match the task and variant |
 | Wan2.2 TI2V 5B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/QuantStack/Wan2.2-TI2V-5B-GGUF/tree/main) | `--diffusion-model` | Match the task and variant |
+| FastWan2.2 TI2V 5B FullAttn | [Diffusers safetensors](https://huggingface.co/FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers) | `--diffusion-model` | Wan2.2 TI2V architecture; use the three-step sampling preset below |
 | Wan2.2 T2V A14B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/QuantStack/Wan2.2-T2V-A14B-GGUF/tree/main) | `--diffusion-model` | Match the task and variant |
 | Wan2.2 I2V A14B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/QuantStack/Wan2.2-I2V-A14B-GGUF/tree/main) | `--diffusion-model` | Match the task and variant |
 | Wan2.2 S2V 14B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/QuantStack/Wan2.2-S2V-14B-GGUF/tree/main)<br>[int8_convrot safetensors](https://huggingface.co/noctrex/Wan2.2-S2V-14B-int8_convrot) | `--diffusion-model` | Match the task and variant |
@@ -64,51 +65,53 @@ CLI and C API generation through dgl.
 
 | Example | Description |
 | --- | --- |
-| [Text to video, 1.3B](../dgl/wan/wan2-1-t2v-1-3b.dgl) | Wan 2.1 T2V. |
-| [Text to video, 14B](../dgl/wan/wan2-1-t2v-14b.dgl) | Wan 2.1 T2V. |
-| [Image to video, 14B](../dgl/wan/wan2-1-i2v-14b.dgl) | Wan 2.1 I2V, 480p. |
-| [First/last-frame conditioning, 14B](../dgl/wan/wan2-1-first-last-frame-14b.dgl) | Wan 2.1 FLF2V, 720p. |
+| [Text to video, 1.3B](../../dgl-templates/wan/wan2-1-t2v-1-3b.dgl) | Wan 2.1 T2V. |
+| [Text to video, 14B](../../dgl-templates/wan/wan2-1-t2v-14b.dgl) | Wan 2.1 T2V. |
+| [Image to video, 14B](../../dgl-templates/wan/wan2-1-i2v-14b.dgl) | Wan 2.1 I2V, 480p. |
+| [First/last-frame conditioning, 14B](../../dgl-templates/wan/wan2-1-first-last-frame-14b.dgl) | Wan 2.1 FLF2V, 720p. |
 
 #### Wan 2.2
 
 | Example | Description |
 | --- | --- |
-| [Text to video, A14B](../dgl/wan/wan2-2-t2v-a14b.dgl) | Switch between high- and low-noise experts. |
-| [Image to video, A14B](../dgl/wan/wan2-2-i2v-a14b.dgl) | Use the matching I2V experts. |
-| [Speech to video, 14B](../dgl/wan/wan2-2-s2v-14b.dgl) | Condition a speaker image with audio features. |
-| [Single-image generation, A14B](../dgl/wan/wan2-2-t2v-a14b-image.dgl) | Run T2V experts with one output frame. |
-| [Text to video with LoRA](../dgl/wan/wan2-2-t2v-a14b-lora.dgl) | Patch the diffusion experts before sampling. |
-| [TI2V 5B: text to video](../dgl/wan/wan2-2-ti2v-5b-txt2video.dgl) | Generate without an initial image. |
-| [TI2V 5B: image to video](../dgl/wan/wan2-2-ti2v-5b-img2video.dgl) | Condition the initial frame. |
-| [First/last-frame conditioning, A14B](../dgl/wan/wan2-2-first-last-frame-a14b.dgl) | Use the Wan 2.2 I2V experts. |
+| [Text to video, A14B](../../dgl-templates/wan/wan2-2-t2v-a14b.dgl) | Switch between high- and low-noise experts. |
+| [Image to video, A14B](../../dgl-templates/wan/wan2-2-i2v-a14b.dgl) | Use the matching I2V experts. |
+| [Speech to video, 14B](../../dgl-templates/wan/wan2-2-s2v-14b.dgl) | Condition a speaker image with audio features. |
+| [Single-image generation, A14B](../../dgl-templates/wan/wan2-2-t2v-a14b-image.dgl) | Run T2V experts with one output frame. |
+| [Text to video with LoRA](../../dgl-templates/wan/wan2-2-t2v-a14b-lora.dgl) | Patch the diffusion experts before sampling. |
+| [TI2V 5B: text to video](../../dgl-templates/wan/wan2-2-ti2v-5b-txt2video.dgl) | Generate without an initial image. |
+| [TI2V 5B: image to video](../../dgl-templates/wan/wan2-2-ti2v-5b-img2video.dgl) | Condition the initial frame. |
+| [FastWan TI2V 5B: text to video](../../dgl-templates/wan/wan2-2-ti2v-5b-fastwan-txt2video.dgl) | Three-step preset with Q8_0 weights. |
+| [FastWan TI2V 5B: image to video](../../dgl-templates/wan/wan2-2-ti2v-5b-fastwan-img2video.dgl) | Three-step preset with Wan first-frame conditioning. |
+| [First/last-frame conditioning, A14B](../../dgl-templates/wan/wan2-2-first-last-frame-a14b.dgl) | Use the Wan 2.2 I2V experts. |
 
 #### VACE
 
 | Example | Description |
 | --- | --- |
-| [VACE 1.3B: text to video](../dgl/wan/wan2-1-vace-1-3b-txt2video.dgl) | Generate without control frames. |
-| [VACE 1.3B: reference to video](../dgl/wan/wan2-1-vace-1-3b-ref2video.dgl) | Condition a reference image. |
-| [VACE 1.3B: video to video](../dgl/wan/wan2-1-vace-1-3b-video2video.dgl) | Condition control frames. |
-| [VACE 14B: text to video](../dgl/wan/wan2-1-vace-14b-txt2video.dgl) | Generate without control frames. |
-| [VACE 14B: reference to video](../dgl/wan/wan2-1-vace-14b-ref2video.dgl) | Condition a reference image. |
-| [VACE 14B: video to video](../dgl/wan/wan2-1-vace-14b-video2video.dgl) | Condition control frames. |
-| [VACE Fun A14B: reference to video](../dgl/wan/wan2-2-vace-fun-a14b-ref2video.dgl) | Use Wan 2.2 VACE experts. |
+| [VACE 1.3B: text to video](../../dgl-templates/wan/wan2-1-vace-1-3b-txt2video.dgl) | Generate without control frames. |
+| [VACE 1.3B: reference to video](../../dgl-templates/wan/wan2-1-vace-1-3b-ref2video.dgl) | Condition a reference image. |
+| [VACE 1.3B: video to video](../../dgl-templates/wan/wan2-1-vace-1-3b-video2video.dgl) | Condition control frames. |
+| [VACE 14B: text to video](../../dgl-templates/wan/wan2-1-vace-14b-txt2video.dgl) | Generate without control frames. |
+| [VACE 14B: reference to video](../../dgl-templates/wan/wan2-1-vace-14b-ref2video.dgl) | Condition a reference image. |
+| [VACE 14B: video to video](../../dgl-templates/wan/wan2-1-vace-14b-video2video.dgl) | Condition control frames. |
+| [VACE Fun A14B: reference to video](../../dgl-templates/wan/wan2-2-vace-fun-a14b-ref2video.dgl) | Use Wan 2.2 VACE experts. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\wan\wan2-1-t2v-1-3b.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\wan\wan2-1-t2v-1-3b.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/wan/wan2-1-t2v-1-3b.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/wan/wan2-1-t2v-1-3b.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -116,9 +119,141 @@ to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
 
+The FastWan examples use `family = "wan2_2_ti2v"`, only the positive prompt,
+`method = "lcm"`, and the explicit sigma list `[1.0, 0.757, 0.522, 0.0]`.
+Edit the paths and prompts in their `var` blocks. Keep this sampling setup for
+the distilled checkpoint; ordinary Wan weights use their own settings.
+
 ### Legacy CLI
 
 CLI examples use the [shared path and shell conventions](README.md#example-conventions).
+
+#### FastWan2.2 TI2V 5B three-step preset
+
+The official FastWan FullAttn transformer loads through the existing Wan2.2
+TI2V path, with the Wan 2.2 VAE and UMT5-XXL encoder. Download
+`transformer/diffusion_pytorch_model.safetensors` from the model repository
+above. No separate family selector or external tokenizer is needed.
+
+Use flow-aware LCM, three steps, CFG 1, and the explicit sigmas
+`1,0.757,0.522,0`. Prediction defaults to flow for Wan2.2 TI2V; keep that
+prediction mode. The explicit sigma list supplies the trained schedule directly,
+without a flow shift. These are user-selected settings, not automatic overrides.
+
+##### Text to video
+
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-cli.exe `
+  -M vid_gen `
+  --diffusion-model ..\models\FastWan2.2-TI2V-5B-FullAttn-Diffusers\transformer\diffusion_pytorch_model.safetensors `
+  --vae ..\models\vae\wan2.2_vae.safetensors `
+  --t5xxl ..\models\text_encoders\umt5_xxl_fp16.safetensors `
+  -p "A curious raccoon peers through a vibrant field of yellow sunflowers, its eyes wide with interest." `
+  --sampling-method lcm --steps 3 --cfg-scale 1 --sigmas 1,0.757,0.522,0 `
+  -W 832 -H 480 --video-frames 81 --fps 16 `
+  --vae-tiling --vae-tile-size 256x256 `
+  --flash-attn off,diffusion=on --offload-to-cpu --max-vram 7 `
+  -o fastwan-t2v.avi -s 1024
+```
+
+**Linux/macOS**
+
+```sh
+./bin/sd-cli \
+  -M vid_gen \
+  --diffusion-model ../models/FastWan2.2-TI2V-5B-FullAttn-Diffusers/transformer/diffusion_pytorch_model.safetensors \
+  --vae ../models/vae/wan2.2_vae.safetensors \
+  --t5xxl ../models/text_encoders/umt5_xxl_fp16.safetensors \
+  -p "A curious raccoon peers through a vibrant field of yellow sunflowers, its eyes wide with interest." \
+  --sampling-method lcm --steps 3 --cfg-scale 1 --sigmas 1,0.757,0.522,0 \
+  -W 832 -H 480 --video-frames 81 --fps 16 \
+  --vae-tiling --vae-tile-size 256x256 \
+  --flash-attn off,diffusion=on --offload-to-cpu --max-vram 7 \
+  -o fastwan-t2v.avi -s 1024
+```
+
+[▶ FastWan2.2 5B T2V](../../assets/fastwan/FastWan2.2_5B_t2v.mp4)
+
+##### Low-VRAM text to video (CUDA)
+
+Convert the official transformer to Q8_0, then use the same T2V command with
+the resulting GGUF and `umt5-xxl-encoder-Q8_0.gguf` in the diffusion and text
+encoder slots. Keep the same sampler, sigmas, and memory options. See the
+[quantization guide](../guides/quantization_and_gguf.md).
+
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-cli.exe `
+  -M convert `
+  --diffusion-model ..\models\FastWan2.2-TI2V-5B-FullAttn-Diffusers\transformer\diffusion_pytorch_model.safetensors `
+  --type q8_0 -o ..\models\diffusion_models\fastwan_ti2v_5b_q8_0.gguf
+```
+
+**Linux/macOS**
+
+```sh
+./bin/sd-cli \
+  -M convert \
+  --diffusion-model ../models/FastWan2.2-TI2V-5B-FullAttn-Diffusers/transformer/diffusion_pytorch_model.safetensors \
+  --type q8_0 -o ../models/diffusion_models/fastwan_ti2v_5b_q8_0.gguf
+```
+
+[▶ FastWan2.2 5B Q8_0 T2V](../../assets/fastwan/FastWan2.2_5B_t2v_8GB.mp4)
+
+The DGL examples above use Q8_0 diffusion and text weights, CPU weight
+offloading, diffusion flash attention, and `256x256` VAE tiles. Full-precision
+weights require more memory. `--max-vram` is the managed per-device budget;
+memory requirements vary with backend and resolution.
+
+##### Image to video
+
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-cli.exe `
+  -M vid_gen `
+  --diffusion-model ..\models\FastWan2.2-TI2V-5B-FullAttn-Diffusers\transformer\diffusion_pytorch_model.safetensors `
+  --vae ..\models\vae\wan2.2_vae.safetensors `
+  --t5xxl ..\models\text_encoders\umt5_xxl_fp16.safetensors `
+  -i ..\assets\fastwan\wan_i2v_input.JPG `
+  -p "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard. The fluffy-furred feline gazes directly at the camera with a relaxed expression. Blurred beach scenery forms the background featuring crystal-clear waters, distant green hills, and a blue sky dotted with white clouds. The cat assumes a naturally relaxed posture, as if savoring the sea breeze and warm sunlight. A close-up shot highlights the feline's intricate details and the refreshing atmosphere of the seaside." `
+  --sampling-method lcm --steps 3 --cfg-scale 1 --sigmas 1,0.757,0.522,0 `
+  -W 480 -H 832 --video-frames 81 --fps 16 `
+  --vae-tiling --vae-tile-size 256x256 `
+  --flash-attn off,diffusion=on --offload-to-cpu --max-vram 7 `
+  -o fastwan-i2v.avi -s 1024
+```
+
+**Linux/macOS**
+
+```sh
+./bin/sd-cli \
+  -M vid_gen \
+  --diffusion-model ../models/FastWan2.2-TI2V-5B-FullAttn-Diffusers/transformer/diffusion_pytorch_model.safetensors \
+  --vae ../models/vae/wan2.2_vae.safetensors \
+  --t5xxl ../models/text_encoders/umt5_xxl_fp16.safetensors \
+  -i ../assets/fastwan/wan_i2v_input.JPG \
+  -p "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard. The fluffy-furred feline gazes directly at the camera with a relaxed expression. Blurred beach scenery forms the background featuring crystal-clear waters, distant green hills, and a blue sky dotted with white clouds. The cat assumes a naturally relaxed posture, as if savoring the sea breeze and warm sunlight. A close-up shot highlights the feline's intricate details and the refreshing atmosphere of the seaside." \
+  --sampling-method lcm --steps 3 --cfg-scale 1 --sigmas 1,0.757,0.522,0 \
+  -W 480 -H 832 --video-frames 81 --fps 16 \
+  --vae-tiling --vae-tile-size 256x256 \
+  --flash-attn off,diffusion=on --offload-to-cpu --max-vram 7 \
+  -o fastwan-i2v.avi -s 1024
+```
+
+[▶ FastWan2.2 5B I2V](../../assets/fastwan/FastWan2.2_5B_i2v.mp4)
+
+Set dimensions explicitly; the CLI does not infer them from the input image.
+This uses Wan's frozen first-frame latent and timestep-zero conditioning. It is
+a three-step I2V extension: the examined FastVideo DMD pipeline does not consume
+an input image, so it does not establish reference parity for this task.
+
+Library callers can select the same preset with `sample.method = "lcm"`,
+`sample.steps = 3`, `sample.guidance.txt_cfg = 1`, and
+`sample.sigmas = [1.0, 0.757, 0.522, 0.0]` on their video-generation options.
 
 #### Wan2.1 T2V 1.3B
 

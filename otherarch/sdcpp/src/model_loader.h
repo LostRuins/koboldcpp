@@ -55,6 +55,7 @@ public:
 
     using Dependencies = std::vector<FileStamp>;
     static bool read_file_stamp(const std::string& path, FileStamp& stamp, bool allow_missing = false);
+    static bool file_unchanged(const FileStamp& stamp);
 
 private:
     struct FileRecord {
@@ -77,7 +78,6 @@ private:
     std::map<std::string, std::set<std::string>> parsed_tensor_names_;
 
     bool inspect_optional_file(const std::string& path, bool& exists);
-    static bool file_unchanged(const FileStamp& stamp);
     bool parse_file(const std::string& path, const std::string& prefix);
     bool add_file_impl(const std::string& path, const std::string& prefix, FileId* id, bool force, FileScope scope);
     void rebuild_catalog();

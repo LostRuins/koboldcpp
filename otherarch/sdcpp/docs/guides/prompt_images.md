@@ -78,7 +78,7 @@ Register or clear the callback while the context is idle. Different contexts
 have independent callbacks.
 
 ## DGL
-The complete [MOSS-Image prompt-image example](../dgl/moss_image/moss-image-sft-inline-images.dgl)
+The complete [MOSS-Image prompt-image example](../../dgl-templates/moss_image/moss-image-sft-inline-images.dgl)
 loads all components, binds the prompt image and saves the generated result.
 See the [DGL example collection](../dgl/README.md) for run instructions.
 

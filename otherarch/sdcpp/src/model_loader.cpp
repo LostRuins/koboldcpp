@@ -518,6 +518,13 @@ SDVersion ModelLoader::get_sd_version() const {
     bool has_distilled_guidance      = false;
     bool has_sdxl_add_embedding      = false;
 
+    for (const std::string prefix : {"", "model.diffusion_model.", "diffusion_model.", "transformer."}) {
+        if (tensor_storage_map.count(prefix + "reference_latent_indicator.weight") &&
+            tensor_storage_map.count(prefix + "ref_latent_proj.weight")) {
+            return VERSION_IDEOGRAM4_6;
+        }
+    }
+
     for (auto& [name, tensor_storage] : tensor_storage_map) {
         if (tensor_storage.name.find("model.diffusion_model.double_blocks.") != std::string::npos ||
             tensor_storage.name.find("model.diffusion_model.single_transformer_blocks.") != std::string::npos) {
@@ -737,6 +744,13 @@ SDVersion ModelLoader::get_sd_version() const {
             return VERSION_WAN2_2_TI2V;
         }
         return VERSION_WAN2;
+    }
+    for (const std::string prefix : {"", "model.diffusion_model.", "diffusion_model.", "transformer.", "unet."}) {
+        const auto patch = tensor_storage_map.find(prefix + "patch_embedding.weight");
+        if (patch != tensor_storage_map.end() && patch->second.ne[3] == 147456 &&
+            tensor_storage_map.count(prefix + "blocks.0.attn1.norm_k.weight")) {
+            return VERSION_WAN2_2_TI2V;
+        }
     }
     bool is_inpaint = input_block_weight.ne[2] == 9;
     bool is_ip2p    = input_block_weight.ne[2] == 8;

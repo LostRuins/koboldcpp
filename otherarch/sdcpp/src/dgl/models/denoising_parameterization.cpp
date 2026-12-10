@@ -165,10 +165,10 @@ namespace sd::dgl::models {
         if (sd_version_is_boogu_image(version_)) {
             return t / static_cast<float>(TIMESTEPS);
         }
-        if (version_ == VERSION_HIDREAM_O1) {
+        if (version_ == VERSION_HIDREAM_O1 || version_ == VERSION_IDEOGRAM4_6) {
             return 1.0f - t / static_cast<float>(TIMESTEPS);
         }
-        if (sd_version_is_z_image(version_) || sd_version_is_z_image_l2p(version_) || sd_version_is_ideogram4(version_) || version_ == VERSION_MING_IMAGE) {
+        if (sd_version_is_z_image(version_) || sd_version_is_z_image_l2p(version_) || version_ == VERSION_IDEOGRAM4 || version_ == VERSION_MING_IMAGE) {
             return 1000.f - t;
         }
         return t;

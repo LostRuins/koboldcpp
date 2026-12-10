@@ -1,0 +1,644 @@
+#include "weights/prefetch_job.h"
+
+#include <algorithm>
+#include <iterator>
+
+#include "core/ggml_extend_backend.h"
+#include "core/progress.h"
+#include "core/util.h"
+#include "weights/device_residency_manager.h"
+#include "ggml-alloc.h"
+
+namespace sd::weights {
+    // Read-ahead-only weights stay host copies for staging, so they can share any batch. A
+    // HostStorage batch reads them into a separate buffer that its adoption leaves behind.
+    static bool shares_batch(PrefetchPublication batch, PrefetchPublication weight) {
+        return batch == weight || batch == PrefetchPublication::ReadAheadOnly || weight == PrefetchPublication::ReadAheadOnly;
+    }
+
+    PrefetchPlan plan_prefetch_batch(const std::vector<PrefetchCandidate>& candidates, size_t file_budget) {
+        PrefetchPlan plan;
+        const TensorState* file_group = nullptr;
+        size_t file_bytes = 0, file_count = 0, file_reads = 0, thread_scratch = 0;
+        int threads = 1;
+        for (const auto& candidate : candidates) {
+            const auto& entry = candidate.entry;
+            if (entry.source == PrefetchSource::Resident) {
+                plan.entries.push_back(entry);
+                continue;
+            }
+            const auto& state = *entry.state;
+            if (file_count && !shares_batch(plan.file_publication, entry.publication))
+                continue;
+            if (file_group && (file_group->resource != state.resource || file_group->source_file != state.source_file ||
+                               file_group->params_backend() != state.params_backend()))
+                continue;
+            // The loader starts at most one reader thread per file tensor.
+            const auto reads = file_reads + std::min(candidate.reads, SIZE_MAX - file_reads);
+            const auto per_thread = std::max(thread_scratch, candidate.scratch);
+            const auto readers = std::max<size_t>(1, std::min<size_t>(std::max(threads, entry.read.threads), reads));
+            const auto scratch = per_thread > SIZE_MAX / readers ? SIZE_MAX : per_thread * readers;
+            if (scratch > file_budget - file_bytes || candidate.host_bytes > file_budget - file_bytes - scratch)
+                continue;
+            plan.entries.push_back(entry);
+            if (entry.publication != PrefetchPublication::ReadAheadOnly)
+                plan.file_publication = entry.publication;
+            plan.file_scratch = scratch;
+            thread_scratch = per_thread;
+            threads = std::max(threads, entry.read.threads);
+            file_bytes += candidate.host_bytes;
+            file_reads = reads;
+            ++file_count;
+            if (entry.publication != PrefetchPublication::ReadAheadOnly && !file_group)
+                file_group = &state;
+        }
+        return plan;
+    }
+
+    static bool same_device(ggml_backend_t lhs, ggml_backend_t rhs) {
+        return lhs && rhs && ggml_backend_get_device(lhs) == ggml_backend_get_device(rhs);
+    }
+
+    struct StagedBuffer {
+        PrefetchReservations::Reservation memory;
+        std::unique_ptr<ComputeStagingBlock> block;
+
+        StagedBuffer() = default;
+        StagedBuffer(StagedBuffer&&) = default;
+        ~StagedBuffer() {
+            if (!block)
+                return;
+            if (block->buffer)
+                ggml_backend_buffer_free(block->buffer);
+            if (block->staging_ctx)
+                ggml_free(block->staging_ctx);
+        }
+    };
+
+    struct PrefetchJob::UploadGroup {
+        PrefetchSource source;
+        ggml_backend_t backend;
+        UploadPhase phase = UploadPhase::BeforeCompute;
+        PendingTransfer transfer;
+        std::vector<StagedBuffer> buffers;
+
+        UploadGroup(PrefetchSource source, ggml_backend_t backend, ggml_backend_t queue)
+            : source(source), backend(backend) { transfer.queue = queue; }
+        ~UploadGroup() { WeightTransfer::wait(transfer); }
+    };
+
+    struct PrefetchJob::HostBatch {
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> context{nullptr, ggml_free};
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> read_ahead_context{nullptr, ggml_free};
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> read_ahead_buffer{nullptr, ggml_backend_buffer_free};
+        PrefetchReservations::Reservation memory;
+        PrefetchReservations::Reservation read_ahead_memory;
+        PrefetchReservations::Reservation reading_memory;
+        PrefetchPublication publication;
+        ModelLoader::Dependencies sources;
+        FileReadQueue::Ticket read;
+        bool read_succeeded = false;
+    };
+
+    static StagedBuffer allocate_staging(PrefetchReservations& reservations, ggml_backend_t backend,
+                                         const std::vector<TensorState*>& states, PrefetchBuffer* reuse = nullptr) {
+        auto context = std::unique_ptr<ggml_context, decltype(&ggml_free)>(
+            ggml_init({states.size() * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+        if (!context)
+            return {};
+        StagedBuffer allocation;
+        auto& block = allocation.block = std::make_unique<ComputeStagingBlock>();
+        block->compute_backend = backend;
+        block->staged_tensors.reserve(states.size());
+        for (auto* state : states) {
+            auto* tensor = ggml_dup_tensor(context.get(), state->tensor);
+            ggml_set_name(tensor, state->tensor->name);
+            block->staged_tensors.emplace_back(state, tensor);
+        }
+        if (reuse && reuse->buffer) {
+            auto allocator = ggml_tallocr_new(reuse->buffer.get());
+            for (const auto& [_, tensor] : block->staged_tensors) {
+                if (ggml_tallocr_alloc(&allocator, tensor) != GGML_STATUS_SUCCESS)
+                    return {};
+            }
+            block->buffer = reuse->buffer.release();
+            LOG_DEBUG("weight prefetch reused %.2f MiB of staging storage for prefetch on %s",
+                      reuse->bytes / (1024.0 * 1024.0), ggml_backend_name(backend));
+        } else {
+            block->buffer = ggml_backend_alloc_ctx_tensors_from_buft(context.get(), ggml_backend_get_default_buffer_type(backend));
+        }
+        if (!block->buffer)
+            return {};
+        block->staging_ctx = context.release();
+        ggml_backend_buffer_set_usage(block->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        allocation.memory = reservations.reserve_staging(*block);
+        return allocation;
+    }
+
+    static size_t tensor_bytes(ggml_backend_buffer_type_t type, const ggml_tensor* tensor) {
+        return GGML_PAD(ggml_backend_buft_get_alloc_size(type, tensor), ggml_backend_buft_get_alignment(type));
+    }
+
+    template <typename Iterator, typename Tensor>
+    static size_t allocation_bytes(ggml_backend_buffer_type_t type, Iterator first, Iterator last, Tensor tensor) {
+        size_t bytes = 0;
+        for (; first != last; ++first)
+            bytes += std::min(tensor_bytes(type, tensor(*first)), SIZE_MAX - bytes);
+        return bytes;
+    }
+
+    static size_t context_bytes(ggml_backend_buffer_type_t type, ggml_context* context) {
+        size_t bytes = 0;
+        for (auto* tensor = context ? ggml_get_first_tensor(context) : nullptr; tensor; tensor = ggml_get_next_tensor(context, tensor))
+            bytes += std::min(tensor_bytes(type, tensor), SIZE_MAX - bytes);
+        return bytes;
+    }
+
+    static void unbind_tensors(ggml_context* context) {
+        for (auto* tensor = context ? ggml_get_first_tensor(context) : nullptr; tensor; tensor = ggml_get_next_tensor(context, tensor)) {
+            tensor->buffer = nullptr;
+            tensor->data = nullptr;
+            tensor->extra = nullptr;
+        }
+    }
+
+    static size_t device_commit(ggml_backend_t backend, size_t bytes) {
+#ifdef _WIN32
+        if (sd_backend_is(backend, "CUDA"))
+            return bytes;
+#endif
+        return 0;
+    }
+
+    PrefetchJob::PrefetchJob() = default;
+    PrefetchJob::~PrefetchJob() {
+        // Join the reader before destroying the upload groups it can submit.
+        drop_host();
+        uploads_.clear();
+    }
+
+    void PrefetchJob::prepare(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer) {
+        if (!prepare_resident(policy, resources, plan, buffer))
+            erase_entries(PrefetchSource::Resident);
+        try {
+            prepare_file(policy, resources, plan);
+        } catch (const std::exception& error) {
+            drop_host();
+            LOG_DEBUG("weight prefetch skipped file prefetch: %s", error.what());
+        } catch (...) {
+            drop_host();
+            LOG_DEBUG("weight prefetch skipped file prefetch after an unknown exception");
+        }
+    }
+
+    bool PrefetchJob::prepare_resident(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer) {
+        std::vector<TensorState*> states;
+        for (const auto& item : plan.entries) {
+            if (item.source != PrefetchSource::Resident)
+                continue;
+            auto* state = item.state;
+            if (!state->tensor || state->staged() || state->pin_count())
+                return false;
+            auto merged = item.merged.lock();
+            const auto* source = merged ? &merged->tensor : state->tensor;
+            if (!source->buffer || !source->data || (!merged && !state->params_backend()) ||
+                (ggml_backend_buffer_is_host(source->buffer) &&
+                 (!ggml_is_contiguous(source) || ggml_nbytes(source) != ggml_nbytes(state->tensor))))
+                return false;
+            states.push_back(state);
+            entries_.emplace(state, Entry{{PrefetchSource::Resident, PrefetchPublication::ComputeCopy, UINT64_MAX, merged.get()},
+                                          nullptr, std::move(merged)});
+        }
+        if (states.empty())
+            return true;
+        const auto backend = states.front()->compute_backend;
+        const auto queue = resources.transfers.queue_for(backend);
+        const auto type = ggml_backend_get_default_buffer_type(backend);
+        if (!queue || !type)
+            return false;
+
+        const bool host = ggml_backend_buft_is_host(type);
+        const auto max_size = ggml_backend_buft_get_max_size(type);
+        const size_t limit = host ? max_size : std::min(max_size ? max_size : SIZE_MAX, MAX_WEIGHT_BLOCK_BYTES);
+        const auto bytes = allocation_bytes(type, states.begin(), states.end(), [](auto* state) { return state->tensor; });
+        if (buffer.buffer && (buffer.type != type || buffer.bytes != bytes || bytes > limit))
+            return false;
+        const auto commit = host || buffer.buffer ? 0 : device_commit(backend, bytes);
+        if ((host || commit) && !policy.admit_host(host ? bytes : 0, commit, &states))
+            return false;
+
+        auto group = std::make_unique<UploadGroup>(PrefetchSource::Resident, backend, queue);
+        for (auto first = states.begin(); first != states.end();) {
+            auto last = std::next(first);
+            size_t chunk_bytes = tensor_bytes(type, (*first)->tensor);
+            for (; last != states.end(); ++last) {
+                const auto size = tensor_bytes(type, (*last)->tensor);
+                if (limit && size > limit - std::min(chunk_bytes, limit))
+                    break;
+                chunk_bytes += std::min(size, SIZE_MAX - chunk_bytes);
+            }
+            auto staging = allocate_staging(resources.reservations, backend, {first, last}, &buffer);
+            if (!staging.block)
+                return false;
+            group->buffers.push_back(std::move(staging));
+            first = last;
+        }
+        if (sd_backend_is(backend, "Vulkan")) {
+            const auto pinned = sd_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            for (auto* state : states) {
+                const auto& entry = entries_.at(state);
+                if (WeightTransfer::needs_vulkan_staging(entry.merged ? entry.merged->tensor : *state->tensor, pinned)) {
+                    group->phase = UploadPhase::AfterCompute;
+                    break;
+                }
+            }
+        }
+        uploads_.push_back(std::move(group));
+        return true;
+    }
+
+    void PrefetchJob::prepare_file(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan) {
+        const auto valid = [](const auto& entry) { return entry.source == PrefetchSource::File && entry.read.target.loader; };
+        const auto first = std::find_if(plan.entries.begin(), plan.entries.end(), valid);
+        if (first == plan.entries.end())
+            return;
+        const auto count = std::count_if(first, plan.entries.end(), valid);
+        auto host = std::make_unique<HostBatch>();
+        host->publication = plan.file_publication;
+        const bool storage = host->publication == PrefetchPublication::HostStorage;
+        const auto read_ahead = [&](const auto& entry) { return storage && entry.publication == PrefetchPublication::ReadAheadOnly; };
+        const auto separate = std::count_if(first, plan.entries.end(), [&](const auto& entry) { return valid(entry) && read_ahead(entry); });
+        host->context.reset(ggml_init({(count - separate) * ggml_tensor_overhead(), nullptr, true}));
+        if (separate)
+            host->read_ahead_context.reset(ggml_init({separate * ggml_tensor_overhead(), nullptr, true}));
+        if (!host->context || (separate && !host->read_ahead_context))
+            return;
+
+        std::vector<ThreadedRead> targets;
+        std::vector<TensorState*> upload;
+        ggml_backend_buffer_type_t storage_type = nullptr;
+        targets.reserve(count);
+        for (auto it = first; it != plan.entries.end(); ++it) {
+            if (!valid(*it))
+                continue;
+            auto* state = it->state;
+            if (it->publication == PrefetchPublication::HostStorage && !storage_type)
+                storage_type = it->host_type;
+            auto* tensor = ggml_dup_tensor((read_ahead(*it) ? host->read_ahead_context : host->context).get(), state->tensor);
+            ggml_set_name(tensor, state->tensor->name);
+            auto read = it->read;
+            read.target.destination = tensor;
+            targets.push_back(std::move(read));
+            entries_.emplace(state, Entry{{PrefetchSource::File, it->publication}, tensor});
+            if (it->early_upload)
+                upload.push_back(state);
+        }
+        auto read = detach_reads(targets, &host->sources);
+        const auto backend = first->state->compute_backend;
+        const auto pinned = sd_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+        const auto cpu = ggml_backend_cpu_buffer_type();
+        const auto scratch = plan.file_scratch;
+        auto allocate_host = [&](ggml_backend_buffer_type_t type) {
+            const auto main = context_bytes(type, host->context.get());
+            const auto bytes = main + std::min(context_bytes(cpu, host->read_ahead_context.get()), SIZE_MAX - main);
+            if (scratch > MAX_WEIGHT_BLOCK_BYTES || bytes > MAX_WEIGHT_BLOCK_BYTES - scratch ||
+                !policy.admit_host(bytes + scratch, 0))
+                return false;
+            host->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(host->context.get(), type));
+            if (host->buffer && host->read_ahead_context)
+                host->read_ahead_buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(host->read_ahead_context.get(), cpu));
+            if (host->buffer && (!host->read_ahead_context || host->read_ahead_buffer))
+                return true;
+            host->buffer.reset();
+            // Failed multi-buffer allocation can leave tensor bindings to freed buffers.
+            unbind_tensors(host->context.get());
+            unbind_tensors(host->read_ahead_context.get());
+            return false;
+        };
+        const bool use_pinned = pinned && (storage ? storage_type == pinned : !upload.empty());
+        if ((!use_pinned || !allocate_host(pinned)) && !allocate_host(cpu)) {
+            erase_entries(PrefetchSource::File);
+            return;
+        }
+
+        size_t bytes = 0, pageable = 0;
+        for (auto* buffer : {host->buffer.get(), host->read_ahead_buffer.get()}) {
+            if (!buffer)
+                continue;
+            const auto size = ggml_backend_buffer_get_size(buffer);
+            bytes += size;
+            if (ggml_backend_buffer_get_type(buffer) == cpu)
+                pageable += size;
+        }
+        // Separate reservations let an adopted buffer leave the count while read-ahead copies stay.
+        host->memory = resources.reservations.reserve_host(ggml_backend_buffer_get_size(host->buffer.get()));
+        if (host->read_ahead_buffer)
+            host->read_ahead_memory = resources.reservations.reserve_host(ggml_backend_buffer_get_size(host->read_ahead_buffer.get()));
+        host->reading_memory = resources.reservations.reserve_read(scratch, pageable);
+        if (!upload.empty() && ggml_backend_buffer_get_type(host->buffer.get()) == pinned) {
+            const auto type = ggml_backend_get_default_buffer_type(backend);
+            const auto commit = device_commit(backend, allocation_bytes(type, upload.begin(), upload.end(),
+                                                                         [](auto* state) { return state->tensor; }));
+            if (policy.admit_host(0, commit)) {
+                if (auto queue = resources.file_transfers.queue_for(backend)) {
+                    auto group = std::make_unique<UploadGroup>(PrefetchSource::File, backend, queue);
+                    auto staging = allocate_staging(resources.reservations, backend, upload);
+                    if (staging.block) {
+                        group->buffers.push_back(std::move(staging));
+                        uploads_.push_back(std::move(group));
+                    }
+                }
+            }
+        }
+
+        host_ = std::move(host);
+        host_->read = resources.reader.enqueue([this, read = std::move(read), bytes, count, stats = segment_transfer_stats()] {
+            const SegmentTransferScope scope(stats);
+            const auto start = ggml_time_us();
+            auto memory = std::move(host_->reading_memory);
+            const auto ok = read();
+            memory.reset();
+            if (!ok)
+                return false;
+            const auto read_us = ggml_time_us() - start;
+            size_t submitted = 0;
+            {
+                std::lock_guard<std::mutex> lock(upload_mutex_);
+                for (const auto& group : uploads_) {
+                    if (group->source == PrefetchSource::File) {
+                        WeightTransfer::submit_direct(group->transfer, upload_copies(*group));
+                        for (const auto& staging : group->buffers)
+                            submitted += staging.block->staged_tensors.size();
+                    }
+                }
+            }
+            LOG_DEBUG("weight prefetch prefetched %.2f MiB from model files in %.2f ms (%zu tensors, %zu early uploads)",
+                      bytes / (1024.0 * 1024.0), read_us / 1000.0, size_t(count), submitted);
+            return true;
+        });
+    }
+
+    std::vector<WeightTransfer::Copy> PrefetchJob::upload_copies(const UploadGroup& group) {
+        std::vector<WeightTransfer::Copy> copies;
+        for (const auto& staging : group.buffers) {
+            for (const auto& [state, destination] : staging.block->staged_tensors) {
+                auto& entry = entries_.at(state);
+                if (group.source == PrefetchSource::File) {
+                    copies.push_back({entry.host, nullptr, destination});
+                } else {
+                    const auto* source = entry.merged ? &entry.merged->tensor : state->tensor;
+                    entry.expected.epoch = entry.merged ? entry.merged->lora_epoch
+                                                        : (state->loaded() ? state->storage_epoch() : UINT64_MAX);
+                    copies.push_back({source, state->params_backend(), destination});
+                }
+            }
+        }
+        return copies;
+    }
+
+    bool PrefetchJob::submit(WeightTransfer& uploader, UploadPhase phase) {
+        for (const auto& group : uploads_) {
+            if (group->source != PrefetchSource::Resident || group->transfer.submitted)
+                continue;
+            if (phase == UploadPhase::BeforeCompute && group->phase == UploadPhase::AfterCompute)
+                return false;
+            const auto copies = upload_copies(*group);
+            uploader.submit(group->transfer, copies);
+            size_t bytes = 0;
+            for (const auto& staging : group->buffers)
+                bytes += ggml_backend_buffer_get_size(staging.block->buffer);
+            LOG_DEBUG("weight prefetch queued segment prefetch (%6.2f MB, %zu tensors) to %s",
+                      bytes / (1024.f * 1024.f), copies.size(), ggml_backend_name(group->backend));
+        }
+        return true;
+    }
+
+    bool PrefetchJob::wait_host() {
+        if (!host_)
+            return false;
+        if (host_->read) {
+            const auto start = ggml_time_us();
+            try {
+                host_->read_succeeded = host_->read.wait();
+            } catch (const std::exception& error) {
+                LOG_DEBUG("weight prefetch file prefetch failed: %s", error.what());
+            } catch (...) {
+                LOG_DEBUG("weight prefetch file prefetch failed with an unknown exception");
+            }
+            host_->read.reset();
+            for (const auto& group : uploads_) {
+                if (group->source == PrefetchSource::File)
+                    WeightTransfer::wait(group->transfer);
+            }
+            LOG_DEBUG("weight prefetch waited %.2f ms for file prefetch", (ggml_time_us() - start) / 1000.0);
+        }
+        // A read can finish several segments before its use, and a batch outlives a failed
+        // promotion, so every use checks the sources. If one changed, the ordinary load path
+        // reads it again and reports the change.
+        if (host_->read_succeeded &&
+            !std::all_of(host_->sources.begin(), host_->sources.end(), ModelLoader::file_unchanged)) {
+            LOG_DEBUG("weight prefetch discarded a file prefetch whose model source changed");
+            host_->read_succeeded = false;
+        }
+        return host_->read_succeeded;
+    }
+
+    bool PrefetchJob::adopt_storage(WeightStore& store, const PrefetchPolicy& policy,
+                                ggml_backend_buffer_t buffer, const LoadedTensors& tensors) {
+        if (!std::all_of(tensors.begin(), tensors.end(), [&](const auto& pair) {
+                return policy.still_current(*pair.first, entries_.at(pair.first).expected) &&
+                       !pair.first->tensor->data && pair.second->buffer == buffer;
+            }))
+            return false;
+        store.adopt_storage(buffer, tensors);
+        return true;
+    }
+
+    LoadedTensors PrefetchJob::file_tensors() const {
+        LoadedTensors tensors;
+        for (const auto& [state, entry] : entries_) {
+            if (entry.expected.source == PrefetchSource::File && entry.expected.publication == PrefetchPublication::HostStorage)
+                tensors.emplace_back(state, entry.host);
+        }
+        return tensors;
+    }
+
+    void PrefetchJob::release_adopted_buffer() {
+        host_->buffer.release();
+        host_->memory.reset();
+    }
+
+    void PrefetchJob::retire_adopted_host() {
+        for (auto it = entries_.begin(); it != entries_.end();)
+            it = it->second.expected.publication == PrefetchPublication::HostStorage ? entries_.erase(it) : std::next(it);
+        host_->publication = PrefetchPublication::ReadAheadOnly;
+        if (!host_->read_ahead_buffer)
+            drop_host();
+    }
+
+    bool PrefetchJob::promote_host(WeightStore& store, const PrefetchPolicy& policy) {
+        if (!host_ || host_->publication != PrefetchPublication::HostStorage || !uploads_.empty() ||
+            !has_completed_host_read() || !wait_host() ||
+            !adopt_storage(store, policy, host_->buffer.get(), file_tensors()))
+            return false;
+        release_adopted_buffer();
+        retire_adopted_host();
+        return true;
+    }
+
+    void PrefetchJob::commit(WeightStore& store, const PrefetchPolicy& policy, uint64_t epoch) {
+        for (const auto& group : uploads_) {
+            if (group->source == PrefetchSource::Resident)
+                WeightTransfer::wait(group->transfer);
+        }
+        if (host_ && !wait_host())
+            drop_host();
+
+        // Validate every copy in a group together, including INT8 weights and their scales.
+        const auto current = [&](const UploadGroup& group) {
+            return std::all_of(group.buffers.begin(), group.buffers.end(), [&](const auto& staging) {
+                const auto& tensors = staging.block->staged_tensors;
+                return std::all_of(tensors.begin(), tensors.end(), [&](const auto& item) {
+                    return policy.still_current(*item.first, entries_.at(item.first).expected);
+                });
+            });
+        };
+        const auto file = std::find_if(uploads_.begin(), uploads_.end(), [](const auto& group) {
+            return group->source == PrefetchSource::File;
+        });
+        const bool file_current = file != uploads_.end() && current(**file);
+        const auto publication = host_ ? host_->publication : PrefetchPublication::ReadAheadOnly;
+        // Keep host originals bound before publishing compute copies, which swap tensor bindings.
+        const bool host_bound = publication == PrefetchPublication::HostStorage &&
+                                adopt_storage(store, policy, host_->buffer.get(), file_tensors());
+        if (host_bound)
+            release_adopted_buffer();
+        const bool publish_file = file_current && (publication != PrefetchPublication::HostStorage || host_bound);
+
+        for (auto& group : uploads_) {
+            const bool from_file = group->source == PrefetchSource::File;
+            const bool publishable = from_file ? publish_file : current(*group);
+            if (!publishable)
+                continue;
+            for (auto& staging : group->buffers) {
+                auto& block = staging.block;
+                const auto& tensors = block->staged_tensors;
+                if (from_file && publication == PrefetchPublication::DeviceStorage) {
+                    if (!adopt_storage(store, policy, block->buffer, tensors))
+                        continue;
+                    LOG_DEBUG("weight prefetch activated %.2f MiB of prefetched params on %s",
+                              ggml_backend_buffer_get_size(block->buffer) / (1024.f * 1024.f), ggml_backend_name(group->backend));
+                    block->buffer = nullptr;
+                    for (const auto& [state, _] : tensors)
+                        entries_.erase(state);
+                    continue;
+                }
+                std::vector<uint64_t> epochs;
+                epochs.reserve(tensors.size());
+                for (const auto& [state, _] : tensors) {
+                    epochs.push_back(entries_.at(state).expected.epoch);
+                    if (from_file)
+                        entries_.erase(state);
+                }
+                store.commit_compute(std::move(block), epochs, epoch);
+            }
+        }
+        uploads_.clear();
+        erase_entries(PrefetchSource::Resident);
+        if (host_bound)
+            retire_adopted_host();
+        else if (entries_.empty())
+            drop_host();
+    }
+
+    bool PrefetchJob::has_device(ggml_backend_t backend) const {
+        return std::any_of(uploads_.begin(), uploads_.end(), [&](const auto& group) { return same_device(group->backend, backend); });
+    }
+
+    size_t PrefetchJob::device_staging(ggml_backend_t backend, std::map<const TensorState*, size_t>& copies) const {
+        std::lock_guard<std::mutex> lock(upload_mutex_);
+        size_t bytes = 0;
+        for (const auto& group : uploads_) {
+            if (!same_device(group->backend, backend))
+                continue;
+            for (const auto& staged : group->buffers) {
+                if (!staged.block || ggml_backend_buffer_is_host(staged.block->buffer))
+                    continue;
+                bytes += std::min(ggml_backend_buffer_get_size(staged.block->buffer), SIZE_MAX - bytes);
+                for (const auto& [state, _] : staged.block->staged_tensors)
+                    ++copies[state];
+            }
+        }
+        return bytes;
+    }
+
+    bool PrefetchJob::revoke_device(ggml_backend_t backend) {
+        return drop_uploads([&](const auto& group) { return same_device(group.backend, backend); });
+    }
+
+    void PrefetchJob::drop_host() {
+        if (host_)
+            host_->read.reset();
+        drop_uploads([](const auto& group) { return group.source == PrefetchSource::File; });
+        host_.reset();
+        erase_entries(PrefetchSource::File);
+    }
+
+    bool PrefetchJob::has_host_staging() const {
+        return std::any_of(uploads_.begin(), uploads_.end(), [](const auto& group) {
+            return group->source == PrefetchSource::Resident && ggml_backend_buffer_is_host(group->buffers.front().block->buffer);
+        });
+    }
+
+    bool PrefetchJob::drop_host_staging() {
+        return drop_uploads([](const auto& group) {
+            return group.source == PrefetchSource::Resident && ggml_backend_buffer_is_host(group.buffers.front().block->buffer);
+        });
+    }
+
+    bool PrefetchJob::drop_uploads(const std::function<bool(const UploadGroup&)>& matches) {
+        std::lock_guard<std::mutex> lock(upload_mutex_);
+        bool released = false;
+        for (auto it = uploads_.begin(); it != uploads_.end();) {
+            if (!matches(**it)) {
+                ++it;
+                continue;
+            }
+            const bool resident = (*it)->source == PrefetchSource::Resident;
+            it = uploads_.erase(it);
+            if (resident)
+                erase_entries(PrefetchSource::Resident);
+            released = true;
+        }
+        return released;
+    }
+
+    bool PrefetchJob::has_completed_host_read() const { return host_ && !host_->read.pending(); }
+
+    const ggml_tensor* PrefetchJob::host_copy(const TensorState& state) const {
+        if (!host_ || !host_->read_succeeded)
+            return nullptr;
+        const auto it = entries_.find(const_cast<TensorState*>(&state));
+        return it == entries_.end() ? nullptr : it->second.host;
+    }
+
+    bool PrefetchJob::references(const std::function<bool(TensorState*)>& matches) const {
+        return std::any_of(entries_.begin(), entries_.end(), [&](const auto& entry) { return matches(entry.first); });
+    }
+
+    void PrefetchJob::collect_protected(std::unordered_set<TensorState*>& states) const {
+        for (const auto& entry : entries_)
+            states.insert(entry.first);
+    }
+
+    void PrefetchJob::erase_entries(PrefetchSource source) {
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (it->second.expected.source == source)
+                it = entries_.erase(it);
+            else
+                ++it;
+        }
+    }
+
+}
