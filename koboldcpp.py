@@ -3486,6 +3486,22 @@ def sd_generate(genparams):
 
     payload = sd_build_gen_payload(genparams)
 
+    # developer knobs for measuring preview decoding strategies
+    # preview_on_demand=True is the old behavior, which switches the preview
+    # callback on and off in the middle of the generation.
+    # With it off, the callback config stays fixed and the other two flags pick
+    # where the work happens:
+    #   resize+encode on callback: clamp and base64 in step_callback; the
+    #                              consumer only copies gendata.preview
+    #   resize on callback       : clamp in step_callback; base64 in the consumer
+    #   neither                  : copy raw frames in step_callback; clamp and
+    #                              base64 in the consumer
+    # (encode_on_callback implies resize_on_callback: encoding needs the
+    # clamped frames)
+    payload['preview_on_demand'] = False
+    payload['preview_resize_on_callback'] = True
+    payload['preview_encode_on_callback'] = True
+
     inputs = sd_generation_inputs()
     inputs.params_json = json.dumps(payload).encode("UTF-8")
 

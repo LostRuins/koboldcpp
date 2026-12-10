@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 
+#include "core/file_access.h"
 #include "core/util.h"
 #include "hf_tokenizer.h"
 #include "kcpp_sd_extensions.h"
