@@ -108,7 +108,8 @@ namespace sd::lora {
                 }
                 if (batch.empty())
                     break;
-                if (lora->apply(batch, *context.model_tensor_names, context.version, context.n_threads, false, int8_weights)) {
+                if (lora->apply(batch, *context.model_tensor_names, context.version, context.n_threads, false, int8_weights,
+                                uint32_t(progress.completed))) {
                     for (const auto& entry : batch)
                         progress.written.insert(entry.first);
                     next = end;
