@@ -420,7 +420,7 @@ struct SDLoadParams {
     sd_type_t wtype = SD_TYPE_COUNT;
     bool enable_mmap = false;
     bool auto_fit = false;
-    lora_apply_mode_t lora_apply_mode = LORA_APPLY_AT_RUNTIME;
+    lora_apply_mode_t lora_apply_mode = LORA_APPLY_FORWARD;
 };
 
 struct model_info {
@@ -2547,7 +2547,7 @@ static void kcpp_resolve_load_parameters(SDLoadParams& lp, KcppLoadParams& klp)
     printf("\nImageGen Init - Load Model: %s\n", lp.model_path.c_str());
 
     { // LoRA parameters and initial list
-        lp.lora_apply_mode = LORA_APPLY_AT_RUNTIME;
+        lp.lora_apply_mode = LORA_APPLY_FORWARD;
         klp.lora_dynamic = false;
 
         if(klp.kcpp_lora_apply_mode >= 1 && klp.kcpp_lora_apply_mode <= 2) {
@@ -2564,8 +2564,8 @@ static void kcpp_resolve_load_parameters(SDLoadParams& lp, KcppLoadParams& klp)
 
         if(klp.lora_map.items.size() > 0)
         {
-            const char* lora_apply_mode_name = lp.lora_apply_mode == LORA_APPLY_IMMEDIATELY ? "immediately"
-                : lp.lora_apply_mode == LORA_APPLY_AT_RUNTIME ? "at runtime"
+            const char* lora_apply_mode_name = lp.lora_apply_mode == LORA_APPLY_MERGE ? "merge"
+                : lp.lora_apply_mode == LORA_APPLY_FORWARD ? "forward"
                 : "auto";
             const char * lora_dynamic_name = klp.lora_dynamic ? ", dynamic" : "";
             const char * lora_cache_name = klp.lora_cache ? ", with caching" : "";
