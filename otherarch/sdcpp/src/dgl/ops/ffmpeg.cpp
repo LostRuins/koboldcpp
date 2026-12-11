@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <random>
 
 #include "core/file_access.h"
@@ -30,7 +31,7 @@ namespace sd::dgl::ops {
         std::filesystem::path path_;
 
     public:
-        TemporaryMediaInput() {
+        explicit TemporaryMediaInput(const char* name = "input.mov") {
             const auto parent = std::filesystem::absolute(std::filesystem::temp_directory_path());
             std::random_device random;
 #ifdef _WIN32
@@ -43,7 +44,7 @@ namespace sd::dgl::ops {
 #endif
             for (int attempt = 0; attempt < 32; ++attempt) {
                 directory_ = parent / (".dgl-ffmpeg-" + std::to_string(random()) + "-" + std::to_string(random()));
-                path_      = directory_ / "input.mov";
+                path_      = directory_ / name;
 #ifdef _WIN32
                 if (CreateDirectoryW(directory_.c_str(), &attributes))
                     return;
@@ -68,6 +69,12 @@ namespace sd::dgl::ops {
         }
 
         const std::filesystem::path& path() const { return path_; }
+
+        void write(const std::string& text) const {
+            std::ofstream file(path_, std::ios::binary);
+            if (!file || !file.write(text.data(), std::streamsize(text.size())) || (file.close(), !file))
+                throw std::runtime_error("cannot write FFmpeg temporary input");
+        }
 
         void write(MediaInput& input) const {
             std::ofstream file(path_, std::ios::binary);
@@ -122,6 +129,16 @@ namespace sd::dgl::ops {
     }
 
     using FFmpegArgs = std::vector<std::filesystem::path>;
+
+    static std::string ffmetadata(const std::string& key, const std::string& value) {
+        std::string text = ";FFMETADATA1\n" + key + "=";
+        for (char c : value) {
+            if (c == '=' || c == ';' || c == '#' || c == '\\' || c == '\n' || c == '\r')
+                text.push_back('\\');
+            text.push_back(c);
+        }
+        return text + "\n";
+    }
 
     static FFmpegArgs ffmpeg_args() {
         return {"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror"};
@@ -221,7 +238,15 @@ namespace sd::dgl::ops {
     std::vector<uint8_t> encode_video_with_ffmpeg(const sd_tensor_t& frames, const VideoSaveOptions& options, const std::string& format, const std::filesystem::path* path) {
         const bool audio = options.audio.samples && options.audio.samples->bytes;
         auto args        = ffmpeg_args();
-        args.insert(args.end(), {"-f", "avi", "-i", "pipe:0", "-map", "0:v:0"});
+        args.insert(args.end(), {"-f", "avi", "-i", "pipe:0"});
+        // The AVI tag name would carry over; pass the source under its own key.
+        std::optional<TemporaryMediaInput> metadata;
+        if (!options.metadata.empty()) {
+            metadata.emplace("metadata.txt");
+            metadata->write(ffmetadata("dgl", options.metadata));
+            args.insert(args.end(), {"-f", "ffmetadata", "-i", metadata->path(), "-map_metadata", "1"});
+        }
+        args.insert(args.end(), {"-map", "0:v:0"});
         if (audio)
             args.insert(args.end(), {"-map", "0:a:0?"});
         const auto crf = std::to_string(40 - options.quality * 22 / 100);
@@ -229,7 +254,7 @@ namespace sd::dgl::ops {
             args.insert(args.end(), {"-c:v", "libx264", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p"});
             if (audio)
                 args.insert(args.end(), {"-c:a", "aac"});
-            args.insert(args.end(), {"-movflags", path ? "+faststart" : "+frag_keyframe+empty_moov+default_base_moof"});
+            args.insert(args.end(), {"-movflags", path ? "+faststart+use_metadata_tags" : "+frag_keyframe+empty_moov+default_base_moof+use_metadata_tags"});
         } else if (format == "webm") {
             args.insert(args.end(), {"-c:v", "libvpx-vp9", "-crf", crf, "-b:v", "0", "-pix_fmt", "yuv420p"});
             if (audio)
@@ -247,6 +272,7 @@ namespace sd::dgl::ops {
         auto raw_options  = options;
         raw_options.jpeg  = false;
         raw_options.pcm16 = false;
+        raw_options.metadata.clear();
         auto converted    = run_ffmpeg(args, encode_avi(frames, raw_options), media_decode_limit);
         if (!converted.available)
             throw UnsupportedMedia("video output format '" + format + "' requires FFmpeg");

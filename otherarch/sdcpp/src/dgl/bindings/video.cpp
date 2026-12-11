@@ -5,6 +5,7 @@
 #include "dgl/bindings/media.h"
 #include "dgl/bytes.h"
 #include "dgl/ops/ffmpeg.h"
+#include "dgl/output_path.h"
 
 namespace sd::dgl {
     OutputSignature video_signature() {
@@ -70,7 +71,8 @@ namespace sd::dgl {
 
     Value execute_save_video(Values& args, RunState& state) {
         const auto video = read_video_dict(args.at("video"));
-        ops::save_video(*video.frames, std::filesystem::u8path(get_string(args, "path")), video_save_options(args, state, video));
-        return Value::void_value();
+        const auto path  = resolve_output_path(get_string(args, "path"));
+        ops::save_video(*video.frames, std::filesystem::u8path(path), video_save_options(args, state, video));
+        return Value::literal(path);
     }
 }

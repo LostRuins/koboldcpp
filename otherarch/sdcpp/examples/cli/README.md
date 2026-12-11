@@ -77,6 +77,16 @@ for a dictionary. Lists and dictionaries are replaced in full. Unknown and
 duplicate variable names are errors. `--check` validates the script with the
 same overrides used for execution.
 
+Scripts can also declare parameters in `fn main(...)`, such as Web UI form
+scripts with file uploads. Pass each parameter once with `--dgl-input`. Use
+`NAME=TEXT` for a string and `NAME=@PATH` for a file's bytes. Write `NAME=@@TEXT`
+to pass a string that starts with `@`. Missing, unknown, and duplicate inputs
+are errors. `--check` validates the script with the same inputs.
+
+```sh
+sd-cli -M dgl --script dgl/edit-upload.dgl --dgl-input reference=@input/photo.png --dgl-arg 'prompt=make it a watercolor painting'
+```
+
 Weight loading displays a progress bar with transfer speed; sampling displays
 its step progress. Context progress callbacks remain active during loading.
 `--run-once on|off` controls model release after last use and defaults to `on`.

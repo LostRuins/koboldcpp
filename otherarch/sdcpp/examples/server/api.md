@@ -69,9 +69,13 @@ Current endpoints include:
 ## Model management
 
 All three API families share the server's execution context and its component
-cache. The command-line model supplies the initial configuration. Native image
-and video jobs can select a recipe and component files in the request. Video
-requests with an explicit recipe require that recipe to declare
+cache. The command-line model supplies the initial configuration. When `--model`
+or `--diffusion-model` is set, the server probes the model family before
+listening and exits with an error if the probe fails. Model components are
+loaded on demand.
+
+Native image and video jobs can select a recipe and component files in the
+request. Video requests with an explicit recipe require that recipe to declare
 `defaults.video_frames`. The worker probes the selected model family and checks
 that it supports the requested mode before applying the selection. A probe or
 mode check failure is reported on the job and preserves the current model.
@@ -92,7 +96,7 @@ model and its defaults when the job starts.
 | Method | Endpoint | Response / behavior |
 | --- | --- | --- |
 | GET | `/sdcpp/v1/recipes` | `{recipes: [...], errors: [...]}` |
-| GET | `/sdcpp/v1/model-files` | `{files: [{id, name, category, root, relative_path}], errors: [...]}` |
+| GET | `/sdcpp/v1/model-files` | `{files: [{id, name, category, root, relative_path, path}], errors: [...]}` |
 | POST | `/sdcpp/v1/models/refresh` | Rescan recipes and files; return `{errors: [...]}` |
 | GET | `/sdcpp/v1/models/status` | Current model configuration (`configured` or `empty`), recipe, components and revision |
 
@@ -125,7 +129,9 @@ The display `name` omits the physical category directory (including aliases such
 as `Stable-diffusion`). Duplicate display paths use the full absolute file path,
 with the source directories before the filename and no hash suffix.
 `root` is an opaque source identifier, and
-`relative_path` is the file path beneath that root. Duplicate canonical files
+`relative_path` is the file path beneath that root. `path` joins the
+`--model-dir` value as configured with `relative_path`, so DGL scripts can load
+the file with it. Duplicate canonical files
 appear only once, using the first root that discovers them. Categories depend
 on directories, never on filename suffixes such as `.vae.safetensors`.
 
@@ -1821,12 +1827,31 @@ over the configured listener. `root` selects `input` or `assets` in the
 server's working directory, or `output` for the directory selected by
 `--output-dir` (`output/` in the working directory by default). `path` is a
 slash-separated relative path within the selected directory. Supported formats
-are PNG, JPEG, GIF, WebP, WebM, MP4, and AVI. The endpoint supports HTTP byte
+are PNG, JPEG, GIF, WebP, WebM, MP4, AVI, WAV, MP3, FLAC, and Ogg. The endpoint supports HTTP byte
 ranges and sends `Cache-Control: no-store`.
 
 The server returns `403` when access is denied or the server was started with
 `--no-media-view`. Unavailable paths, links, and unsupported files return
 `404`.
+
+`GET /sdcpp/v1/media-files` lists media files under `input/` and `assets/` in
+the server's working directory, up to 10,000 files. Links are skipped. Each
+entry in `files` has `root` (`input` or `assets`), a slash-separated `path`, and
+`kind` (`image`, `video`, or `audio`). The endpoint returns `403` when media
+view is disabled.
+
+### Read a DGL source from media
+
+`POST /sdcpp/v1/media/metadata` accepts a raw image or video with
+`Content-Type: application/octet-stream`.
+`GET /sdcpp/v1/media/metadata?root=output&path=result.png` applies the same
+inspection to a file accessible through media view. Both are limited to
+256 MiB.
+
+Both requests read the embedded script without parsing or running it. A
+detected script returns `{ "status": "found", "source": "..." }`. The other
+statuses are `missing`, `unsupported`, and `invalid`. Malformed media
+containers return HTTP 422.
 
 ## DGL editor API
 
@@ -1927,6 +1952,8 @@ The name of a root media dict is `result`.
 The script encodes media once. After execution releases the generation lock,
 the server converts returned bytes to Base64 once, before publishing
 `completed`. Polling returns the stored metadata and inline Base64 media.
+An image or video with embedded DGL source also includes
+`dgl: { source }` on its media item.
 
 Inline media share a 64 MiB raw-byte budget per job. An item that exceeds the
 remaining budget has no `b64_json`; it instead contains

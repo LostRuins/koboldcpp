@@ -107,6 +107,10 @@ JSON single-sequence template once per sequence or CLIP chunk. Padding ID,
 direction, length limits and attention masks remain text encoder policies.
 CLIP requires both BOS and EOS because its chunking reserves those positions.
 
+When prompt weighting is enabled, use `\(`, `\)`, `\[`, and `\]` for literal
+brackets and `\\` for a literal backslash. For example, `name \(series\)` is
+tokenized as `name (series)` with the default weight.
+
 The internal `encode()`, `tokenize()`, and `decode()` interfaces return a success
 flag and write to an output parameter. A successful result may be empty; a failed
 call clears its output. JSON tokenizer input, normalization, and regex failures

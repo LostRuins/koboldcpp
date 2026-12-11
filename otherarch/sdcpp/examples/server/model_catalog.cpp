@@ -109,6 +109,14 @@ ModelRoot make_model_root(const fs::path& path, bool primary) {
     id << '@' << std::hex << std::setfill('0') << std::setw(16) << hash;
     root.id    = id.str();
     root.label = root.path.filename().u8string() + " [" + root.id.substr(1, 8) + "]";
+    // Keep ".." components: collapsing them lexically changes the target when
+    // an earlier component is a symlink.
+    fs::path script_path;
+    for (const auto& part : path) {
+        if (!part.empty() && part != ".")
+            script_path /= part;
+    }
+    root.script_path = script_path.empty() ? "." : script_path.generic_u8string();
     return root;
 }
 

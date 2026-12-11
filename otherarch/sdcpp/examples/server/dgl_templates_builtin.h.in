@@ -9,7 +9,11 @@ struct BuiltinDglTemplate {
     std::string_view source;
 };
 
-static constexpr std::array<BuiltinDglTemplate, @SD_BUILTIN_DGL_TEMPLATE_COUNT@> k_builtin_dgl_templates{{
-@SD_BUILTIN_DGL_TEMPLATES@}};
+static constexpr auto k_builtin_dgl_templates = [] {
+    // The sv suffix avoids scanning every template for its length during constant evaluation.
+    using namespace std::string_view_literals;
+    return std::array<BuiltinDglTemplate, @SD_BUILTIN_DGL_TEMPLATE_COUNT@>{{
+@SD_BUILTIN_DGL_TEMPLATES@    }};
+}();
 
 #endif

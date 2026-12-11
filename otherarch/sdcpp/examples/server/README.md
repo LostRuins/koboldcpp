@@ -128,20 +128,26 @@ and are not parsed by the native server API.
 
 ### DGL editor
 
-Open the Web UI and select **DGL** in the header. The workspace follows the
-server's `--listen-ip` setting. The default `127.0.0.1` limits access to the
-server machine. When the server listens on a LAN interface, open the Web UI
-using the server's LAN IP and port to use the workspace from another device.
+Open the Web UI and select **DGL** in the header; select **Studio** to return
+to the generation form. The workspace follows the server's `--listen-ip`
+setting. The default `127.0.0.1` limits access to the server machine. When the
+server listens on a LAN interface, open the Web UI using the server's LAN IP
+and port to use the workspace from another device.
 Search **My scripts** and **Templates** together. Choose a built-in template
 to edit it in the workspace, open a saved script, or choose **New**. When a
 template is open, **Save** suggests its original path inside your script
 directory and opens the saved copy. **Save** updates an existing personal
-script, and **Save as…** saves a copy. Enter a relative path such as
-`wan/experiments/example.dgl` to save in a subdirectory. The server creates
+script, and **Save as…** saves a copy. Built-in templates open in the form
+view, with their models, input media, prompts, and sampling settings as form
+fields. Enter a relative path such as `wan/experiments/example.dgl` to save in
+a subdirectory. The server creates
 missing folders, and **My scripts** lists scripts by their relative paths.
-The editor reopens the last saved script used in that browser when it is
-still available. **Run** submits the current editor
-text to the generation queue, including unsaved edits. The status bar
+Refreshing the same browser tab restores the DGL workspace, its open script
+or template, unsaved source edits, and the selected **Form** or **Script** view.
+The form also restores text, numbers, and checkbox values. Select local files
+again after refreshing. Use **Save** to write source edits to the server.
+**Run** submits the current editor text to the generation queue, including
+unsaved edits. The status bar
 below the editor shows progress and keeps the final status and elapsed time.
 The server terminal displays weight-loading throughput and sampling speed.
 
@@ -150,11 +156,132 @@ to inspect text, scalars, tensor metadata, and encoded media. PNG appears as an
 image, WebM as a video player, and AVI as a download. WebM encoding is silent.
 Use AVI for a PCM16 soundtrack.
 
+#### Reopen a generation script
+
+In Studio, choose **Script** on a completed result to see its DGL source,
+including when file metadata embedding was disabled. Switch between images in a
+batch to see each image's source. In DGL, choose **Script** on an encoded
+result, or the code icon at the top right of a saved media preview, to see the
+source embedded in that file. **Open in DGL** opens the source as a draft.
+
+Drop an image or video on the DGL workspace to open its embedded script as a
+draft. Drop a **.dgl** file on either page to open it the same way. Images
+dropped on Studio are still used as initial or reference images. If the current
+document has unsaved changes, the UI asks before replacing it. Use **Run**
+after reviewing the draft and providing any original inputs it requires. A
+generated script with host tensor inputs may need to be adapted to decode the
+file inputs accepted by the Web UI. The generated media contains the script
+source only.
+
+Embedded source import supports PNG, JPEG, WebP (including animated WebP),
+AVI, WebM, Matroska, and MP4. Dropped media can be up to 256 MiB.
+
+#### Script forms
+
+Scripts with `# @input` or `# @output` annotations open in **Form** view.
+Change the exposed values and choose **Run** to see the outputs below the form.
+Switch to **Script** to edit or run the source directly. Changing a field bound
+to a variable updates its assignment in the script, so **Save** keeps the
+change. Text and file inputs bound to `fn main(...)` parameters apply only to
+the current run.
+Try the built-in `sd/sd1-5-txt2img.dgl` template for a generation form.
+
+Write each annotation as a single comment line with a JSON object. Use `name`
+to bind a text or file input to a parameter in `fn main(...)`. For a variable
+input, place the comment immediately before a one-line assignment, usually
+in `var { ... }`. The assignment supplies the default value. The optional
+`label` defaults to the input or output name.
+
+| Input type | Assignment or binding |
+| --- | --- |
+| `text`, `textarea` | With `name`, a DGL string passed to the matching `fn main` parameter. Use optional `default` to set its initial value. It starts empty otherwise. For a variable input, use a quoted DGL string assignment. Use `textarea` for multiline prompts. |
+| `integer` | A signed 64-bit integer literal. |
+| `number` | A numeric literal. |
+| `checkbox` | A `true` or `false` literal. |
+| `select` | A quoted string. Requires `options`, a list of allowed strings. |
+| `sampler` | A quoted sampling method name, such as `euler`. The form lists the server's sampling methods. |
+| `scheduler` | A quoted scheduler name, such as `discrete`. The form lists the server's schedulers. |
+| `image`, `video`, `audio` | A quoted media path, such as `input/dog.png`. The form lists matching files under `input/` and `assets/` and previews the selected file. |
+| `model` | A quoted model file path. The form lists the server's model files, filtered by optional `category`: one category such as `diffusion_models`, `text_encoders` or `vae`, or a list such as `["vae", "vae_approx"]`. |
+| `file` | A required `fn main` parameter named by the annotation's `name`. The uploaded file arrives as DGL `bytes`. Use optional `accept` to filter the file picker. |
+
+For `integer` and `number` inputs, `min` and `max` are inclusive.
+`step` sets the increment from `min` (or zero when `min` is omitted).
+`multipleOf` requires alignment to a multiple measured from zero. When both
+are present, typed values must satisfy both rules. Use the arrows in the field or the
+arrow keys to move by `step`, or by `multipleOf` when there is no `step`.
+Use quoted decimal strings for integer rules outside the safe JSON number
+range so the form preserves their precision.
+
+```dgl
+var {
+    # @input {"type":"integer","label":"Width","min":64,"max":2048,"multipleOf":64}
+    width = 512
+    # @input {"type":"number","label":"CFG scale","min":0,"max":20,"step":0.1}
+    cfg_scale = 7.0
+}
+```
+
+An `@output` annotation shows a result beside the form after each run. The
+form displays outputs in annotation order. Click an image to enlarge it.
+
+* Without `name`, place it immediately before a one-line string assignment of a
+  file path. The form previews that file the same way the **Script** view
+  previews media paths, so it supports the same output folders and image,
+  video and AVI formats. When the variable is also a text input, the form
+  previews the path submitted with the run. For an image output, set
+  `compare` to a `file` input or a path variable to compare the result with
+  that image using a slider. If `main` returns a string field with the
+  variable's name, the form previews that path instead. Set `result` to read a
+  differently named field. Return the saved path this way when the file name
+  uses a [numbered output path](../../docs/dgl.md#numbered-output-paths).
+* With `name`, it shows that field of the dictionary returned from `main`. Use
+  `result` when returning a single value directly. Use this for text, scalars,
+  and encoded media that the script does not save.
+
+```dgl
+var {
+    # @output {"label":"Generated image"}
+    output_path = "output/generated_%05d.png"
+}
+
+fn main() {
+    image = image::to_u8(tensor::full([64, 64, 3, 1], 0.5))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}
+```
+
+When there are no output annotations, the form displays all reported results.
+
+Scripts with `file` or `name` text inputs declare parameters in `fn main(...)`.
+Run them from the command line with `--dgl-input NAME=TEXT` or
+`--dgl-input NAME=@PATH`. See
+the [CLI guide](../cli/README.md).
+
+This example echoes a prompt and previews an uploaded image. It runs without
+model weights.
+
+```dgl
+# @input {"type":"textarea","name":"prompt","label":"Prompt","default":"A lovely cat"}
+# @input {"type":"file","name":"upload","label":"Input image","accept":"image/*"}
+# @output {"name":"message","label":"Prompt"}
+# @output {"name":"preview","label":"Image preview"}
+
+fn main(prompt, upload) {
+    return {message = prompt, preview = image::encode(image::decode(upload))}
+}
+```
+
+#### Returned media
+
 Use `image::encode` or `video::encode` and return their `{data, mime_type}`
 dicts, either directly or as named fields of the root dict. To save the same
 encoded output, call `media::save("output/cover.png", cover)` before returning
 it. Saving is optional. The job result contains the same encoded bytes, and
 polling returns them without re-encoding.
+
+#### Editor media previews
 
 The editor underlines supported media paths and shows compact previews below
 their lines. Previews align with the code indentation, and files on the same

@@ -1,7 +1,5 @@
 #include "dgl/bindings/media.h"
 
-#include "api/metadata.h"
-#include "core/file_access.h"
 #include "dgl/bindings/audio.h"
 #include "dgl/bindings/conversion.h"
 #include "dgl/bindings/video.h"
@@ -9,6 +7,7 @@
 #include "dgl/ops/ffmpeg_process.h"
 #include "dgl/ops/image.h"
 #include "dgl/ops/media_encoding.h"
+#include "dgl/output_path.h"
 
 namespace sd::dgl {
     OutputSignature media_signature() {
@@ -67,27 +66,14 @@ namespace sd::dgl {
                             {"audio", Value::list(std::move(audio), Kind::String)}});
     }
 
-    Value execute_read_metadata(Values& args, RunState&) {
-        const auto path = get_string(args, "path");
-        if (path.find('\0') != std::string::npos)
-            throw std::runtime_error("metadata path contains a NUL byte");
-        require_file_access(path, SD_DGL_FILE_READ);
-        metadata::ReportOptions options;
-        options.json       = get_string(args, "format") == "json";
-        options.raw        = get_bool(args, "raw");
-        options.brief      = get_bool(args, "brief");
-        options.structural = get_bool(args, "structural");
-        return Value::literal(metadata::read_report(path, options));
-    }
-
     Value execute_save_media(Values& args, RunState&) {
         const auto& media = args.at("media");
         const auto data = media.fields.find("data"), mime = media.fields.find("mime_type");
         if (data == media.fields.end() || data->second.type().kind != Kind::Bytes ||
             mime == media.fields.end() || mime->second.type().kind != Kind::String)
             throw std::runtime_error("media::save requires a dict with data (bytes) and mime_type (string)");
-        const auto path = get_string(args, "path");
+        const auto path = resolve_output_path(get_string(args, "path"));
         ops::save_media(path, data->second.as<Bytes>()->data, mime->second.scalar.get<std::string>());
-        return Value::void_value();
+        return Value::literal(path);
     }
 }

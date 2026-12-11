@@ -71,23 +71,6 @@ std::vector<std::string> media_output_formats(const char* kind) {
     return names;
 }
 
-std::optional<std::string> read_media_metadata(const std::string& path, const std::string& format, bool raw, bool brief, bool structural) {
-    const auto input  = media_path_input(path.c_str());
-    const auto source = std::string("fn main(path) { return media::read_metadata(path") +
-                        ", format=" + nlohmann::json(format).dump() +
-                        ", raw=" + (raw ? "true" : "false") +
-                        ", brief=" + (brief ? "true" : "false") +
-                        ", structural=" + (structural ? "true" : "false") + ") }";
-    const auto result = run_media(source, &input, 1);
-    if (!result)
-        return std::nullopt;
-    const char* text = nullptr;
-    size_t size      = 0;
-    if (sd_dgl_value_get_string(sd_dgl_result_root(result.get()), &text, &size) != SD_STATUS_OK)
-        return std::nullopt;
-    return std::string(text, size);
-}
-
 EncodedImageFormat encoded_image_format_from_path(const std::string& path) {
     auto ext = std::filesystem::u8path(path).extension().u8string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
