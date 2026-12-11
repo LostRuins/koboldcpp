@@ -67,6 +67,14 @@ SD_API const char* sd_get_last_error(void);
 // Returns NULL on failure; see sd_get_last_error().
 SD_API const char* sd_get_generation_metadata(const char* source);
 
+// Reads container metadata from an encoded image or video held in memory.
+// Returns UTF-8 JSON with "format", "entries" and "dgl". dgl.status is
+// "found" (with "source"), "missing", "invalid" or, with format "unknown",
+// "unsupported". Does not execute the embedded source. Borrowed until the next
+// call to this function on the same thread. Returns NULL for malformed
+// containers or invalid arguments; see sd_get_last_error().
+SD_API const char* sd_read_media_metadata(const void* data, size_t size, bool include_raw);
+
 // File access for generation and DGL contexts
 
 typedef enum {
