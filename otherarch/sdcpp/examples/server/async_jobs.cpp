@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 #include "common/log.h"
@@ -550,6 +551,15 @@ static json describe_dgl_media(const sd_dgl_result_t* result) {
         } else {
             item["b64_json"] = base64_encode(bytes, size);
             remaining -= size;
+            if (mime_type.compare(0, 6, "audio/") != 0) {
+                if (const char* report = sd_read_media_metadata(bytes, size, false)) {
+                    auto dgl = json::parse(report).at("dgl");
+                    if (dgl.at("status") == "found")
+                        item["dgl"] = {{"source", dgl.at("source")}};
+                } else {
+                    LOG_DEBUG("cannot inspect DGL result media: %s", sd_get_last_error());
+                }
+            }
         }
         media.push_back(std::move(item));
     };
@@ -568,7 +578,20 @@ static json describe_dgl_media(const sd_dgl_result_t* result) {
 
 static json describe_dgl_result(const sd_dgl_result_t* result) {
     const std::string type = sd_dgl_result_type(result);
-    json outputs           = json::array();
+    const auto* root       = sd_dgl_result_root(result);
+    std::unordered_set<std::string_view> strings;
+    if (type == "string") {
+        strings.emplace("result");
+    } else if (type == "dict") {
+        for (size_t i = 0; i < sd_dgl_value_count(root); ++i) {
+            const auto* field = sd_dgl_value_at(root, i);
+            if (sd_dgl_value_kind(field) == SD_DGL_VALUE_STRING) {
+                if (const auto* name = sd_dgl_value_name(field))
+                    strings.emplace(name);
+            }
+        }
+    }
+    json outputs = json::array();
     for (size_t i = 0; i < sd_dgl_result_count(result); ++i) {
         const auto* name   = sd_dgl_result_name(result, i);
         const auto* tensor = sd_dgl_result_tensor(result, name);
@@ -579,7 +602,7 @@ static json describe_dgl_result(const sd_dgl_result_t* result) {
             shape.push_back(sd_tensor_dim(tensor, axis));
         json output      = {{"name", name}, {"dtype", dtype}, {"shape", shape}, {"bytes", bytes}, {"frames", dgl_image_frame_count(tensor)}};
         const auto* data = sd_tensor_data(tensor);
-        if (type == "string" && std::string_view(name) == "result") {
+        if (strings.count(name)) {
             output["value"] = bytes ? std::string(static_cast<const char*>(data), bytes) : "";
         } else if (shape.empty() && bytes != 0) {
             switch (dtype) {

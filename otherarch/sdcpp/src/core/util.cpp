@@ -917,7 +917,7 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
         } else if (text == "]" && !square_brackets.empty()) {
             multiply_range(square_brackets.back(), square_bracket_multiplier);
             square_brackets.pop_back();
-        } else if (text == "\\(") {
+        } else if (text.size() == 2 && text[0] == '\\') {
             res.push_back({text.substr(1), 1.0f});
         } else if (std::regex_search(text, m2, re_break)) {
             res.push_back({"BREAK", -1.0f});

@@ -9,6 +9,7 @@
 #include "core/rng.hpp"
 #include "core/tensor.hpp"
 #include "dgl/indexing.h"
+#include "dgl/output_path.h"
 #include "dgl/tensor_io.h"
 
 namespace sd::dgl {
@@ -148,8 +149,9 @@ namespace sd::dgl {
     }
 
     Value execute_save_tensor(Values& args, RunState&) {
-        save_npy_atomic(*object<sd_tensor_t>(args, "tensor"), get_string(args, "path"));
-        return Value::void_value();
+        const auto path = resolve_output_path(get_string(args, "path"));
+        save_npy_atomic(*object<sd_tensor_t>(args, "tensor"), path);
+        return Value::literal(path);
     }
 
     Value execute_tensor_literal(Values& args, RunState&) {

@@ -8,8 +8,10 @@ Each model name links to its guide for weights and setup.
 ## Run an example
 
 Run from the repository root. The examples read weights from `models/`, use
-`input/` for local media, and write to `output/`. Edit the script's `var` block
-to match your files and settings.
+`input/` for local media, and write to `output/`. Each run writes a new
+numbered file named after the example, such as
+`output/sd1-5-txt2img_00000.png`, and logs the saved path. Edit the script's
+`var` block to match your files and settings.
 
 **Windows (PowerShell, Visual Studio Release)**
 

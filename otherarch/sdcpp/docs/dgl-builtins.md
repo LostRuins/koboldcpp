@@ -13,7 +13,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `audio::decode` | `data: bytes` | `dict`<br>`sample_rate: int`<br>`samples: tensor` |
 | `audio::encode` | `audio: dict`, `format?: string = "wav"`, `pcm?: string = "f32"` | `dict`<br>`data: bytes`<br>`mime_type: string` |
 | `audio::load` | `path: string` | `dict`<br>`sample_rate: int`<br>`samples: tensor` |
-| `audio::save` | `path: string`, `audio: dict`, `format?: string = "f32"` | `void` |
+| `audio::save` | `path: string`, `audio: dict`, `format?: string = "f32"` | `string` |
 | `audio_latent_shape` | `vae: audio_vae`, `frames: int`, `fps: int` | `tensor` |
 | `audio_vae_decode` | `vae: audio_vae`, `latent: tensor` | `dict`<br>`sample_rate: int`<br>`samples: tensor` |
 | `audio_vae_encode` | `vae: audio_vae`, `samples: tensor`, `sample_rate: int` | `tensor` |
@@ -35,7 +35,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `image::encode` | `image: tensor`, `format?: string = "png"`, `quality?: int = 90`, `metadata?: string` | `dict`<br>`data: bytes`<br>`mime_type: string` |
 | `image::load` | `path: string`, `channels?: int = 0`, `strict_channels?: bool = false` | `tensor` |
 | `image::load_dir` | `path: string`, `max_images?: int = 0` | `list<tensor>` |
-| `image::save` | `path: string`, `image: tensor`, `quality?: int = 90`, `metadata?: string` | `void` |
+| `image::save` | `path: string`, `image: tensor`, `quality?: int = 90`, `metadata?: string` | `string` |
 | `image::to_f32` | `image: tensor`, `channels?: int = 0` | `tensor` |
 | `image::to_u8` | `pixels: tensor` | `tensor` |
 | `ip_adapter::apply` | `condition: dict`, `adapter: ip_adapter`, `tokens: tensor`, `strength?: number = 1`, `start_sigma?: number`, `end_sigma?: number` | same type as `condition`<br>`ip_adapters: ip_adapter_bindings` |
@@ -68,8 +68,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `math::product` | `items: i64 tensor or list<int>` | `int` |
 | `math::round` | `value: number` | `int` |
 | `math::sub` | `a: number`, `b: number` | `number` |
-| `media::read_metadata` | `path: string`, `format?: string = "text"`, `raw?: bool = false`, `brief?: bool = false`, `structural?: bool = false` | `string` |
-| `media::save` | `path: string`, `media: dict` | `void` |
+| `media::save` | `path: string`, `media: dict` | `string` |
 | `media::supported_formats` |  | `dict`<br>`audio: list<string>`<br>`image: list<string>`<br>`video: list<string>` |
 | `photomaker::apply` | `condition: dict`, `photomaker: photomaker`, `tokens: tensor`, `mask: tensor` | same type as `condition`<br>`crossattn: tensor` |
 | `photomaker::encode_images` | `photomaker: photomaker`, `images: list<tensor>`, `id_embedding?: tensor` | `tensor` |
@@ -123,7 +122,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `tensor::randn_like` | `like: tensor`, `rng: rng` | `tensor` |
 | `tensor::replace_slice` | `input: tensor`, `value: tensor`, `axis: int`, `start: int` | `tensor` |
 | `tensor::reshape` | `input: tensor`, `shape: i64 tensor or list<int>` | `tensor` |
-| `tensor::save` | `path: string`, `tensor: tensor` | `void` |
+| `tensor::save` | `path: string`, `tensor: tensor` | `string` |
 | `tensor::shape` | `input: tensor` | `tensor` |
 | `tensor::threshold` | `input: tensor`, `threshold: number`, `low?: number = 0`, `high?: number = 1` | `tensor` |
 | `tensor::to_list` | `input: tensor`, `element?: string = "auto"` | `list<any>` |
@@ -144,7 +143,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `video::encode` | `video: dict`, `audio?: dict`, `format?: string = "webm"`, `trim_audio?: bool = false`, `codec?: string = "auto"`, `quality?: int = 90`, `audio_format?: string = "pcm16"`, `metadata?: string` | `dict`<br>`data: bytes`<br>`mime_type: string` |
 | `video::join_windows` | `windows: list<tensor>`, `overlap?: int = 0` | `tensor` |
 | `video::load` | `path: string`, `max_frames?: int = 0`, `fps_num?: int = 0`, `fps_den?: int = 1`, `audio?: bool = true` | `dict`<br>`audio: dict`<br>`audio.sample_rate: int`<br>`audio.samples: tensor`<br>`video: dict`<br>`video.fps_den: int`<br>`video.fps_num: int`<br>`video.frames: tensor` |
-| `video::save` | `path: string`, `video: dict`, `audio?: dict`, `trim_audio?: bool = false`, `codec?: string = "auto"`, `quality?: int = 90`, `audio_format?: string = "f32"`, `metadata?: string` | `void` |
+| `video::save` | `path: string`, `video: dict`, `audio?: dict`, `trim_audio?: bool = false`, `codec?: string = "auto"`, `quality?: int = 90`, `audio_format?: string = "f32"`, `metadata?: string` | `string` |
 | `video::split_windows` | `frames: tensor`, `size: int`, `overlap?: int = 0` | `list<tensor>` |
 | `wan::s2v_audio_window` | `embedding: tensor`, `latent_frames: int` | `tensor` |
 | `zero_out` | `condition: dict`, `fields?: list<string>` | same type as `condition` |

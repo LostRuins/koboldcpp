@@ -128,7 +128,7 @@ namespace sd::metadata {
                 bytes.push_back(uint8_t(value >> (8 * i)));
         };
         append_le(12 + size + (size & 1));
-        bytes.insert(bytes.end(), {'I', 'N', 'F', 'O', 'I', 'C', 'M', 'T'});
+        bytes.insert(bytes.end(), {'I', 'N', 'F', 'O', 'I', 'D', 'G', 'L'});
         append_le(size);
         bytes.insert(bytes.end(), source.begin(), source.end());
         bytes.push_back(0);

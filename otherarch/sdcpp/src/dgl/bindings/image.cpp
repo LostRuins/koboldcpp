@@ -5,6 +5,7 @@
 #include "dgl/bindings/conversion.h"
 #include "dgl/bindings/media.h"
 #include "dgl/bytes.h"
+#include "dgl/output_path.h"
 
 namespace sd::dgl {
     Value execute_image_to_u8(Values& args, RunState&) {
@@ -42,7 +43,8 @@ namespace sd::dgl {
         return Value::list(std::move(images));
     }
     Value execute_save_image(Values& args, RunState& state) {
-        ops::save_image(*object<sd_tensor_t>(args, "image"), get_string(args, "path"), media_metadata(args, state), int(get_int(args, "quality")));
-        return Value::void_value();
+        const auto path = resolve_output_path(get_string(args, "path"));
+        ops::save_image(*object<sd_tensor_t>(args, "image"), path, media_metadata(args, state), int(get_int(args, "quality")));
+        return Value::literal(path);
     }
 }
