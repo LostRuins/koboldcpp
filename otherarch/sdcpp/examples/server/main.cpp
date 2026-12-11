@@ -6,6 +6,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -337,6 +338,11 @@ int main(int argc, const char** argv) {
         &async_job_manager,
         &models,
     };
+
+    if (has_current_model(runtime) && std::string_view(sd_get_model_version_name(runtime.sd_ctx)) == "Unknown") {
+        LOG_ERROR("Startup model validation failed: %s", sd_get_last_error());
+        return 1;
+    }
 
     try {
         initialize_server_models(runtime);
