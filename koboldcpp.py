@@ -40,6 +40,13 @@ import shlex
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
+
+# Optional automatic context management (generic, frontend-agnostic).
+from context_management_koboldcpp import (
+    KoboldCppContextManagement,
+    make_native_compaction_generator,
+)
+from stream_write_retry import StreamWriteRetryMixin
 import shutil
 import subprocess
 import gzip
@@ -179,6 +186,7 @@ maxctx = default_maxctx
 maxhordectx = 0 #set to whatever maxctx is if 0
 maxhordelen = default_genlen
 modelbusy = threading.Lock()
+context_management = KoboldCppContextManagement(model_lock=modelbusy)
 token_count_lock = threading.Lock()
 detokenize_lock = threading.Lock()
 batched_lock = threading.Lock()
@@ -6108,7 +6116,7 @@ def header_password_matches(headers, target_password, target_alt_password=None):
 ###########################################################
 ###   A simple reverse proxy used in Kcpp Router mode   ###
 ###########################################################
-class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
+class KcppProxyHandler(StreamWriteRetryMixin, http.server.BaseHTTPRequestHandler):
     sys_version = "1"
     server_version = "KoboldCppServer"
     protocol_version = "HTTP/1.1"
@@ -6312,7 +6320,7 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html_502.encode("utf-8"))))
             self.end_headers()
-            self.wfile.write(html_502.encode("utf-8"))
+            self._write_http_bytes(html_502.encode("utf-8"))
             return
 
 
@@ -6330,7 +6338,8 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
                 chunk = resp.read1(self.STREAM_CHUNK)
                 if not chunk:
                     break
-                self.wfile.write(chunk)
+                if not self._write_http_bytes(chunk):
+                    break
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -6396,7 +6405,7 @@ def run_router_proxy(proxy_port, upstream_port):
 ### A hacky simple HTTP server simulating a kobold api by Concedo
 ### we are intentionally NOT using flask, because we want MINIMAL dependencies
 #################################################################
-class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
+class KcppServerRequestHandler(StreamWriteRetryMixin, http.server.SimpleHTTPRequestHandler):
     sys_version = "1"
     server_version = "KoboldCppServer"
 
@@ -6408,6 +6417,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         # Each server worker reuses this handler across connections. A failed
         # header write leaves the previous response's buffer uncleared.
         self._headers_buffer = []
+        self._stream_write_active = False
         super().__init__(*args, **kwargs)
 
     def log_message(self, format, *args):
@@ -6596,6 +6606,13 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             recvtxt = recvtxt.decode("UTF-8", "ignore") if isinstance(recvtxt, bytes) else str(recvtxt)
         prompttokens = genout['prompt_tokens'] if genout['prompt_tokens'] > 0 else 0
         comptokens = genout['completion_tokens'] if genout['completion_tokens'] > 0 else 0
+        if genout.get('status') == 1:
+            effective_context = tryparseint(
+                genparams.get('max_context_length', maxctx), maxctx
+            )
+            if maxctx > 0:
+                effective_context = min(effective_context, maxctx)
+            context_management.record_generation(self.headers, genout, effective_context)
         currfinishreason = "error" if (genout['stopreason'] == -2) else ("stop" if genout['stopreason'] in (1, 2) else "length")
         if api_format in (3, 4) and (genout['stopreason'] == -2 or genout['status'] == 0):
             genparams['_oai_generation_error'] = True
@@ -6781,13 +6798,13 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     async def send_oai_sse_event(self, data):
         if data and data.strip()=="[DONE]":
-            self.wfile.write(f'data: {data.strip()}\n\n'.encode())
+            self._write_http_bytes(f'data: {data.strip()}\n\n'.encode())
         else:
-            self.wfile.write(f'data: {data}\n\n'.encode())
+            self._write_http_bytes(f'data: {data}\n\n'.encode())
         self.wfile.flush()
 
     async def send_oai_responses_sse_event(self, eventname, data):
-        self.wfile.write(f'event: {eventname}\ndata: {data}\n\n'.encode())
+        self._write_http_bytes(f'event: {eventname}\ndata: {data}\n\n'.encode())
         self.wfile.flush()
 
     def send_oai_responses_fake_stream(self, response):
@@ -6799,7 +6816,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             nonlocal sequence_number
             event = {"type": event_type, "sequence_number": sequence_number, **payload}
             sequence_number += 1
-            self.wfile.write(f'event: {event_type}\ndata: {json.dumps(event)}\n\n'.encode())
+            self._write_http_bytes(f'event: {event_type}\ndata: {json.dumps(event)}\n\n'.encode())
 
         created_response = copy.deepcopy(response)
         created_response["status"] = "in_progress"
@@ -6855,27 +6872,45 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.wfile.flush()
 
     async def send_anthropic_sse_event(self, eventname, data):
-        self.wfile.write(f'event: {eventname}\ndata: {data}\n\n'.encode())
+        self._write_http_bytes(f'event: {eventname}\ndata: {data}\n\n'.encode())
         self.wfile.flush()
 
     async def send_kai_sse_event(self, data):
-        self.wfile.write('event: message\n'.encode())
-        self.wfile.write(f'data: {data}\n\n'.encode())
+        self._write_http_bytes('event: message\n'.encode())
+        self._write_http_bytes(f'data: {data}\n\n'.encode())
         self.wfile.flush()
 
     async def send_ollama_stream_event(self, data):
-        self.wfile.write(f'{data}\n'.encode())
+        self._write_http_bytes(f'{data}\n'.encode())
         self.wfile.flush()
 
-    async def send_tool_stream_keepalives(self, genparams, api_format, interval=50):
-        # Tool calls may be buffered until generation finishes. Keep the stream
-        # active without adding content to the eventual tool call.
+    async def send_stream_keepalives(self, genparams, api_format, interval=15):
+        """Keep long-running token streams alive during temporary model stalls.
+
+        SSE comments are invisible to consumers. Ollama receives an empty,
+        valid non-final NDJSON chunk. Actual token data remains unchanged.
+        """
         try:
             while True:
                 await asyncio.sleep(interval)
-                if not (genparams.get('sync_toolcall_stream_ineligible', False) or genparams.get('sync_toolcall_potential_triggered', False)):
-                    continue
-                if api_format == 7: # Ollama NDJSON requires a valid JSON line
+                if genparams.get('_sse_stream_finished', False):
+                    return
+                if genparams.get('_client_disconnected', False):
+                    return
+
+                if api_format == 6:
+                    model_name = friendlymodelname
+                    if autoswapmode and textName is not None:
+                        model_name = textName
+                    keepalive = {
+                        "model": model_name,
+                        "created_at": str(datetime.now(timezone.utc).isoformat()),
+                        "response": "",
+                        "done": False,
+                    }
+                    packet = json.dumps(keepalive).encode()
+                    payload = packet + (b' ' * max(1, 2047 - len(packet))) + b'\n'
+                elif api_format == 7:
                     model_name = friendlymodelname
                     if autoswapmode and textName is not None:
                         model_name = textName
@@ -6886,16 +6921,24 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                         "done": False,
                     }
                     packet = json.dumps(keepalive).encode()
-                    self.wfile.write(packet + (b' ' * max(1, 2047 - len(packet))) + b'\n')
-                else: # OpenAI and Anthropic use SSE; comments are client-invisible
-                    self.wfile.write(b': keepalive' + (b' ' * 2035) + b'\n\n')
-                self.wfile.flush()
-        except OSError:
+                    payload = packet + (b' ' * max(1, 2047 - len(packet))) + b'\n'
+                else:
+                    # An SSE comment is ignored by OpenAI, Responses, Anthropic,
+                    # and other SSE clients; it cannot become assistant content.
+                    payload = b': keepalive' + (b' ' * 2035) + b'\n\n'
+
+                self._write_http_bytes(payload)
+        except OSError as exc:
             self.close_connection = True
             if genparams.get('_keep_on_disconnect', False):
-                genparams['_client_disconnected'] = True #do not reply once the kept generation finishes
+                genparams['_client_disconnected'] = True
+                print(f"\nStream peer disconnected; generation will continue by request: {exc}")
             else:
-                handle.abort_generate()
+                batch_request_id = genparams.get('_batch_request_id', -1)
+                if batch_request_id >= 0:
+                    handle.batch_generate_abort(batch_request_id)
+                else:
+                    handle.abort_generate()
 
     async def handle_sse_stream(self, genparams, api_format):
         global friendlymodelname, currfinishreason, thinkformats, tool_call_pairs, cached_chat_template
@@ -7419,11 +7462,12 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     async def handle_request(self, genparams, api_format, stream_flag):
         tasks = []
+        self._stream_write_active = bool(stream_flag)
         genparams["oai_uniqueid"] = random.randint(1000000, 9999999)
         for key in ('_sse_stream_started', '_sse_stream_finished', '_oai_generation_pending', '_oai_generation_error', '_anthropic_stream_state', '_client_disconnected', '_json_keepalive_started'):
             genparams.pop(key, None)
         monitor_task = None
-        tool_keepalive_task = None
+        stream_keepalive_task = None
         json_keepalive_task = None
         batch_expected = genparams.get('_batch_expected', False)
 
@@ -7466,8 +7510,10 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             generate_task = asyncio.create_task(run_generation())
             tasks.append(generate_task)
             monitor_task = asyncio.create_task(monitor_generation())
-            if stream_flag and api_format in (4, 7, 8, 9) and genparams.get('using_openai_tools', False):
-                tool_keepalive_task = asyncio.create_task(self.send_tool_stream_keepalives(genparams, api_format))
+            if stream_flag and api_format in (3, 4, 6, 7, 8, 9):
+                stream_keepalive_task = asyncio.create_task(
+                    self.send_stream_keepalives(genparams, api_format, interval=15)
+                )
             elif not stream_flag and self.headers.get('X-KoboldCpp-Keepalive', '').lower() == 'true':
                 def start_keepalive():
                     # Commit headers only if the request outlasts the first
@@ -7508,11 +7554,11 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                     await monitor_task
                 except asyncio.CancelledError:
                     pass
-            if tool_keepalive_task:
-                if not tool_keepalive_task.done():
-                    tool_keepalive_task.cancel()
+            if stream_keepalive_task:
+                if not stream_keepalive_task.done():
+                    stream_keepalive_task.cancel()
                 try:
-                    await tool_keepalive_task
+                    await stream_keepalive_task
                 except (asyncio.CancelledError, OSError):
                     pass
             if json_keepalive_task:
@@ -7522,6 +7568,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                     await json_keepalive_task
                 except (asyncio.CancelledError, OSError):
                     pass
+            self._stream_write_active = False
 
     async def send_json_keepalives(self, cancel_fn, interval=50, start_fn=None):
         # Leading whitespace is valid JSON. Padding also helps small proxy buffers
@@ -7532,7 +7579,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                 if start_fn:
                     start_fn()
                     start_fn = None
-                self.wfile.write(b' ' * 2047 + b'\n')
+                self._write_http_bytes(b' ' * 2047 + b'\n')
                 self.wfile.flush()
         except OSError:
             if cancel_fn:
@@ -7587,7 +7634,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         if auth_ok is False:
             self.send_response(401)
             self.end_headers(content_type='application/json')
-            self.wfile.write(json.dumps({"detail": {
+            self._write_http_bytes(json.dumps({"detail": {
                     "error": "Unauthorized",
                     "msg": "Authentication key is missing or invalid.",
                     "type": "unauthorized",
@@ -7763,7 +7810,7 @@ Change Mode<br>
         self.send_response(200)
         self.send_header('content-length', str(len(finalhtml)))
         self.end_headers(content_type='text/html')
-        self.wfile.write(finalhtml)
+        self._write_http_bytes(finalhtml)
 
     def do_GET(self):
         global embedded_kailite, embedded_kcpp_docs, embedded_kcpp_sdui, embedded_kailite_gz, embedded_kcpp_docs_gz, embedded_kcpp_sdui_gz, embedded_lcpp_ui_gz, embedded_musicui, embedded_musicui_gz
@@ -7780,6 +7827,22 @@ Change Mode<br>
             return None
 
         clean_path = clean_path.rstrip('/')
+        if clean_path.startswith('/api/extra/context-management/'):
+            if not self.secure_endpoint():
+                return
+            try:
+                payload = context_management.get(
+                    clean_path, self.headers, parallelrequests=args.parallelrequests
+                )
+                status_code = 200
+            except Exception as exc:
+                status_code, payload = context_management.error_payload(exc)
+            response_body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            self.send_response(status_code)
+            self.send_header('content-length', str(len(response_body)))
+            self.end_headers(content_type='application/json')
+            self._write_http_bytes(response_body)
+            return
         if clean_path=="/mcp":
             self.send_response(405)
             self.send_header('allow', 'POST')
@@ -8178,7 +8241,7 @@ Change Mode<br>
         elif clean_path=="/slots":
             self.send_response(501)
             self.end_headers(content_type='application/json')
-            self.wfile.write(json.dumps({"error":{"code":501,"message":"This server does not support slots endpoint.","type":"not_supported_error"}}).encode())
+            self._write_http_bytes(json.dumps({"error":{"code":501,"message":"This server does not support slots endpoint.","type":"not_supported_error"}}).encode())
             return
 
         elif clean_path=="/api" or clean_path=="/docs":
@@ -8238,14 +8301,14 @@ Change Mode<br>
             self.send_response(404)
             self.end_headers(content_type='text/html')
             rp = f"Error: KoboldCpp HTTP Server is running, but this endpoint does not exist. Please check the URL and METHOD.<br><a href=\"/api\">[Read API documentation here]</a><br><br>Current path: {self.path}"
-            self.wfile.write(rp.encode())
+            self._write_http_bytes(rp.encode())
         else:
             self.send_response(response_code)
             self.send_header('content-length', str(len(response_body)))
             if content_encoding:
                 self.send_header('Content-Encoding', content_encoding)
             self.end_headers(content_type=content_type)
-            self.wfile.write(response_body)
+            self._write_http_bytes(response_body)
         return
 
     def do_POST(self):
@@ -8262,7 +8325,7 @@ Change Mode<br>
             if content_length > max_payload_size: #payload size limit
                 self.send_response(500)
                 self.end_headers(content_type='application/json')
-                self.wfile.write(json.dumps({"detail": {
+                self._write_http_bytes(json.dumps({"detail": {
                 "msg": f"Payload is too big. Max payload size is {max_pl}MB.",
                 "type": "bad_input",
                 }}).encode())
@@ -8282,7 +8345,7 @@ Change Mode<br>
                     if not line or chunklimit > 512 or content_length > (1024*1024*48): #48mb payload limit
                         self.send_response(500)
                         self.end_headers(content_type='application/json')
-                        self.wfile.write(json.dumps({"detail": {
+                        self._write_http_bytes(json.dumps({"detail": {
                         "msg": "Payload is too big. Max payload size is 48MB.",
                         "type": "bad_input",
                         }}).encode())
@@ -8296,7 +8359,7 @@ Change Mode<br>
             except Exception:
                 self.send_response(500)
                 self.end_headers(content_type='application/json')
-                self.wfile.write(json.dumps({"detail": {
+                self._write_http_bytes(json.dumps({"detail": {
                 "msg": "Failed to parse chunked request.",
                 "type": "bad_input",
                 }}).encode())
@@ -8307,7 +8370,7 @@ Change Mode<br>
         except RequestBodyTooLargeError:
             self.send_response(413)
             self.end_headers(content_type='application/json')
-            self.wfile.write(json.dumps({"detail": {
+            self._write_http_bytes(json.dumps({"detail": {
             "msg": f"Decompressed payload is too big. Max payload size is {max_pl}MB.",
             "type": "bad_input",
             }}).encode())
@@ -8317,7 +8380,7 @@ Change Mode<br>
             response_code = 415 if str(e).startswith("Unsupported Content-Encoding:") else 400
             self.send_response(response_code)
             self.end_headers(content_type='application/json')
-            self.wfile.write(json.dumps({"detail": {
+            self._write_http_bytes(json.dumps({"detail": {
             "msg": str(e),
             "type": "bad_input",
             }}).encode())
@@ -8325,6 +8388,42 @@ Change Mode<br>
 
         self.path = self.path.rstrip('/')
         clean_path = self.path.split("?")[0] #for cases where we do not want query params
+        if clean_path.startswith('/api/extra/context-management/'):
+            if not self.secure_endpoint():
+                return
+            try:
+                compact_route = clean_path == '/api/extra/context-management/compact'
+                if compact_route:
+                    if int(args.parallelrequests) > 1:
+                        raise RuntimeError(
+                            'Automatic context compaction is not available with continuous batching in this initial implementation'
+                        )
+                    native_compactor = make_native_compaction_generator(generate, maxctx)
+                    token_counter = lambda value: token_count_text(value, True)
+                else:
+                    native_compactor = None
+                    token_counter = None
+                payload = context_management.post(
+                    clean_path,
+                    self.headers,
+                    body,
+                    parallelrequests=args.parallelrequests,
+                    token_count=token_counter,
+                    generate=native_compactor,
+                )
+                status_code = 200
+            except Exception as exc:
+                if compact_route and int(args.parallelrequests) > 1:
+                    status_code = 501
+                    payload = {'error': str(exc), 'code': 'parallel_compaction_unsupported'}
+                else:
+                    status_code, payload = context_management.error_payload(exc)
+            response_body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            self.send_response(status_code)
+            self.send_header('content-length', str(len(response_body)))
+            self.end_headers(content_type='application/json')
+            self._write_http_bytes(response_body)
+            return
         response_body = None
         response_code = 200
         if clean_path.startswith('/sdcpp/v1/') and not self.secure_endpoint():
@@ -8767,7 +8866,7 @@ Change Mode<br>
                 self.send_response(response_code)
                 self.send_header('content-length', str(len(response_body)))
                 self.end_headers(content_type='application/json')
-                self.wfile.write(response_body)
+                self._write_http_bytes(response_body)
                 print("\nReceived Shutdown Command! Shutting down...\n")
                 time.sleep(1)
                 global exitcounter
@@ -8781,7 +8880,7 @@ Change Mode<br>
             self.send_response(response_code)
             self.send_header('content-length', str(len(response_body)))
             self.end_headers(content_type='application/json')
-            self.wfile.write(response_body)
+            self._write_http_bytes(response_body)
             return
 
         reqblocking = False
@@ -8794,7 +8893,7 @@ Change Mode<br>
             if diff < ratelimiter:
                 self.send_response(503)
                 self.end_headers(content_type='application/json')
-                self.wfile.write(json.dumps({"detail": {
+                self._write_http_bytes(json.dumps({"detail": {
                         "msg": f"You are sending requests too quickly. Please try again in {int(ratelimiter-diff)} seconds.",
                         "type": "service_unavailable",
                     }}).encode())
@@ -8812,7 +8911,7 @@ Change Mode<br>
         if not modelbusy.acquire(blocking=reqblocking):
             self.send_response(503)
             self.end_headers(content_type='application/json')
-            self.wfile.write(json.dumps({"detail": {
+            self._write_http_bytes(json.dumps({"detail": {
                     "msg": "Server is busy; please try again later.",
                     "type": "service_unavailable",
                 }}).encode())
@@ -8955,7 +9054,7 @@ Change Mode<br>
                 self.send_response(response_code)
                 self.send_header('content-length', str(len(response_body)))
                 self.end_headers(content_type='application/json')
-                self.wfile.write(response_body)
+                self._write_http_bytes(response_body)
             elif is_imggen or is_img_upscale or is_transcribe or is_tts or is_embeddings or is_music_codes or is_music_audio or api_format > 0:
                 if not is_sdcpp_imggen and not self.secure_endpoint():
                     return
@@ -8966,7 +9065,7 @@ Change Mode<br>
                 if api_format == 5 and not has_vision_support and not (autoswapmode and mmprojName is not None):
                     self.send_response(503)
                     self.end_headers(content_type='application/json')
-                    self.wfile.write(json.dumps({"detail": {
+                    self._write_http_bytes(json.dumps({"detail": {
                             "msg": "No Vision model loaded",
                             "type": "service_unavailable",
                         }}).encode())
@@ -8990,7 +9089,7 @@ Change Mode<br>
                         utfprint("Body Err: " + str(body))
                         self.send_response(500)
                         self.end_headers(content_type='application/json')
-                        self.wfile.write(json.dumps({"detail": {
+                        self._write_http_bytes(json.dumps({"detail": {
                         "msg": "Error parsing input.",
                         "type": "bad_input",
                         }}).encode())
@@ -9035,6 +9134,43 @@ Change Mode<br>
                 # transform genparams (only used for text gen) first
                 genparams = transform_genparams(genparams, api_format, use_jinja)
 
+                if api_format > 0:
+                    effective_context = tryparseint(
+                        genparams.get('max_context_length', maxctx), maxctx
+                    )
+                    if maxctx > 0:
+                        effective_context = min(effective_context, maxctx)
+                    decision = context_management.preflight(
+                        self.headers, genparams, effective_context, token_count_text,
+                        parallelrequests=args.parallelrequests,
+                    )
+                    if not decision.get('allowed', True):
+                        reason = decision.get('reason', 'context_maintenance_required')
+                        if reason == 'context_usage_unavailable':
+                            status_code = 503
+                            error_code = 'context_usage_unavailable'
+                        elif reason == 'parallel_compaction_unsupported':
+                            status_code = 501
+                            error_code = 'parallel_compaction_unsupported'
+                        else:
+                            status_code = 409
+                            error_code = 'context_maintenance_required'
+                        error_body = json.dumps({
+                            'error': reason,
+                            'code': error_code,
+                            'context_status': decision.get('status'),
+                        }, ensure_ascii=False).encode('utf-8')
+                        self.send_response(status_code)
+                        self.send_header('content-length', str(len(error_body)))
+                        self.end_headers(content_type='application/json')
+                        self._write_http_bytes(error_body)
+                        return
+                    max_allowed = decision.get('max_completion_tokens')
+                    if isinstance(max_allowed, int) and max_allowed > 0:
+                        requested_max = tryparseint(
+                            genparams.get('max_length', args.defaultgenamt), args.defaultgenamt
+                        )
+                        genparams['max_length'] = min(requested_max, max_allowed)
                 if args.debugmode >= 1:
                     printablegenparams = truncate_long_json(genparams,trunc_len)
                     utfprint("\nAdapted Input: " + json.dumps(printablegenparams),1)
@@ -9075,7 +9211,7 @@ Change Mode<br>
                         if api_format in (3, 4) and gendat and gendat.get('error'):
                             genresp = json.dumps(gendat).encode()
                             if genparams.get('_sse_stream_started', False):
-                                self.wfile.write(b'data: ' + genresp + b'\n\ndata: [DONE]\n\n')
+                                self._write_http_bytes(b'data: ' + genresp + b'\n\ndata: [DONE]\n\n')
                                 self.wfile.flush()
                                 self.close_connection = True
                             else:
@@ -9085,7 +9221,7 @@ Change Mode<br>
                                     self.send_response(500)
                                     self.send_header('content-length', str(len(genresp)))
                                     self.end_headers(content_type='application/json')
-                                self.wfile.write(genresp)
+                                self._write_http_bytes(genresp)
                             return
                         # Headers are already sent when streaming
                         if not sse_stream_flag:
@@ -9094,7 +9230,7 @@ Change Mode<br>
                                 self.send_response(200)
                                 self.send_header('content-length', str(len(genresp)))
                                 self.end_headers(content_type='application/json')
-                            self.wfile.write(genresp)
+                            self._write_http_bytes(genresp)
                         elif api_format == 8 and genparams.get('using_openai_tools', False):
                             if genparams.get('_sse_stream_finished', False):
                                 return
@@ -9138,11 +9274,11 @@ Change Mode<br>
                                     if toolsdata_res:
                                         chunk_msg["tool_calls"] = toolsdata_res
                                     chunk = {"model":modelNameToReturn,"created_at":created_at,"message":chunk_msg,"done":False}
-                                    self.wfile.write(f'{json.dumps(chunk)}\n'.encode())
+                                    self._write_http_bytes(f'{json.dumps(chunk)}\n'.encode())
                                     self.wfile.flush()
                                 final_msg = {"role":"assistant","content":""}
                                 final_chunk = {"model":modelNameToReturn,"created_at":created_at,"message":final_msg,"done":True,"done_reason":gendat.get("done_reason", currfinishreason),"total_duration":gendat.get("total_duration", 1),"load_duration":gendat.get("load_duration", 1),"prompt_eval_count":gendat.get("prompt_eval_count", handle.get_last_input_count()),"prompt_eval_duration":gendat.get("prompt_eval_duration", 1),"eval_count":gendat.get("eval_count", handle.get_last_token_count()),"eval_duration":gendat.get("eval_duration", 1)}
-                                self.wfile.write(f'{json.dumps(final_chunk)}\n'.encode())
+                                self._write_http_bytes(f'{json.dumps(final_chunk)}\n'.encode())
                                 self.wfile.flush()
 
                             elif api_format == 9: # Anthropic fake-stream for tool calls
@@ -9150,9 +9286,9 @@ Change Mode<br>
                                 message_started, block_index, block_open = genparams.get('_anthropic_stream_state', (False, 0, False))
                                 if not message_started:
                                     start_msg = {"type": "message", "id": f"msg_A{req_id_suffix}", "role": "assistant", "model": modelNameToReturn, "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": gendat['usage']['input_tokens'], "output_tokens": 0}}
-                                    self.wfile.write(f'event: message_start\ndata: {json.dumps({"type":"message_start","message":start_msg})}\n\n'.encode())
+                                    self._write_http_bytes(f'event: message_start\ndata: {json.dumps({"type":"message_start","message":start_msg})}\n\n'.encode())
                                 if block_open:
-                                    self.wfile.write(f'event: content_block_stop\ndata: {json.dumps({"type":"content_block_stop","index":block_index})}\n\n'.encode())
+                                    self._write_http_bytes(f'event: content_block_stop\ndata: {json.dumps({"type":"content_block_stop","index":block_index})}\n\n'.encode())
                                     block_index += 1
 
                                 # optional leading text (content that arrived before the tool tag)
@@ -9174,21 +9310,21 @@ Change Mode<br>
                                         tc_name = func.get("name", "")
                                         # Start block with EMPTY input — the actual args come in the delta
                                         tc_block = {"type": "tool_use", "id": tc_id, "name": tc_name, "input": {}}
-                                        self.wfile.write(f'event: content_block_start\ndata: {json.dumps({"type":"content_block_start","index":block_index,"content_block":tc_block})}\n\n'.encode())
+                                        self._write_http_bytes(f'event: content_block_start\ndata: {json.dumps({"type":"content_block_start","index":block_index,"content_block":tc_block})}\n\n'.encode())
                                         # Deliver the args as a single input_json_delta
-                                        self.wfile.write(f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":block_index,"delta":{"type":"input_json_delta","partial_json":json.dumps(raw_args)}})}\n\n'.encode())
-                                        self.wfile.write(f'event: content_block_stop\ndata: {json.dumps({"type":"content_block_stop","index":block_index})}\n\n'.encode())
+                                        self._write_http_bytes(f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":block_index,"delta":{"type":"input_json_delta","partial_json":json.dumps(raw_args)}})}\n\n'.encode())
+                                        self._write_http_bytes(f'event: content_block_stop\ndata: {json.dumps({"type":"content_block_stop","index":block_index})}\n\n'.encode())
                                         block_index += 1
                                 else:
                                     if content_text: # no tool call found, just send contents
-                                        self.wfile.write(f'event: content_block_start\ndata: {json.dumps({"type":"content_block_start","index":block_index,"content_block":{"type":"text","text":""}})}\n\n'.encode())
-                                        self.wfile.write(f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":block_index,"delta":{"type":"text_delta","text":content_text}})}\n\n'.encode())
-                                        self.wfile.write(f'event: content_block_stop\ndata: {json.dumps({"type":"content_block_stop","index":block_index})}\n\n'.encode())
+                                        self._write_http_bytes(f'event: content_block_start\ndata: {json.dumps({"type":"content_block_start","index":block_index,"content_block":{"type":"text","text":""}})}\n\n'.encode())
+                                        self._write_http_bytes(f'event: content_block_delta\ndata: {json.dumps({"type":"content_block_delta","index":block_index,"delta":{"type":"text_delta","text":content_text}})}\n\n'.encode())
+                                        self._write_http_bytes(f'event: content_block_stop\ndata: {json.dumps({"type":"content_block_stop","index":block_index})}\n\n'.encode())
                                         block_index += 1
 
                                 stop_reason = "tool_use" if toolsdata_res else ("end_turn" if currfinishreason == "stop" else "max_tokens")
-                                self.wfile.write(f'event: message_delta\ndata: {json.dumps({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":None},"usage":gendat["usage"]})}\n\n'.encode())
-                                self.wfile.write(f'event: message_stop\ndata: {json.dumps({"type":"message_stop"})}\n\n'.encode())
+                                self._write_http_bytes(f'event: message_delta\ndata: {json.dumps({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":None},"usage":gendat["usage"]})}\n\n'.encode())
+                                self._write_http_bytes(f'event: message_stop\ndata: {json.dumps({"type":"message_stop"})}\n\n'.encode())
                                 self.wfile.flush()
 
                             # OpenAI fake-stream path (format 4)
@@ -9203,7 +9339,7 @@ Change Mode<br>
                                         "model": modelNameToReturn,
                                         "choices": [{"index": 0, "finish_reason": None, "delta": {"role": "assistant"}}]
                                     })
-                                    self.wfile.write(f"data: {chunk_role}\n\n".encode())
+                                    self._write_http_bytes(f"data: {chunk_role}\n\n".encode())
                                     self.wfile.flush()
 
                                 # if no valid tool splitter, we have to do 100% synchronous
@@ -9237,7 +9373,7 @@ Change Mode<br>
                                             "model": modelNameToReturn,
                                             "choices": [{"index": 0, "finish_reason": None, "delta": {"reasoning_content": temp_reasoning}}]
                                         })
-                                        self.wfile.write(f"data: {chunk_content}\n\n".encode())
+                                        self._write_http_bytes(f"data: {chunk_content}\n\n".encode())
                                         self.wfile.flush()
                                     if temp_content:
                                         chunk_content = json.dumps({
@@ -9247,7 +9383,7 @@ Change Mode<br>
                                             "model": modelNameToReturn,
                                             "choices": [{"index": 0, "finish_reason": None, "delta": {"content": temp_content}}]
                                         })
-                                        self.wfile.write(f"data: {chunk_content}\n\n".encode())
+                                        self._write_http_bytes(f"data: {chunk_content}\n\n".encode())
                                         self.wfile.flush()
 
                                 # Send tool calls incrementally in OpenAI format
@@ -9269,7 +9405,7 @@ Change Mode<br>
                                             "model": modelNameToReturn,
                                             "choices": [{"index": 0, "finish_reason": None, "delta": {"tool_calls": [tc_meta]}}]
                                         })
-                                        self.wfile.write(f"data: {chunk_meta}\n\n".encode())
+                                        self._write_http_bytes(f"data: {chunk_meta}\n\n".encode())
                                         self.wfile.flush()
 
                                         args_str = tool_call.get("function", {}).get("arguments", "{}")
@@ -9286,7 +9422,7 @@ Change Mode<br>
                                             "model": modelNameToReturn,
                                             "choices": [{"index": 0, "finish_reason": None, "delta": {"tool_calls": [tc_args]}}]
                                         })
-                                        self.wfile.write(f"data: {chunk_args}\n\n".encode())
+                                        self._write_http_bytes(f"data: {chunk_args}\n\n".encode())
                                         self.wfile.flush()
                                 else:
                                     # Send remaining buffered content if no tool calls were made
@@ -9298,7 +9434,7 @@ Change Mode<br>
                                             "model": modelNameToReturn,
                                             "choices": [{"index": 0, "finish_reason": None, "delta": {"reasoning_content": reasoning_text}}]
                                         })
-                                        self.wfile.write(f"data: {chunk_content}\n\n".encode())
+                                        self._write_http_bytes(f"data: {chunk_content}\n\n".encode())
                                         self.wfile.flush()
                                     if content_text:
                                         chunk_content = json.dumps({
@@ -9308,7 +9444,7 @@ Change Mode<br>
                                             "model": modelNameToReturn,
                                             "choices": [{"index": 0, "finish_reason": None, "delta": {"content": content_text}}]
                                         })
-                                        self.wfile.write(f"data: {chunk_content}\n\n".encode())
+                                        self._write_http_bytes(f"data: {chunk_content}\n\n".encode())
                                         self.wfile.flush()
 
                                 # Final chunk
@@ -9319,7 +9455,7 @@ Change Mode<br>
                                     "model": modelNameToReturn,
                                     "choices": [{"index": 0, "finish_reason": gendat['choices'][0]['finish_reason'], "delta": {}}]
                                 })
-                                self.wfile.write(f"data: {chunk_final}\n\n".encode())
+                                self._write_http_bytes(f"data: {chunk_final}\n\n".encode())
                                 strop = genparams.get("stream_options", None)
                                 if strop and strop.get("include_usage", False):
                                     chunk_usage = json.dumps({
@@ -9330,8 +9466,8 @@ Change Mode<br>
                                         "choices": [],
                                         "usage": gendat["usage"]
                                     })
-                                    self.wfile.write(f"data: {chunk_usage}\n\n".encode())
-                                self.wfile.write("data: [DONE]\n\n".encode())
+                                    self._write_http_bytes(f"data: {chunk_usage}\n\n".encode())
+                                self._write_http_bytes("data: [DONE]\n\n".encode())
                                 self.wfile.flush()
                             self.close_connection = True
                     except Exception as ex:
@@ -9349,7 +9485,7 @@ Change Mode<br>
                         self.send_response(200)
                         self.send_header('content-length', str(len(genresp)))
                         self.end_headers(content_type='application/json')
-                        self.wfile.write(genresp)
+                        self._write_http_bytes(genresp)
                     except Exception as ex:
                         utfprint(ex,1)
                         print("Upscale Image: The response could not be sent, maybe connection was terminated?")
@@ -9478,7 +9614,7 @@ Change Mode<br>
                             self.send_header('content-length', str(len(genresp)))
                             self.end_headers(content_type='application/json')
                         final_write_started = True
-                        self.wfile.write(genresp)
+                        self._write_http_bytes(genresp)
                     except Exception as ex:
                         with image_recovery_lock:
                             if currgenimgkey == recovery_genkey:
@@ -9495,7 +9631,7 @@ Change Mode<br>
                         if keepalive_started and not final_write_started:
                             # Headers are already committed; finish with a JSON error.
                             try:
-                                self.wfile.write(json.dumps({"detail": {"msg": "Image generation failed.", "type": "generation_error"}}).encode())
+                                self._write_http_bytes(json.dumps({"detail": {"msg": "Image generation failed.", "type": "generation_error"}}).encode())
                             except OSError:
                                 pass
                         utfprint(ex,1)
@@ -9518,7 +9654,7 @@ Change Mode<br>
                                 self.send_response(400)
                                 self.send_header('content-length', str(len(genresp)))
                                 self.end_headers(content_type='application/json')
-                                self.wfile.write(genresp)
+                                self._write_http_bytes(genresp)
                                 return
                             if fullwhispermodelpath == "":
                                 genresp = json.dumps({"detail": {
@@ -9528,7 +9664,7 @@ Change Mode<br>
                                 self.send_response(503)
                                 self.send_header('content-length', str(len(genresp)))
                                 self.end_headers(content_type='application/json')
-                                self.wfile.write(genresp)
+                                self._write_http_bytes(genresp)
                                 return
                             genparams["audio_data"] = voice_audio
                         wants_timestamps = transcription_requests_timestamps(genparams)
@@ -9540,7 +9676,7 @@ Change Mode<br>
                             self.send_response(400)
                             self.send_header('content-length', str(len(genresp)))
                             self.end_headers(content_type='application/json')
-                            self.wfile.write(genresp)
+                            self._write_http_bytes(genresp)
                             return
                         transcription_result = None
                         if genparams.get("audio_data","") and fullwhispermodelpath=="" and has_audio_support: #if we have no whisper model but an audio-capable projector, use that instead
@@ -9572,7 +9708,7 @@ Change Mode<br>
                             self.send_response(400)
                             self.send_header('content-length', str(len(genresp)))
                             self.end_headers(content_type='application/json')
-                            self.wfile.write(genresp)
+                            self._write_http_bytes(genresp)
                             return
                         if transcription_result.get("status") != 1:
                             error_message = transcription_result.get("error", "Audio transcription failed.")
@@ -9583,7 +9719,7 @@ Change Mode<br>
                             self.send_response(500)
                             self.send_header('content-length', str(len(genresp)))
                             self.end_headers(content_type='application/json')
-                            self.wfile.write(genresp)
+                            self._write_http_bytes(genresp)
                             return
                         transcribe_response = {"text":gendat}
                         if wants_timestamps:
@@ -9594,7 +9730,7 @@ Change Mode<br>
                         self.send_response(200)
                         self.send_header('content-length', str(len(genresp)))
                         self.end_headers(content_type='application/json')
-                        self.wfile.write(genresp)
+                        self._write_http_bytes(genresp)
                     except Exception as ex:
                         utfprint(ex,1)
                         print("Transcribe: The response could not be sent, maybe connection was terminated?")
@@ -9611,7 +9747,7 @@ Change Mode<br>
                         self.send_header('content-length', str(len(audio_data)))  # Set content length
                         self.send_header('Content-Disposition', f'attachment; filename="output.{audio_ext}"')
                         self.end_headers(content_type=audio_content_type)
-                        self.wfile.write(audio_data) # Write the binary audio data to the response
+                        self._write_http_bytes(audio_data) # Write the binary audio data to the response
                     except Exception as ex:
                         utfprint(ex,1)
                         print("TTS: The response could not be sent, maybe connection was terminated?")
@@ -9640,7 +9776,7 @@ Change Mode<br>
                         self.send_response(200)
                         self.send_header('content-length', str(len(genresp)))
                         self.end_headers(content_type='application/json')
-                        self.wfile.write(genresp)
+                        self._write_http_bytes(genresp)
                     except Exception as ex:
                         utfprint(ex,1)
                         print("Create Embeddings: The response could not be sent, maybe connection was terminated?")
@@ -9655,7 +9791,7 @@ Change Mode<br>
                         self.send_response(200)
                         self.send_header('content-length', str(len(genresp)))
                         self.end_headers(content_type='application/json')
-                        self.wfile.write(genresp)
+                        self._write_http_bytes(genresp)
                     except Exception as ex:
                         utfprint(ex,1)
                         print("Music Gen Codes: The response could not be sent, maybe connection was terminated?")
@@ -9672,7 +9808,7 @@ Change Mode<br>
                         self.send_header('content-length', str(len(audio_data)))  # Set content length
                         self.send_header('Content-Disposition', f'attachment; filename="output.{audio_ext}"')
                         self.end_headers(content_type=audio_content_type)
-                        self.wfile.write(audio_data) # Write the binary audio data to the response
+                        self._write_http_bytes(audio_data) # Write the binary audio data to the response
                     except Exception as ex:
                         utfprint(ex,1)
                         print("Music Gen Audio: The response could not be sent, maybe connection was terminated?")
@@ -9715,7 +9851,7 @@ Change Mode<br>
         else:
             self.send_header('access-control-allow-origin', '*')
         self.send_header('access-control-allow-methods', '*')
-        self.send_header('access-control-allow-headers', '*, Accept, Content-Type, Content-Length, Content-Encoding, Cache-Control, Accept-Encoding, X-CSRF-Token, Client-Agent, X-Fields, Content-Type, Authorization, X-Requested-With, X-HTTP-Method-Override, apikey, genkey')
+        self.send_header('access-control-allow-headers', '*, Accept, Content-Type, Content-Length, Content-Encoding, Cache-Control, Accept-Encoding, X-CSRF-Token, Client-Agent, X-Fields, Content-Type, Authorization, X-Requested-With, X-HTTP-Method-Override, apikey, genkey, X-KoboldCpp-Stream-Write-Retries')
         self.send_header('access-control-allow-private-network', 'true')
         self.send_header("cache-control", "no-store")
         if content_type is not None:
