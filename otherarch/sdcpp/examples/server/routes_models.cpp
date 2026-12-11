@@ -81,7 +81,10 @@ void register_model_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
         std::lock_guard<std::mutex> lock(models.catalog_mutex);
         json items = json::array();
         for (const auto& entry : models.files) {
-            items.push_back({{"id", entry.first}, {"name", entry.second.name}, {"category", entry.second.category}, {"root", entry.second.root.id}, {"relative_path", entry.second.relative_path}});
+            const auto& root = entry.second.root;
+            const auto path  = root.script_path.empty() || root.script_path == "." ? entry.second.relative_path
+                                                                                   : root.script_path + "/" + entry.second.relative_path;
+            items.push_back({{"id", entry.first}, {"name", entry.second.name}, {"category", entry.second.category}, {"root", root.id}, {"relative_path", entry.second.relative_path}, {"path", path}});
         }
         res.set_content(json({{"files", items}, {"errors", models.catalog_errors}}).dump(), "application/json");
     });

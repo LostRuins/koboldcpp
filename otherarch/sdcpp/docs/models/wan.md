@@ -91,10 +91,10 @@ CLI and C API generation through dgl.
 | --- | --- |
 | [VACE 1.3B: text to video](../../dgl-templates/wan/wan2-1-vace-1-3b-txt2video.dgl) | Generate without control frames. |
 | [VACE 1.3B: reference to video](../../dgl-templates/wan/wan2-1-vace-1-3b-ref2video.dgl) | Condition a reference image. |
-| [VACE 1.3B: video to video](../../dgl-templates/wan/wan2-1-vace-1-3b-video2video.dgl) | Condition control frames. |
+| [VACE 1.3B: video to video](../../dgl-templates/wan/wan2-1-vace-1-3b-video2video.dgl) | Condition on a control video. |
 | [VACE 14B: text to video](../../dgl-templates/wan/wan2-1-vace-14b-txt2video.dgl) | Generate without control frames. |
 | [VACE 14B: reference to video](../../dgl-templates/wan/wan2-1-vace-14b-ref2video.dgl) | Condition a reference image. |
-| [VACE 14B: video to video](../../dgl-templates/wan/wan2-1-vace-14b-video2video.dgl) | Condition control frames. |
+| [VACE 14B: video to video](../../dgl-templates/wan/wan2-1-vace-14b-video2video.dgl) | Condition on a control video. |
 | [VACE Fun A14B: reference to video](../../dgl-templates/wan/wan2-2-vace-fun-a14b-ref2video.dgl) | Use Wan 2.2 VACE experts. |
 
 #### Run a script
