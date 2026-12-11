@@ -12061,14 +12061,13 @@ def show_gui():
                         gpu_choice_var.set(str(g))
                         break
         elif "usevulkan" in mydict and mydict['usevulkan'] is not None:
-            if "failsafe" in mydict and mydict["failsafe"]:
-                if vulkan_failsafe_option is not None:
-                    runopts_var.set(vulkan_failsafe_option)
-                    gpu_choice_var.set("All")
-                    for opt in range(0,4):
-                        if opt in mydict["usevulkan"]:
-                            gpu_choice_var.set(str(opt))
-                            break
+            if "failsafe" in mydict and mydict["failsafe"] and vulkan_failsafe_option is not None:
+                runopts_var.set(vulkan_failsafe_option)
+                gpu_choice_var.set("All")
+                for opt in range(0,4):
+                    if opt in mydict["usevulkan"]:
+                        gpu_choice_var.set(str(opt))
+                        break
             elif "noavx2" in mydict and mydict["noavx2"]:
                 if vulkan_noavx2_option is not None:
                     runopts_var.set(vulkan_noavx2_option)
