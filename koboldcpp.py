@@ -73,6 +73,7 @@ default_autoswap_threshold = 256
 overridekv_max = 16
 default_autofit_padding = 1024
 lora_filenames_max = 10
+image_prompt_max = 3000 #for now, limit sd image gen prompts to 3000 bytes
 queue_concurrent_limit = 10
 swa_padding_default = 0
 default_reqtimeout = 600 # 10 min default
@@ -3358,7 +3359,10 @@ def sd_build_gen_payload(genparams):
     negative_prompt = genparams.get("negative_prompt", "")
     def build_prompt(prompt, forced):
         # truncate before the forced prompt to ensure it can't be "pushed away" by long inputs
-        prompt = prompt.encode('utf-8')[:3000].decode("UTF-8", errors='ignore') #for now, limit sd image gen prompts to 3000 chars
+        prompt = prompt.encode('utf-8')[:image_prompt_max].decode("UTF-8", errors='ignore')
+        forced = forced.strip()
+        if not forced:
+            return prompt
         return ", ".join([prompt, forced])
     prompt = build_prompt(prompt, forced_posprompt)
     negative_prompt = build_prompt(negative_prompt, forced_negprompt)
