@@ -3463,7 +3463,6 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     scheduler_t scheduler = str_to_scheduler(gp.scheduler.c_str());
 
     gp.cfg_scale = sd_field_value_or(gp.cfg_scale, 7.0f);
-    gp.sample_steps = sd_field_value_or(gp.sample_steps, 20);
 
     if (!gp.remove_limits && info.is_flux1)
     {
@@ -3484,7 +3483,10 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
 
     if(info.is_sdxs)
     {
-        if(gp.cfg_scale != 1.0f || gp.sample_steps > 1)
+        if (!sd_field_is_set(gp.sample_steps)) {
+            gp.sample_steps = 1;
+        }
+        if(gp.cfg_scale != 1.0f || sd_field_value_or(gp.sample_steps, 2) > 1)
         {
             debugprintf("SDXS: clamping steps and cfg to 1\n");
             gp.cfg_scale = 1.0f;
@@ -3506,8 +3508,10 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
             debugprintf("Ignoring single-element custom sigmad list: it needs at least two elements\n");
             gp.custom_sigmas.clear();
         } else {
-            if (gp.sample_steps != len) {
-                debugprintf("Setting step count to custom sigmas length - 1\n");
+            if (sd_field_value_or(gp.sample_steps, 0) != len) {
+                if (sd_field_is_set(gp.sample_steps)) {
+                    debugprintf("Setting step count to custom sigmas length - 1\n");
+                }
                 gp.sample_steps = len;
             }
             if (scheduler != scheduler_t::SCHEDULER_COUNT) {
@@ -3889,6 +3893,8 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         std::random_device entropy;
         gp.seed = int64_t(entropy() & ((1 << 30) - 1));
     }
+
+    gp.sample_steps = sd_field_value_or(gp.sample_steps, 20);
 
     // normalize and settle sampler and scheduler, that could have been changed above
     gp.sample_method = sample_method != sample_method_t::SAMPLE_METHOD_COUNT
