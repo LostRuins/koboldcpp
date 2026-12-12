@@ -281,6 +281,7 @@ to `auto`:
 | `sage` | CUDA [SageAttention](sage_attention.md) in the diffusion model. |
 | `int8` (alias `i8`) | CUDA [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
 | `sol` | CUDA Sol-Attn for compatible diffusion attention layers, with flash attention fallback. |
+| `spark` | CUDA [Spark-Attn](performance.md#spark-attn) for long video sequences. |
 | `off` | Ordinary attention. |
 
 The option accepts module assignments with the same module aliases as
@@ -296,7 +297,7 @@ Supported modules are `diffusion`, `te`, `clip_vision`, `vae`, `controlnet`, and
 `audio_encoder`. Modules without an assignment use the default (`auto` if no
 default is supplied). A bare value or `all=`, `default=`, or `*=` sets the default;
 module-specific settings take precedence regardless of their position, and the
-last setting for the same module or default wins. `sage`, `int8`, and `sol` are
+last setting for the same module or default wins. `sage`, `int8`, `sol`, and `spark` are
 diffusion-only settings. A bare default applies to the diffusion model,
 including the high-noise model, and other modules use `auto`. Assignments such
 as `te=sol` are rejected. Layers that `sage` or `int8` cannot handle use flash

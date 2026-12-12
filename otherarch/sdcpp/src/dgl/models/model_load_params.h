@@ -12,14 +12,15 @@ namespace sd::dgl::models {
                               On,
                               Off };
 
-    // Sage, Int8, and Sol apply to diffusion models and use flash attention for unsupported
+    // Sage, Int8, Sol, and Spark apply to diffusion models and use flash attention for unsupported
     // layers; other components use ModelLoadParams::fallback_attn_type.
     enum class AttnType { Auto,
                           Flash,
                           Sage,
                           Int8,
                           Off,
-                          Sol };
+                          Sol,
+                          Spark };
 
     struct ModelLoadParams {
         std::string path;
