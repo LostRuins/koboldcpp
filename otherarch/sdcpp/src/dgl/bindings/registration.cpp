@@ -59,8 +59,8 @@ namespace sd::dgl {
         auto argument     = optional("attn_type", Kind::String, "auto");
         argument.validate = [](const Value& value) {
             const auto type = trim(value.scalar.get_ref<const std::string&>());
-            if (type != "auto" && type != "flash" && type != "sage" && type != "int8" && type != "i8" && type != "sol" && type != "off")
-                throw std::runtime_error("attn_type expects auto, flash, sage, int8 (i8), sol, or off");
+            if (type != "auto" && type != "flash" && type != "sage" && type != "int8" && type != "i8" && type != "sol" && type != "spark" && type != "off")
+                throw std::runtime_error("attn_type expects auto, flash, sage, int8 (i8), sol, spark, or off");
         };
         return argument;
     }

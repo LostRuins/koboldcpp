@@ -215,7 +215,7 @@ CLI examples use the [shared path and shell conventions](README.md#example-conve
   --vae ..\models\vae\minimax_h3_video_vae_fp16.safetensors `
   --audio-vae ..\models\vae\minimax_h3_audio_vae_fp32.safetensors `
   --llm ..\models\text_encoders\qwen3vl_32b_minimax_h3-Q4_K_M.gguf `
-  -p "A cute American Shorthair silver tabby kitten surfs on a tropical ocean wave, riding a white surfboard with the clear text 'sd.cpp' on it. Cinematic tracking shot, realistic water, bright sunlight, smooth motion, and consistent character appearance. Add upbeat tropical surf-rock background music with cheerful drums and guitar, synchronized with the kitten`鈥檚 energetic surfing." `
+  -p "A cute American Shorthair silver tabby kitten surfs on a tropical ocean wave, riding a white surfboard with the clear text 'sd.cpp' on it. Cinematic tracking shot, realistic water, bright sunlight, smooth motion, and consistent character appearance. Add upbeat tropical surf-rock background music with cheerful drums and guitar, synchronized with the kitten's energetic surfing." `
   --cfg-scale 1.0 `
   -W 864 `
   -H 480 `
@@ -235,7 +235,7 @@ CLI examples use the [shared path and shell conventions](README.md#example-conve
   --vae ../models/vae/minimax_h3_video_vae_fp16.safetensors \
   --audio-vae ../models/vae/minimax_h3_audio_vae_fp32.safetensors \
   --llm ../models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
-  -p "A cute American Shorthair silver tabby kitten surfs on a tropical ocean wave, riding a white surfboard with the clear text 'sd.cpp' on it. Cinematic tracking shot, realistic water, bright sunlight, smooth motion, and consistent character appearance. Add upbeat tropical surf-rock background music with cheerful drums and guitar, synchronized with the kitten鈥檚 energetic surfing." \
+  -p "A cute American Shorthair silver tabby kitten surfs on a tropical ocean wave, riding a white surfboard with the clear text 'sd.cpp' on it. Cinematic tracking shot, realistic water, bright sunlight, smooth motion, and consistent character appearance. Add upbeat tropical surf-rock background music with cheerful drums and guitar, synchronized with the kitten's energetic surfing." \
   --cfg-scale 1.0 \
   -W 864 \
   -H 480 \
@@ -313,7 +313,7 @@ video soundtracks, and standalone audio references:
   --vae ..\models\vae\minimax_h3_video_vae_fp16.safetensors `
   --audio-vae ..\models\vae\minimax_h3_audio_vae_fp32.safetensors `
   --llm ..\models\text_encoders\qwen3vl_32b_minimax_h3-Q4_K_M.gguf `
-  -p "Use the cat from <Picture 1> as the main character. Keep the cat`鈥檚 appearance, fur color, facial features, and identity consistent with the reference image. Create a 2-second cinematic video: start with an extreme close-up shot of the cat`鈥檚 face, focusing on its cute expression and detailed fur texture. The camera slowly rotates around the cat`鈥檚 head, creating a dynamic reveal. Then smoothly pull back and zoom out to reveal the full scene: the cat is standing confidently on a surfboard, riding ocean waves. Water splashes around the board, sea breeze gently moves the cat`鈥檚 fur, and the cat maintains a cute and fearless expression while surfing. Smooth camera movement, cinematic orbit shot, seamless zoom-out transition, low-angle wide shot, realistic ocean environment, golden sunlight, dynamic waves, high-quality realistic style, natural motion, no distortion, keep the cat`鈥檚 identity unchanged." `
+  -p "Use the cat from <Picture 1> as the main character. Keep the cat's appearance, fur color, facial features, and identity consistent with the reference image. Create a 2-second cinematic video: start with an extreme close-up shot of the cat's face, focusing on its cute expression and detailed fur texture. The camera slowly rotates around the cat's head, creating a dynamic reveal. Then smoothly pull back and zoom out to reveal the full scene: the cat is standing confidently on a surfboard, riding ocean waves. Water splashes around the board, sea breeze gently moves the cat's fur, and the cat maintains a cute and fearless expression while surfing. Smooth camera movement, cinematic orbit shot, seamless zoom-out transition, low-angle wide shot, realistic ocean environment, golden sunlight, dynamic waves, high-quality realistic style, natural motion, no distortion, keep the cat's identity unchanged." `
   -r ..\inputs\ernie_image\turbo_example.png `
   --cfg-scale 1.0 `
   -W 864 `
@@ -334,7 +334,7 @@ video soundtracks, and standalone audio references:
   --vae ../models/vae/minimax_h3_video_vae_fp16.safetensors \
   --audio-vae ../models/vae/minimax_h3_audio_vae_fp32.safetensors \
   --llm ../models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
-  -p "Use the cat from <Picture 1> as the main character. Keep the cat鈥檚 appearance, fur color, facial features, and identity consistent with the reference image. Create a 2-second cinematic video: start with an extreme close-up shot of the cat鈥檚 face, focusing on its cute expression and detailed fur texture. The camera slowly rotates around the cat鈥檚 head, creating a dynamic reveal. Then smoothly pull back and zoom out to reveal the full scene: the cat is standing confidently on a surfboard, riding ocean waves. Water splashes around the board, sea breeze gently moves the cat鈥檚 fur, and the cat maintains a cute and fearless expression while surfing. Smooth camera movement, cinematic orbit shot, seamless zoom-out transition, low-angle wide shot, realistic ocean environment, golden sunlight, dynamic waves, high-quality realistic style, natural motion, no distortion, keep the cat鈥檚 identity unchanged." \
+  -p "Use the cat from <Picture 1> as the main character. Keep the cat's appearance, fur color, facial features, and identity consistent with the reference image. Create a 2-second cinematic video: start with an extreme close-up shot of the cat's face, focusing on its cute expression and detailed fur texture. The camera slowly rotates around the cat's head, creating a dynamic reveal. Then smoothly pull back and zoom out to reveal the full scene: the cat is standing confidently on a surfboard, riding ocean waves. Water splashes around the board, sea breeze gently moves the cat's fur, and the cat maintains a cute and fearless expression while surfing. Smooth camera movement, cinematic orbit shot, seamless zoom-out transition, low-angle wide shot, realistic ocean environment, golden sunlight, dynamic waves, high-quality realistic style, natural motion, no distortion, keep the cat's identity unchanged." \
   -r ../inputs/ernie_image/turbo_example.png \
   --cfg-scale 1.0 \
   -W 864 \
