@@ -30,10 +30,19 @@ class KoboldCppContextManagement:
         *,
         model_lock: Any = None,
         job_manager: Optional[ContextManagementJobs] = None,
+        context_vault_tools_provider: Optional[Callable[[], Any]] = None,
+        context_vault_tool_call: Optional[Callable[[str, dict[str, Any]], Any]] = None,
     ):
         self.runtime = runtime or ContextManagementRuntime()
         self.model_lock = model_lock
         self.jobs = job_manager or ContextManagementJobs()
+        self.context_vault = None
+        if context_vault_tools_provider is not None and context_vault_tool_call is not None:
+            from contextvault_integration import ContextVaultIntegration
+            self.context_vault = ContextVaultIntegration(
+                context_vault_tools_provider,
+                context_vault_tool_call,
+            )
 
     @staticmethod
     def session_id(headers: Mapping[str, Any]) -> Optional[str]:
@@ -123,6 +132,29 @@ class KoboldCppContextManagement:
             generate_accepts_attempt = False
 
         def runner(cancel_event: threading.Event, report: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+            # Lite has already verified its local full-session archive before it
+            # submits this job. Export that snapshot to ContextVault before model
+            # compaction; ingestion does not need the model/GPU lock.
+            archive_result: dict[str, Any] = {"status": "not_configured"}
+            if self.context_vault is not None:
+                if cancel_event.is_set():
+                    raise JobCancelled("Compaction cancelled before ContextVault archive ingestion")
+                report({"phase": "contextvault_archive", "completed_model_calls": 0})
+                archive_result = self.context_vault.archive_snapshot(
+                    body.get("snapshot"),
+                    session_id,
+                    str(body.get("ticket", "")),
+                    project_id=body.get("context_vault_project_id"),
+                )
+                if archive_result.get("status") != "verified" and self.context_vault.require_archive:
+                    raise JobError(
+                        "ContextVault source archive was not verified: " + str(archive_result),
+                        "contextvault_archive_failed",
+                        503,
+                    )
+                phase = "contextvault_archive_verified" if archive_result.get("status") == "verified" else "contextvault_archive_deferred"
+                report({"phase": phase, "completed_model_calls": 0})
+
             self._acquire_model_lock(cancel_event, report)
             completed_model_calls = 0
             try:
@@ -157,10 +189,31 @@ class KoboldCppContextManagement:
                     raise JobCancelled("Compaction cancelled before its result was committed")
                 if not isinstance(result, dict) or result.get("status") != "compacted" or not isinstance(result.get("compacted_state"), dict):
                     raise JobError("Compaction runtime did not return a valid compacted state", "invalid_compaction_result", 500)
-                report({"phase": "result_ready", "completed_model_calls": completed_model_calls})
-                return result
             finally:
                 self.model_lock.release()
+
+            # Index generated summaries only after releasing the model lock.
+            # The Lite archive/checkpoint remains authoritative; ContextVault
+            # status is included separately in the durable maintenance result.
+            if self.context_vault is not None:
+                if cancel_event.is_set():
+                    raise JobCancelled("Compaction cancelled before ContextVault summary indexing")
+                report({"phase": "contextvault_index", "completed_model_calls": completed_model_calls})
+                index_result = self.context_vault.persist_compaction(
+                    result.get("compacted_state"),
+                    archive_result,
+                    session_id,
+                    str(body.get("ticket", "")),
+                )
+                result["context_vault"] = {"archive": archive_result, "index": index_result}
+                if index_result.get("status") != "verified" and self.context_vault.require_index:
+                    raise JobError(
+                        "ContextVault compaction index was not verified: " + str(index_result),
+                        "contextvault_index_failed",
+                        503,
+                    )
+            report({"phase": "result_ready", "completed_model_calls": completed_model_calls})
+            return result
 
         return runner
 

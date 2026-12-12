@@ -46,7 +46,9 @@ from context_management_koboldcpp import (
     KoboldCppContextManagement,
     make_native_compaction_generator,
 )
+from contextvault_batch import ContextVaultPayloadError, normalize_contextvault_batch_arguments
 from stream_write_retry import StreamWriteRetryMixin
+from generation_recovery import GenerationRecoveryStore
 import shutil
 import subprocess
 import gzip
@@ -186,7 +188,48 @@ maxctx = default_maxctx
 maxhordectx = 0 #set to whatever maxctx is if 0
 maxhordelen = default_genlen
 modelbusy = threading.Lock()
-context_management = KoboldCppContextManagement(model_lock=modelbusy)
+
+
+def _contextvault_tools_provider():
+    """Return a snapshot of the already-connected MCP tool definitions."""
+    with mcp_lock:
+        return [
+            dict(tool)
+            for conn in mcp_connections
+            for tool in conn.get("tools", [])
+            if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+        ]
+
+
+def _contextvault_tool_call(tool_name, arguments):
+    """Invoke an existing MCP tool without holding the global catalog lock."""
+    selected_client = None
+    with mcp_lock:
+        for conn in mcp_connections:
+            if any(
+                isinstance(tool, dict) and tool.get("name") == tool_name
+                for tool in conn.get("tools", [])
+            ):
+                selected_client = conn.get("client")
+                break
+    if selected_client is None:
+        raise RuntimeError(f"No connected MCP server exposes ContextVault tool {tool_name!r}")
+    message = {
+        "jsonrpc": "2.0",
+        "id": random.randint(1000000, 999999999),
+        "method": "tools/call",
+        "params": {"name": tool_name, "arguments": arguments},
+    }
+    return selected_client.send(message)
+
+
+generation_recovery_store = GenerationRecoveryStore()
+
+context_management = KoboldCppContextManagement(
+    model_lock=modelbusy,
+    context_vault_tools_provider=_contextvault_tools_provider,
+    context_vault_tool_call=_contextvault_tool_call,
+)
 token_count_lock = threading.Lock()
 detokenize_lock = threading.Lock()
 batched_lock = threading.Lock()
@@ -6898,7 +6941,12 @@ class KcppServerRequestHandler(StreamWriteRetryMixin, http.server.SimpleHTTPRequ
                 if genparams.get('_client_disconnected', False):
                     return
 
-                if api_format == 6:
+                if api_format == 2:
+                    # KoboldAI Lite's native SSE parser expects an event: message
+                    # frame with a JSON data line. An SSE comment heartbeat is not
+                    # consumed by that parser, so send a no-op token event instead.
+                    await self.send_kai_sse_event(json.dumps({"token": "", "finish_reason": None}))
+                elif api_format == 6:
                     model_name = friendlymodelname
                     if autoswapmode and textName is not None:
                         model_name = textName
@@ -7463,6 +7511,11 @@ class KcppServerRequestHandler(StreamWriteRetryMixin, http.server.SimpleHTTPRequ
     async def handle_request(self, genparams, api_format, stream_flag):
         tasks = []
         self._stream_write_active = bool(stream_flag)
+        recovery_genkey = str(genparams.get('genkey', '') or '').strip()
+        recovery_enabled = bool(stream_flag and recovery_genkey and genparams.get('_keep_on_disconnect', False))
+        if recovery_enabled:
+            generation_recovery_store.begin(recovery_genkey, api_format)
+        generate_task = None
         genparams["oai_uniqueid"] = random.randint(1000000, 9999999)
         for key in ('_sse_stream_started', '_sse_stream_finished', '_oai_generation_pending', '_oai_generation_error', '_anthropic_stream_state', '_client_disconnected', '_json_keepalive_started'):
             genparams.pop(key, None)
@@ -7510,7 +7563,7 @@ class KcppServerRequestHandler(StreamWriteRetryMixin, http.server.SimpleHTTPRequ
             generate_task = asyncio.create_task(run_generation())
             tasks.append(generate_task)
             monitor_task = asyncio.create_task(monitor_generation())
-            if stream_flag and api_format in (3, 4, 6, 7, 8, 9):
+            if stream_flag and api_format in (2, 3, 4, 6, 7, 8, 9):
                 stream_keepalive_task = asyncio.create_task(
                     self.send_stream_keepalives(genparams, api_format, interval=15)
                 )
@@ -7529,21 +7582,37 @@ class KcppServerRequestHandler(StreamWriteRetryMixin, http.server.SimpleHTTPRequ
                     self.send_json_keepalives(disconnected, interval=15, start_fn=start_keepalive))
             await asyncio.gather(*tasks)
             generate_result = generate_task.result()
+            if recovery_enabled:
+                if isinstance(generate_result, dict) and not generate_result.get('error'):
+                    generation_recovery_store.complete(recovery_genkey, generate_result)
+                else:
+                    generation_recovery_store.fail(recovery_genkey, "Generation completed without a recoverable response.")
             return generate_result
-        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError) as cae: # attempt to abort if connection lost
+        except OSError as cae: # handle Winsock and other transport failures uniformly
             print("An ongoing connection was aborted or interrupted!")
             print(cae)
             if genparams.get('_keep_on_disconnect', False):
                 disconnected()
                 try:
-                    await generate_task
+                    if generate_task is None:
+                        raise RuntimeError("Generation task was not started before the client disconnected.")
+                    recovered_result = await generate_task
+                    if recovery_enabled:
+                        if isinstance(recovered_result, dict) and not recovered_result.get('error'):
+                            generation_recovery_store.complete(recovery_genkey, recovered_result)
+                        else:
+                            generation_recovery_store.fail(recovery_genkey, "Generation ended without a recoverable response.")
                 except Exception as ex:
+                    if recovery_enabled:
+                        generation_recovery_store.fail(recovery_genkey, str(ex))
                     print(f"Generation failed after client disconnected: {ex}")
             else:
                 handle.abort_generate()
                 await asyncio.sleep(0.1) #short delay
         except Exception as e:
             print(e)
+            if recovery_enabled:
+                generation_recovery_store.fail(recovery_genkey, str(e))
             if api_format in (3, 4):
                 handle.abort_generate()
                 return self.make_openai_generation_error()
@@ -8555,6 +8624,34 @@ Change Mode<br>
                     pendtxtStr = ctypes.string_at(pendtxt).decode("UTF-8","ignore")
             response_body = (json.dumps({"results": [{"text": pendtxtStr}]}).encode())
 
+        elif clean_path.endswith('/api/extra/generate/recover'):
+            # This endpoint is handled before modelbusy acquisition. It must
+            # remain available while the original generation is still running.
+            if not self.secure_endpoint():
+                return
+            try:
+                recovery_request = json.loads(body or b"{}")
+                recovery_genkey = recovery_request.get("genkey", "") if isinstance(recovery_request, dict) else ""
+            except Exception:
+                recovery_genkey = ""
+            recovery_genkey = str(recovery_genkey or "").strip()
+            if not recovery_genkey or len(recovery_genkey) > 256:
+                response_code = 400
+                response_body = json.dumps({"state": "invalid_request", "error": "A valid genkey is required."}).encode()
+            else:
+                recovery_record = generation_recovery_store.snapshot(recovery_genkey)
+                if recovery_record is None:
+                    response_code = 404
+                    response_body = json.dumps({"state": "not_found", "genkey": recovery_genkey}).encode()
+                else:
+                    if recovery_record.get("state") == "running" and currentusergenkey == recovery_genkey and totalgens > 0:
+                        try:
+                            pending_output = handle.get_pending_output()
+                            recovery_record["partial_text"] = ctypes.string_at(pending_output).decode("UTF-8", "ignore")
+                        except Exception:
+                            recovery_record["partial_text"] = ""
+                    response_body = json.dumps(recovery_record, ensure_ascii=False, default=str).encode("utf-8")
+
         elif clean_path.endswith('/api/extra/last_logprobs'):
             if not self.secure_endpoint():
                 return
@@ -8831,25 +8928,66 @@ Change Mode<br>
                     response_body = (json.dumps(reply).encode())
                 elif method == "tools/call":
                     foundtool = False
-                    callparams = tempbody.get("params",{})
-                    callname = callparams.get("name","")
+                    callparams = tempbody.get("params", {})
+                    if not isinstance(callparams, dict):
+                        raise ValueError("MCP tools/call params must be an object")
+                    callname = callparams.get("name", "")
                     if args.websearch and callname == KOBOLDCPP_WEBSEARCH_MCP_TOOL_NAME:
                         foundtool = True
                         mcpresp = call_koboldcpp_websearch_mcp(request_id, callparams)
-                        response_body = (json.dumps(mcpresp).encode())
+                        response_body = json.dumps(mcpresp).encode()
                     else:
+                        selected_client = None
                         with mcp_lock:
                             for conn in mcp_connections:
-                                currtools = conn["tools"]
-                                currclient = conn["client"]
-                                for tool in currtools:
-                                    if currclient and tool.get("name","")!="" and tool.get("name","")==callname:
-                                        foundtool = True
-                                        mcpresp = currclient.send(tempbody)
-                                        response_body = (json.dumps(mcpresp).encode())
-                                        break
+                                currclient = conn.get("client")
+                                if currclient and any(
+                                    isinstance(tool, dict) and tool.get("name") == callname
+                                    for tool in conn.get("tools", [])
+                                ):
+                                    foundtool = True
+                                    selected_client = currclient
+                                    break
+
+                        validation_failed = False
+                        if foundtool and callname == "context_persist_research_batch":
+                            try:
+                                normalized_args, normalization_notes = normalize_contextvault_batch_arguments(
+                                    callparams.get("arguments", {})
+                                )
+                                callparams["arguments"] = normalized_args
+                                if normalization_notes:
+                                    print(
+                                        "[ContextVault] Normalized safe research-batch argument casing/defaults: "
+                                        + "; ".join(normalization_notes)
+                                    )
+                            except ContextVaultPayloadError as validation_error:
+                                validation_failed = True
+                                validation_payload = {
+                                    "status": "validation_error",
+                                    "error": str(validation_error),
+                                    "required_top_level": ["project_id", "summaries", "findings"],
+                                    "summary_required": ["node_type", "title", "summary"],
+                                    "finding_required": ["title", "conclusion"],
+                                    "reference_rule": "source_refs/evidence_refs must be arrays of exact ContextVault document_id/chunk_id strings; use [] when no source has been ingested.",
+                                    "retry_guidance": "Correct the indicated field and retry with the same batch_id if the previous call may have committed. Do not invent missing content or source IDs.",
+                                }
+                                mcpresp = {
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "result": {
+                                        "content": [{"type": "text", "text": json.dumps(validation_payload, ensure_ascii=False)}],
+                                        "isError": True,
+                                    },
+                                }
+                                response_body = json.dumps(mcpresp, ensure_ascii=False).encode()
+                        if foundtool and not validation_failed:
+                            # Do not hold mcp_lock while waiting for the provider:
+                            # MCP clients have their own request/response locks.
+                            mcpresp = selected_client.send(tempbody)
+                            response_body = json.dumps(mcpresp).encode()
                     if not foundtool:
-                        response_body = (json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": "Tool not found"}}).encode())
+                        response_body = json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": "Tool not found"}}).encode()
                 else:
                     response_body = (json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}}).encode())
             except Exception as e:
