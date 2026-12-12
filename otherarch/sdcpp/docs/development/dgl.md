@@ -26,6 +26,13 @@ use the same compiler and executor. The C API keeps the rendered source in
    idle weight buffers under memory pressure. The value returned by `main`
    becomes the program result.
 
+With automatic downloads enabled, the CLI and server validate the script and
+prepare its model files before execution. The
+[DGL model-source adapter](../../examples/common/dgl_model_sources.cpp) parses
+the annotations and applies the destination and host policies. It submits the
+authorized targets to the [shared downloader](../../examples/common/download.h),
+which handles HTTPS, retries, checkpoints, integrity checks, and progress.
+
 ## Built-ins, operations and models
 
 The registry describes a built-in's script name, parameters, defaults and
@@ -53,7 +60,16 @@ The first two statements describe which model and conditions to evaluate and how
 to combine the predictions. They keep the model reachable. The sampling
 operation drives the solver and evaluates that predictor at each required
 step. The resource plan therefore accounts for diffusion weights during
-`sample`. Each sampling call owns its own prediction history and progress state.
+`sample`. Each sampling call owns its prediction history and reports sampling
+events through the run's shared progress dispatcher.
+
+For built-ins registered with duration logging, the executor logs one INFO
+message per successful call. Durations below one second use milliseconds and
+durations of one second or more use seconds. Both use two decimal places, as in
+`vae_encode completed in 842.30 ms` and `sample completed in 6.41 s`.
+The duration covers the operation after argument evaluation, including any
+on-demand weight preparation, preprocessing and postprocessing within the
+call. A cache hit reports the time spent serving that invocation.
 
 ## What the context retains
 
@@ -64,6 +80,7 @@ context can release it after its last use. Releasing a script binding and
 evicting cached weights are therefore separate lifetime decisions.
 
 One context runs one program at a time. Each run gets a fresh placement plan
-and its own progress, preview and cancellation state. Two runs of the same
+and its own progress and cancellation state. The active sampling pass sends
+its selected previews with the completed step event. Two runs of the same
 source can choose different weight placement as cached resources or available
 memory change. See [context execution settings](../dgl.md#context-execution-settings).

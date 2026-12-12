@@ -1,8 +1,9 @@
 #include "dgl/bindings/audio.h"
 
-#include <algorithm>
-#include <cctype>
 #include "dgl/bindings/conversion.h"
+#include "dgl/bytes.h"
+#include "dgl/ops/ffmpeg.h"
+#include "dgl/ops/media_encoding.h"
 
 namespace sd::dgl {
     OutputSignature audio_signature() {
@@ -29,16 +30,19 @@ namespace sd::dgl {
     }
 
     Value execute_load_audio(Values& args, RunState&) {
-        return audio_result(read_wav(std::filesystem::u8path(get_string(args, "path"))));
+        ops::MediaInput input(std::filesystem::u8path(get_string(args, "path")));
+        return audio_result(ops::decode_audio(input));
+    }
+    Value execute_decode_audio(Values& args, RunState&) {
+        ops::MediaInput input(object<Bytes>(args, "data")->data);
+        return audio_result(ops::decode_audio(input));
     }
     Value execute_save_audio(Values& args, RunState&) {
-        auto path      = std::filesystem::u8path(get_string(args, "path"));
-        auto extension = path.extension().u8string();
-        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-        if (extension != ".wav")
-            throw std::runtime_error("audio output supports .wav only");
-        const auto audio = read_audio_dict(args.at("audio"));
-        write_wav(*audio.samples, audio.sample_rate, path, get_string(args, "format") == "pcm16");
+        const auto path = get_string(args, "path");
+        require_file_access(path, SD_DGL_FILE_WRITE);
+        const auto output = std::filesystem::u8path(path);
+        const auto audio  = read_audio_dict(args.at("audio"));
+        ops::write_media_file(output, ops::encode_audio(audio, ops::media_path_format(output), get_string(args, "format") == "pcm16"));
         return Value::void_value();
     }
 }

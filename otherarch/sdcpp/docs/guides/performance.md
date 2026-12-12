@@ -9,13 +9,15 @@ eg.:
  - flux 768x768 ~600mb
  - SD2 768x768 ~1400mb
 
-`--flash-attn on|off|auto` controls flash attention. Its effect on speed depends
+`--attn-type auto|flash|off` controls flash attention. Its effect on speed depends
 on GPU architecture, backend, driver, model, and tensor shapes. Automatic
 selection uses backend rules and, for some paths, small probes; it does not
-guarantee the fastest end-to-end generation. Compare `on` and `off` with the
+guarantee the fastest end-to-end generation. Compare `flash` and `off` with the
 same model and generation settings over repeated runs, separating startup/probe
 time from steady-state generation time. See [backend selection](backend.md)
-for automatic selection rules and per-module overrides.
+for automatic selection rules and per-module overrides. On NVIDIA CUDA GPUs,
+`--attn-type sage` and `--attn-type int8` replace supported diffusion-model
+attention layers with quantized kernels; see [SageAttention](sage_attention.md).
 
 Watch for:
 ```
@@ -51,7 +53,8 @@ step instead of two separate forwards. This is enabled by default whenever the
 run qualifies for it.
 
 Use `--batched-cfg off` to force separate conditional and unconditional
-forwards.
+forwards. SYCL automatically uses separate forwards in builds configured with
+`SD_USE_UPSTREAM_GGML=ON`.
 
 In DGL mode the flag sets `batched_cfg` on the execution context. Compatible
 `cfg(positive, negative, ...)` branches use batching automatically; combinations
@@ -114,7 +117,7 @@ Using `--offload-to-cpu` allows you to offload weights to the CPU, saving VRAM w
 
 ## Use params backend to reduce VRAM or RAM usage.
 
-`--params-backend` controls where model parameters are kept. If it is not set, auto-fit chooses parameter placement while preserving `--backend`. With `--auto-fit off`, parameters use the same backend as `--backend`, so a GPU runtime backend also keeps parameters in VRAM.
+`--params-backend` controls where model parameters are kept. If it is not set, parameters are kept on the `--backend` device, and weights that do not fit move to RAM, then disk. See [weight residency](backend.md#weight-residency).
 
 Use CPU params to reduce VRAM usage:
 
@@ -148,15 +151,29 @@ See [backend selection](./backend.md) for full syntax.
 
 `--offload-to-cpu` keeps the source parameters in system RAM and creates compute-side GPU replicas on demand. Unpinned replicas remain resident for reuse, but automatic graph-cut execution evicts them from the last segment backward when the next weight or compute allocation needs space. Disk-backed parameters follow the same policy without retaining a RAM source copy.
 
-When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. A reusable monolithic compute buffer is not counted as a new allocation. An explicit `--max-vram` budget deducts already-resident managed weights and compute/cache buffers registered by every runner sharing the device, so later graph runs remain segmented when the full graph exceeds the budget. The current segment's weights are pinned during compute, and the next parameter-bearing segment is prefetched when the device supports asynchronous transfer. No opt-in streaming flag is required.
+On AMD Vulkan devices, CPU-offloaded weights use pageable system RAM. Other
+Vulkan devices try to store offloaded weight blocks in `Vulkan_Host` and fall
+back to pageable RAM if pinned memory is unavailable. Prefetch submits a batch
+directly before compute when all its sources can upload without host staging.
+For batches with pageable weights, it submits after compute is queued and uses
+two reusable host staging slots of up to 64 MiB each per device when available.
 
-When choosing between monolithic and segmented execution, the runner requires
-an additional 128 MiB of headroom in both available device memory and any explicit
-managed budget. This planning headroom absorbs small allocation estimate changes;
-subsequent capacity checks can consume it while still preserving the 512 MiB device
-scratch reserve and respecting the managed budget.
+When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute, and the next parameter-bearing segment is prefetched when the device supports asynchronous transfer. No opt-in streaming flag is required.
+
+For disk-backed weights, the runner can read a batch for the next segment
+while the current segment runs. It uploads the batch early when pinned host
+memory and space for both segments are available. When only one segment fits
+on the GPU, the next segment can still use the batch already read into RAM.
+Weights outside the read budget load on demand.
+
+When planning a new monolithic workspace allocation, the runner requires an
+additional 128 MiB in both available device memory and any explicit managed
+budget. New device allocations also reserve 512 MiB for backend scratch
+buffers, or 1 GiB on Windows CUDA. A graph that reuses its resident weights and
+workspace still checks the managed budget.
 
 - `--max-vram <GiB>` optionally lowers the live-memory limit. A positive value is a managed per-device budget, `0` uses the device's current free memory without an explicit budget, and a negative value snapshots free memory at startup while reserving that many GiB (`--max-vram -1` reserves about 1 GiB). Driver contexts and unrelated external allocations remain outside the managed budget.
+- `--max-ram <GiB>` caps host memory used by managed weight buffers in `sd-cli` and `sd-server`, including DGL runs. Use a nonnegative value. `0` disables the explicit cap. Temporary compute buffers are outside this budget.
 - `--disable-prefetch` disables asynchronous next-segment prefetch while retaining synchronous loading, eviction, and segmented execution.
 - `--disable-segmented-compute` forces monolithic graph execution for diagnostics or compatibility, even when the automatic memory check would select segments.
 
@@ -170,12 +187,14 @@ allocator/scheduler capacity. Compatible gallocr reservations are reused across
 graphs; idle workspaces can be reclaimed under pressure and are freed at runner
 completion. Cross-graph caches survive individual graphs, but cut buffers do not.
 
-On discrete Vulkan devices, runners reuse released device buffers of the same
-size to reduce allocation overhead during segmented execution. This idle buffer
-cache is limited to 1 GiB per device and is reclaimed before allocating a new
-size or at runner completion. It is outside the managed `--max-vram` budget,
-so physical VRAM usage can be higher. Set `GGML_VK_REUSE_BUFFERS=0` to disable
-it. Unified-memory and host-memory modes do not use this cache.
+CUDA, HIP, and discrete Vulkan can reuse released device buffers of the same
+size. The pool retains up to 4 GiB per device for CUDA and HIP and up to 1 GiB
+for Vulkan, subject to the remaining device budget. Under pressure, the runner
+trims idle buffers and can pass a matching evicted CUDA or HIP weight buffer
+directly to a prefetch. Set
+`GGML_CUDA_REUSE_BUFFERS=0` for CUDA or HIP, or `GGML_VK_REUSE_BUFFERS=0` for
+Vulkan, to disable the pool. Vulkan also disables the pool when it prefers host
+memory. Unified-memory mode disables the pool.
 
 Discrete NVIDIA and non-GCN AMD Vulkan devices use a separate transfer queue by
 default when available and graphics queue use is disabled, so weight prefetch can overlap compute. Set

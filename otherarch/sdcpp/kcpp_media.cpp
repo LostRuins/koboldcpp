@@ -479,26 +479,27 @@ KcppImages KcppImages::from_tensors(const sd_tensor_t* const* frames, int count,
     return images;
 }
 
-void KcppImages::from_tensors(KcppImages& images, const sd_tensor_t* const* frames,
-                              int count, uint32_t max_dimension)
+void KcppImages::from_tensors(KcppImages& images,
+                              const std::vector<std::shared_ptr<sd_tensor_t>>& frames,
+                              uint32_t max_dimension)
 {
-    auto fail = [&images](int i) {
-        fprintf(stderr, "KcppImages::from_tensors: failed to copy frame %d\n", i);
+    auto fail = [&images](size_t i) {
+        fprintf(stderr, "KcppImages::from_tensors: failed to copy frame %zu\n", i);
         images.items_.clear();
     };
-
-    if (frames == nullptr || count <= 0) {
+    size_t count = frames.size();
+    if (count == 0) {
         images.items_.clear();
         return;
     }
-    images.items_.resize((size_t)count);
+    images.items_.resize(count);
 
     // one temporary pixel buffer serves all frames: it is filled, handed to
     // the slot, and receives the slot's old buffer in return, so a whole
     // call allocates a single new pixel buffer
     std::shared_ptr<std::vector<uint8_t>> tmp;
-    for (int i = 0; i < count; ++i) {
-        const sd_tensor_t* tensor = frames[i];
+    for (size_t i = 0; i < count; ++i) {
+        const sd_tensor_t* tensor = frames[i].get();
         const size_t rank = tensor != nullptr ? sd_tensor_rank(tensor) : 0;
         if (tensor == nullptr || (rank != 3 && rank != 4) ||
             sd_tensor_type(tensor) != SD_TENSOR_U8) {

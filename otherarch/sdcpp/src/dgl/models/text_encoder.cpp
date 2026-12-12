@@ -44,7 +44,7 @@ namespace sd::dgl::models {
             return false;
         }
         cond_stage_model = std::move(runners.conditioner);
-        cond_stage_model->set_flash_attention_enabled(runtime_.flash_attention_for());
+        cond_stage_model->set_attention_type(runtime_.attention_type_for());
         return runtime_.register_runner_params(runtime_.component, cond_stage_model);
     }
 

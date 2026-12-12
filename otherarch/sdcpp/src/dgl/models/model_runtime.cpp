@@ -11,6 +11,7 @@
 #include "core/probe/backend_probe.h"
 #include "core/util.h"
 #include "dgl/models/component_sources.h"
+#include "kcpp_sd_extensions.h"
 #include "dgl/models/control.h"
 #include "dgl/models/ip_adapter.h"
 #include "dgl/models/vae.h"
@@ -104,6 +105,7 @@ namespace sd::dgl::models {
         if (model == nullptr) {
             return true;
         }
+        model->set_linear_i8_enabled(params.linear_i8);
         // Keep tensor metadata alive until ModelManager unregisters the resource.
         Model::RunnerRegistration registration{[model] { model->runner_end(); }, {}};
         if constexpr (std::is_base_of_v<GGMLRunner, T> || std::is_same_v<T, Conditioner> ||
@@ -217,6 +219,7 @@ namespace sd::dgl::models {
             split_device_limits.emplace_back(backend, 0);
         }
         model_.model_weights->set_split_buffer_type(main_backend, split_buft, split_device_limits);
+        model->set_linear_i8_enabled(false);
 
         std::map<std::string, ggml_tensor*> split_tensors;
         if constexpr (std::is_base_of_v<Conditioner, T>) {
@@ -306,7 +309,7 @@ namespace sd::dgl::models {
 
         model->set_runtime_backends(module_backends);
         model->set_graph_cut_layer_split_enabled(true);
-        model_.model_weights->set_layer_split(true);
+        model_.model_weights->set_layer_split(true, module_backends);
         const bool params_follow_runtime      = backend_manager.params_backend_follows_runtime(module) ||
                                                 backend_manager.params_backend_is_disk(module);
         ggml_backend_t initial_params_backend = params_follow_runtime ? module_backends[0] : params_backend_for();
@@ -364,7 +367,7 @@ namespace sd::dgl::models {
         split_mode_          = trim(params.split_mode);
         backend_spec_        = trim(params.backend);
         params_backend_spec_ = trim(params.params_backend);
-        kcpp_sd_ggml_log_set();
+        kcpp_sd::prepare_ggml_logging();
 
         sd::ParallelScope tensor_scope(model_.tensor_executor.get());
         ModelLoader loader;
@@ -431,8 +434,25 @@ namespace sd::dgl::models {
         return {std::move(build_params), version, model_.model_weights->loader().get_tensor_storage_map(), backend_manager, model_.model_weights};
     }
 
-    bool ModelRuntime::flash_attention_for() {
-        return params.flash_attn_mode == OperatorMode::Auto ? supports_operation(BackendProbeOperation::FlashAttention) : params.flash_attn_mode == OperatorMode::On;
+    SDAttentionType ModelRuntime::attention_type_for() {
+        const bool diffusion = component == ModelComponent::Diffusion || component == ModelComponent::HighNoiseDiffusion ||
+                               component == ModelComponent::AnimateDiff;
+        auto type            = params.attn_type;
+        if (!diffusion && (type == AttnType::Sage || type == AttnType::Int8))
+            type = params.fallback_attn_type;
+        switch (type) {
+            case AttnType::Flash:
+                return SDAttentionType::FLASH;
+            case AttnType::Off:
+                return SDAttentionType::DEFAULT;
+            case AttnType::Sage:
+                return SDAttentionType::SAGE;
+            case AttnType::Int8:
+                return SDAttentionType::INT8;
+            case AttnType::Auto:
+                break;
+        }
+        return supports_operation(BackendProbeOperation::FlashAttention) ? SDAttentionType::FLASH : SDAttentionType::DEFAULT;
     }
 
     bool ModelRuntime::conv_direct_for(bool conv3d) {
@@ -457,7 +477,7 @@ namespace sd::dgl::models {
 
     void ModelRuntime::configure_runner(GGMLRunner& runner, bool conv_direct) {
         runner.set_scale_overrides(params.linear_scale, params.attn_scale, params.conv_scale);
-        runner.set_flash_attention_enabled(flash_attention_for());
+        runner.set_attention_type(attention_type_for());
         if (conv_direct) {
             runner.set_conv2d_direct_enabled(conv_direct_for(false));
             runner.set_conv3d_direct_enabled(conv_direct_for(true));

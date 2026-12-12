@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "core/alloc_status.h"
 #include "ggml-backend.h"
 
 struct DeviceMemoryRequest;
@@ -29,12 +30,12 @@ namespace sd {
         std::vector<std::vector<ggml_tensor*>> segment_params_;
         std::vector<ggml_tensor*> queued_params_;
         std::vector<ggml_tensor*> pinned_params_;
-        size_t queued_segment_ = SIZE_MAX;
-        bool enabled_          = true;
+        size_t queued_segment_     = SIZE_MAX;
+        bool queued_after_compute_ = false;
+        bool enabled_              = true;
 
         size_t next_parameter_segment(size_t segment_index) const;
         std::vector<std::vector<ggml_tensor*>> preferred_eviction_order() const;
-        void disable();
         void activate(size_t segment_index);
         void clear();
 
@@ -50,14 +51,15 @@ namespace sd {
         ~SegmentWeightPipeline();
 
         const std::vector<ggml_tensor*>& params(size_t index) const { return segment_params_[index]; }
-        bool ensure_segment_capacity(size_t segment_index,
-                                     const std::vector<DeviceMemoryRequest>& requests,
-                                     std::string* device_memory_error);
-        bool segment_start(size_t segment_index, const std::function<bool()>& ensure_capacity);
+        AllocStatus ensure_segment_capacity(size_t segment_index,
+                                            const std::vector<DeviceMemoryRequest>& requests,
+                                            std::string* device_memory_error);
+        AllocStatus segment_start(size_t segment_index, const std::function<AllocStatus()>& ensure_capacity);
         void segment_end();
         // Prefetch is best effort; segment_start falls back to synchronous loading.
         void enqueue_next(size_t segment_index,
                           const DeviceMemoryRequest& request);
+        bool submit_after_compute() const { return queued_segment_ != SIZE_MAX && queued_after_compute_; }
         void submit_next();
     };
 }

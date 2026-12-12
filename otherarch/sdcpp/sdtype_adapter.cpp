@@ -413,7 +413,7 @@ struct SDLoadParams {
     std::string params_backend;
     std::string split_mode;
     std::string conv_direct_mode;
-    std::string flash_attn_mode;
+    std::string attn_type;
     std::string max_vram;
     std::string tensor_type_rules;
     int n_threads = -1;
@@ -553,23 +553,9 @@ struct SDGenParams {
     LoraMap lora_map;
     std::vector<sd_lora_t> loras;
 
-    // Preview decoding knobs, for measuring the alternatives. They only
-    // apply when preview_on_demand is false (the old on-demand mode switches
-    // the callback configuration in the middle of the generation instead):
-    //   resize + encode on callback : step_callback clamps the frames and
-    //                                 builds the base64 in gendata.preview,
-    //                                 the consumer just copies it
-    //   resize on callback         : step_callback clamps the frames, the
-    //                                 consumer builds the base64
-    //   neither                    : step_callback only copies the frames,
-    //                                 the consumer clamps and encodes them
-    // preview_resize_on_callback is implied by preview_encode_on_callback
-    // (encoding needs the clamped frames). The frames persist in
-    // geninfo.preview_imgs between steps, so the callback doesn't allocate
-    // fresh buffers every step.
-    int preview_on_demand = 1;
-    int preview_resize_on_callback = 1;
-    int preview_encode_on_callback = 1;
+    // turns on previews for this generation (the preview options are copied
+    // into the run at its start, so this can only change per request)
+    int preview_enabled = 1;
 
     int upscale = 0;
     int remove_limits = 0;
@@ -666,17 +652,12 @@ struct {
     std::mutex mux;
     std::chrono::steady_clock::time_point start_time;
     int steps = 0;
-    bool preview_on_demand = true;
-    bool preview_requested = false;
+    // per-generation preview flag (see SDGenParams)
     bool preview_enabled = false;
-    // per-generation decoding knobs (see SDGenParams)
-    bool preview_resize_on_callback = false;
-    bool preview_encode_on_callback = false;
-    // persistent frame buffers, refreshed in place by step_callback (clamped
-    // when preview_resize_on_callback, full-size otherwise)
-    KcppImages preview_imgs;
-    // new denoised frames are waiting to be encoded into gendata.preview
-    bool preview_dirty = false;
+    // latest denoised preview frames, retained from the progress event: the
+    // tensors own their pixels (the library copies them), so they stay valid
+    // until released, independently of the generation's own buffers
+    std::vector<std::shared_ptr<sd_tensor_t>> preview_frames;
     bool aborted = false;
     gendata_st gendata;
 } geninfo;
@@ -815,21 +796,62 @@ std::string load_umt5_tokenizer_json()
     }
     return load_embd_file(cache, "embd_res/umt5_tokenizer_json.embd");
 }
-static void step_callback(int step, int frame_count, const sd_tensor_t* const* frames, bool is_noisy, void* data);
+static void generation_progress_callback(const sd_generation_progress_t* progress, void* data);
+static void handle_preview_frames(const sd_tensor_t* const* frames, int frame_count);
 
-// 0 disable, 1 initial, 2 denoised
-// the first noisy call is used to detect the inference phase
-static void set_preview_images(int enable) {
-    bool denoised = (enable == 2);
-    bool noisy = (enable == 1);
-    // The sampler captures the mode at the start of the pass. The flags can
-    // still enable denoised previews when a request arrives during sampling.
-    sd_set_preview_callback(step_callback, "proj", 1, denoised, noisy, nullptr);
+// Registers the unified progress callback with the preview options, while the
+// context is idle. The options are copied into each run at its start, so the
+// preview configuration can only change between generations (the library no
+// longer supports re-registering a running context).
+static void set_progress_callback(sd_ctx_t* ctx, bool enable_preview)
+{
+    if (ctx == nullptr) {
+        return;
+    }
+    sd_progress_options_t options;
+    // Normal mode: use the library's console progress. Debug mode disables it
+    // because the host's debug logging interleaves with the progress bars.
+    options.console_progress  = !sd_is_quiet && sddebugmode == 0;
+    options.preview.mode      = enable_preview ? "proj" : "none";
+    options.preview.interval  = 1;
+    options.preview.denoised  = enable_preview;
+    options.preview.noisy     = false;
+    sd_ctx_set_progress_callback(ctx, generation_progress_callback, nullptr, &options);
+}
+
+// Releases the retained preview frames and base64 cache (the caller holds geninfo.mux)
+static void release_preview_frames()
+{
+    geninfo.preview_frames.clear();
+    geninfo.gendata.preview = "";
 }
 
 static inline double get_time_delta(const std::chrono::steady_clock::time_point& start) {
     auto now = std::chrono::steady_clock::now();
     return std::chrono::duration<double>(now - start).count();
+}
+
+// Normal mode leaves the progress bar to the library. Debug mode disables the
+// bar, but still reports the generation status as ordinary log lines, one
+// event per line (the status text is queued, never printed from this thread).
+static void render_progress_status(const char* phase, int64_t step, int64_t steps, float time)
+{
+    if (sd_is_quiet || sddebugmode <= 0 || step <= 0) return;
+    const char* unit = "s/it";
+    float speed = time;
+    if (speed < 1.0f && speed > 0.f) {
+        speed = 1.0f / speed;
+        unit  = "it/s";
+    }
+    kcpp_sd::sd_raw_log(sd_format("%s: %lld/%lld steps, %.2f %s",
+                                  phase, (long long) step, (long long) steps, speed, unit));
+}
+
+static void render_tiling_status(const char* phase, int64_t completed, int64_t total)
+{
+    if (sd_is_quiet || sddebugmode <= 0 || completed <= 0) return;
+    kcpp_sd::sd_raw_log(sd_format("%s: %lld/%lld tiles",
+                                  phase, (long long) completed, (long long) total));
 }
 
 static void generation_progress_callback(const sd_generation_progress_t* progress, void* data)
@@ -851,64 +873,27 @@ static void generation_progress_callback(const sd_generation_progress_t* progres
             if (total > 0) {
                 geninfo.steps = (int) total;
             }
-            if (completed != geninfo.gendata.step && geninfo.preview_on_demand) {
-                // only the on-demand mode clears the preview between steps;
-                // the fixed-callback modes keep the last frame (step_callback
-                // or the consumer refreshes it)
-                geninfo.gendata.preview = "";
-            }
             geninfo.gendata.step = (int) completed;
             if (geninfo.gendata.status != 2) {
                 geninfo.gendata.status = 2;
-                if (geninfo.preview_on_demand && !geninfo.preview_requested) {
-                    /* previews are only generated on demand */
-                    set_preview_images(0);
-                }
             }
-            if (geninfo.preview_requested && !geninfo.preview_enabled) {
-                geninfo.preview_enabled = true;
-                set_preview_images(2);
+            geninfo.gendata.step_time = get_time_delta(geninfo.start_time);
+            const auto* sampling = static_cast<const sd_sampling_progress_t*>(progress->stage_data);
+            render_progress_status("Generating image", completed, total, sampling ? sampling->step_seconds : 0.f);
+            // the preview frames ride on the sampling event (the unified
+            // progress API has no separate preview callback)
+            if (geninfo.preview_enabled && sampling != nullptr) {
+                handle_preview_frames(sampling->denoised.frames, sampling->denoised.frame_count);
             }
+        } else if (stage == "tiling") {
+            const char* phase = geninfo.gendata.status == 3 ? "Decoding (tiling)" : "Encoding (tiling)";
+            render_tiling_status(phase, completed, total);
         } else if (stage == "vae_decode") {
             geninfo.gendata.status = 3;
         }
     } catch (...) {
         /* generation progress callbacks must not throw */
     }
-}
-
-static void progress_callback(int step, int steps, float time, void* data)
-{
-    step = step < 0 ? -step : step;
-    (void) data;
-    const char* phase = "Encoding";
-    {
-        std::lock_guard<std::mutex> lock(geninfo.mux);
-        if (geninfo.aborted) {
-            return;
-        }
-        /* phases and step counts are driven by generation_progress_callback */
-        if (geninfo.gendata.status == 2) {
-            phase = "Generating image";
-        } else if (geninfo.gendata.status == 3) {
-            phase = "Decoding";
-        }
-        /* let the terminal report tiling progress */
-    }
-
-    if(sd_is_quiet || step == 0) return;
-    const char* unit = "s/it";
-    float speed = time;
-    if (speed < 1.0f && speed > 0.f) {
-        speed = 1.0f / speed;
-        unit  = "it/s";
-    }
-    if(step==1)
-    {
-        printf("\n");
-    }
-    printf("\r%s: %d/%d steps, %.2f %s\033[K%s", phase, step, steps, speed, unit, (step == steps || sddebugmode==1) ? "\n" : "");
-    fflush(stdout);
 }
 
 // fills the model flags from the model version. The per-family is_* flags are
@@ -2043,13 +2028,13 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         lp.tensor_type_rules = "^model.language_model.layers.[0-9]+.mlp.down_proj.weight=bf16";
     }
 
-    lp.flash_attn_mode = "off";
+    lp.attn_type = "off";
     if(klp.flash_attention) {
         if(bits.is_qwenimg) {
             // edit 14feb, breaks qwen image edit (moved from diffusion_engine)
-            lp.flash_attn_mode = "on,te=off";
+            lp.attn_type = "flash,te=off";
         } else {
-            lp.flash_attn_mode = "on";
+            lp.attn_type = "flash";
         }
     }
 
@@ -2128,7 +2113,7 @@ static const LoadI32 load_i32[] = {
 static const LoadBool load_bool[] = {
     {"use_mmap",           "enable_mmap",       &LoadParams::enable_mmap},
     {"auto_fit",           "auto_fit",          &LoadParams::auto_fit},
-    {"flash_attention",    "flash_attn_mode",   &LoadParams::flash_attention, false},
+    {"flash_attention",    "attn_type",         &LoadParams::flash_attention, false},
     {"taesd",              nullptr,             &LoadParams::taesd},
 };
 
@@ -2190,7 +2175,7 @@ static float get_default_eta(sample_method_t method) {
 }
 
 // resolve a per-module option the way the library's generation templates do:
-// backend/params_backend/split_mode/flash_attn_mode/conv_direct_mode are loader
+// backend/params_backend/split_mode/attn_type/conv_direct_mode are loader
 // arguments, so a spec such as "main=vulkan,te=cpu" must be reduced to the
 // value that applies to this module
 static std::string dgl_module_option(const std::string& spec, SDBackendModule module,
@@ -2222,7 +2207,7 @@ static std::string dgl_global_vars(const SDLoadParams& lp, const ModelDefinition
 // the loader arguments for one component, following the library's
 // component_bindings/loader_options (same values => same resource cache key).
 // Only the arguments that may differ between the components are kept here:
-// backend/params_backend/split_mode/flash_attn_mode/conv_direct_mode are
+// backend/params_backend/split_mode/attn_type/conv_direct_mode are
 // per-module assignment templates (e.g. "main=vulkan,te=cpu"), so each must be
 // reduced to the value that applies to this module. Defaults are filled in so
 // every argument is always present: DGL calls have no parameter splicing, and
@@ -2230,14 +2215,14 @@ static std::string dgl_global_vars(const SDLoadParams& lp, const ModelDefinition
 static nlohmann::json dgl_component_options(const SDLoadParams& lp, SDBackendModule module)
 {
     nlohmann::json options{{"backend", ""}, {"params_backend", ""}, {"split_mode", ""},
-                           {"flash_attn_mode", "auto"}, {"conv_direct_mode", "auto"}};
+                           {"attn_type", "auto"}, {"conv_direct_mode", "auto"}};
     for (const auto& [key, value] : std::map<std::string, const std::string*>{
              {"backend", &lp.backend}, {"params_backend", &lp.params_backend}, {"split_mode", &lp.split_mode}}) {
         const auto selected = dgl_module_option(*value, module);
         if (!selected.empty()) options[key] = selected;
     }
-    if (const auto mode = dgl_module_option(lp.flash_attn_mode, module, sd_parse_flash_attention_assignment); !mode.empty())
-        options["flash_attn_mode"] = mode;
+    if (const auto mode = dgl_module_option(lp.attn_type, module, sd_parse_attn_type_assignment); !mode.empty())
+        options["attn_type"] = mode;
     if (const auto mode = dgl_module_option(lp.conv_direct_mode, module, sd_parse_conv_direct_assignment); !mode.empty())
         options["conv_direct_mode"] = mode;
     return options;
@@ -2345,7 +2330,7 @@ static constexpr char dgl_loader_block[] = R"(
             , family = family, wtype = wtype
             , backend = unet_options.backend, params_backend = unet_options.params_backend
             , split_mode = unet_options.split_mode
-            , flash_attn_mode = unet_options.flash_attn_mode
+            , attn_type = unet_options.attn_type
             , conv_direct_mode = unet_options.conv_direct_mode
             , model_args = model_args
             , tensor_type_rules = tensor_type_rules)
@@ -2354,7 +2339,7 @@ static constexpr char dgl_loader_block[] = R"(
             , family = family, wtype = wtype
             , backend = unet_options.backend, params_backend = unet_options.params_backend
             , split_mode = unet_options.split_mode
-            , flash_attn_mode = unet_options.flash_attn_mode
+            , attn_type = unet_options.attn_type
             , conv_direct_mode = unet_options.conv_direct_mode
             , model_args = model_args
             , tensor_type_rules = tensor_type_rules)
@@ -2363,7 +2348,7 @@ static constexpr char dgl_loader_block[] = R"(
         , family = family, wtype = wtype
         , backend = text_encoder_options.backend, params_backend = text_encoder_options.params_backend
         , split_mode = text_encoder_options.split_mode
-        , flash_attn_mode = text_encoder_options.flash_attn_mode
+        , attn_type = text_encoder_options.attn_type
         , conv_direct_mode = text_encoder_options.conv_direct_mode
         , model_args = model_args
         , tensor_type_rules = tensor_type_rules
@@ -2378,7 +2363,7 @@ static constexpr char dgl_loader_block[] = R"(
             , family = family, wtype = wtype
             , backend = vae_options.backend, params_backend = vae_options.params_backend
             , split_mode = vae_options.split_mode
-            , flash_attn_mode = vae_options.flash_attn_mode
+            , attn_type = vae_options.attn_type
             , conv_direct_mode = vae_options.conv_direct_mode
             , model_args = model_args
             , tensor_type_rules = tensor_type_rules)
@@ -2387,7 +2372,7 @@ static constexpr char dgl_loader_block[] = R"(
             , family = family, wtype = wtype
             , backend = vae_options.backend, params_backend = vae_options.params_backend
             , split_mode = vae_options.split_mode
-            , flash_attn_mode = vae_options.flash_attn_mode
+            , attn_type = vae_options.attn_type
             , conv_direct_mode = vae_options.conv_direct_mode
             , model_args = model_args
             , tensor_type_rules = tensor_type_rules
@@ -2504,7 +2489,7 @@ static sd_ctx_t* create_sd_context(const LoadParams& lp, const std::set<std::str
     }
     sd_opt_check("eager_load", sd_opt_set_bool(opt, "eager_load", true));
     sd_opt_check("lora_apply_mode", sd_opt_set_string(opt, "lora_apply_mode", sd_lora_apply_mode_name(lp.lora_apply_mode)));
-    sd_opt_check("flash_attn_mode", sd_opt_set_string(opt, "flash_attn_mode", lp.flash_attn_mode.c_str()));
+    sd_opt_check("attn_type", sd_opt_set_string(opt, "attn_type", lp.attn_type.c_str()));
     for (const auto& f : load_str) {
         if (f.out != nullptr && !(lp.*f.p).empty()) {
             sd_opt_check(f.out, sd_opt_set_string(opt, f.out, (lp.*f.p).c_str()));
@@ -2830,13 +2815,12 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
         }
     }
 
-    set_preview_images(0);
-
-    sd_set_progress_callback(progress_callback, nullptr);
-    sd_set_generation_progress_callback(new_params->sd_ctx, generation_progress_callback, nullptr);
-    if (sd_dgl_ctx_t* dgl_ctx = sd_ctx_get_dgl_ctx(new_params->sd_ctx)) {
-        sd_dgl_ctx_set_progress_callback(dgl_ctx, generation_progress_callback, nullptr);
-    }
+    // A single registration covers both the C API and the DGL path: the
+    // borrowed DGL context shares the context's callback registration.
+    // Preview stays disabled until a generation re-registers it; the model
+    // components were preloaded above, before this registration, so their
+    // loading bar was rendered by the library's built-in console progress.
+    set_progress_callback(new_params->sd_ctx, false);
 
     {
         std::lock_guard<std::mutex> lock(g_sd_params_mux);
@@ -3292,11 +3276,7 @@ void sdtype_abort_generation() {
         std::lock_guard<std::mutex> lock(geninfo.mux);
         geninfo.aborted = true;
         geninfo.gendata.status = 0;
-        geninfo.gendata.preview = "";
-        geninfo.preview_imgs.clear();
-        geninfo.preview_dirty = false;
-        geninfo.preview_requested = false;
-        geninfo.preview_enabled = false;
+        release_preview_frames();
     }
     {
         std::lock_guard<std::mutex> lock(g_sd_params_mux);
@@ -3367,9 +3347,7 @@ static const GenBool gen_bool[] = {
     {"flip_mask",         nullptr,                               &SDGenParams::img_flip_mask},
     {"upscale",           nullptr,                               &SDGenParams::upscale},
     {"remove_limits",     nullptr,                               &SDGenParams::remove_limits},
-    {"preview_on_demand", nullptr,                               &SDGenParams::preview_on_demand},
-    {"preview_resize_on_callback", nullptr,                      &SDGenParams::preview_resize_on_callback},
-    {"preview_encode_on_callback", nullptr,                      &SDGenParams::preview_encode_on_callback},
+    {"preview_enabled",   nullptr,                               &SDGenParams::preview_enabled},
 };
 static const GenVecStr gen_vec_str[] = {
     {"ref_audios",        nullptr,                               &SDGenParams::vid_ref_audios},
@@ -3932,14 +3910,11 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             {
                 std::lock_guard<std::mutex> lock(geninfo.mux);
                 geninfo.gendata.status = 0;
-                geninfo.gendata.preview = "";
-                geninfo.preview_imgs.clear();
-                geninfo.preview_dirty = false;
-                geninfo.preview_requested = false;
-                geninfo.preview_enabled = false;
+                release_preview_frames();
                 geninfo.aborted = false;
             }
-            set_preview_images(0);
+            // the run is over and the context is idle: drop the preview options
+            set_progress_callback(sd_params ? sd_params->sd_ctx : nullptr, false);
         }
     } cleanup_info_on_exit;
 
@@ -4006,27 +3981,16 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         std::lock_guard<std::mutex> lock(geninfo.mux);
         geninfo.start_time = std::chrono::steady_clock::now();
         geninfo.steps = sd_field_value_or(gp.sample_steps, 20);
-        geninfo.preview_on_demand = gp.preview_on_demand;
-        geninfo.preview_resize_on_callback = gp.preview_resize_on_callback;
-        geninfo.preview_encode_on_callback = gp.preview_encode_on_callback;
-        geninfo.preview_imgs.clear();
-        geninfo.preview_dirty = false;
-        geninfo.preview_requested = false;
-        geninfo.preview_enabled = false;
+        geninfo.preview_enabled = gp.preview_enabled;
+        release_preview_frames();
         geninfo.aborted = false;
         geninfo.gendata = {};
         geninfo.gendata.status = 1;
-        if (geninfo.preview_on_demand) {
-            // the old mode always clamps and encodes in the callback; the
-            // decoding knobs only select among the fixed-callback modes
-            geninfo.preview_resize_on_callback = true;
-            geninfo.preview_encode_on_callback = true;
-            set_preview_images(1);
-        } else {
-            geninfo.preview_enabled = true;
-            set_preview_images(2);
-        }
     }
+
+    // Register the progress callback while the context is idle: the preview
+    // options are copied into the run and stay fixed for its whole duration
+    set_progress_callback(sd_params->sd_ctx, gp.preview_enabled);
 
     sd_ctx_t* sd_ctx = sd_params->sd_ctx; // protected by no_concurrency mutex
 
@@ -4409,68 +4373,20 @@ static std::string encode_preview_frames(const KcppImages& images)
     return clamped.gif_base64(16);
 }
 
-static void step_callback(int step, int frame_count, const sd_tensor_t* const* frames, bool is_noisy, void* data)
+// Retains the denoised preview frames that ride on the "sampling" progress
+// event; the consumer converts them to base64 on demand. The caller holds
+// geninfo.mux.
+static void handle_preview_frames(const sd_tensor_t* const* frames, int frame_count)
 {
-    step = step < 0 ? -step : step;
-    std::lock_guard<std::mutex> lock(geninfo.mux);
-    if (geninfo.aborted) {
+    if (frames == nullptr || frame_count <= 0) {
         return;
     }
-    double step_time = get_time_delta(geninfo.start_time);
-
-    bool should_encode_preview = false;
-    {
-        if (geninfo.gendata.status <= 1) {
-            geninfo.gendata.status = 2;
-            if (geninfo.preview_on_demand) {
-                if (geninfo.preview_requested && !geninfo.preview_enabled) {
-                    geninfo.preview_enabled = true;
-                    set_preview_images(2);
-                } else {
-                    set_preview_images(0);
-                }
-            }
-        }
-        geninfo.gendata.step = is_noisy ? 0 : step;
-        geninfo.gendata.step_time = step_time;
-        should_encode_preview = !is_noisy && geninfo.preview_enabled;
-    }
-
-    if (!should_encode_preview) {
-        return;
-    }
-
-    if (frames != nullptr && frame_count > 0) {
-        if (geninfo.preview_encode_on_callback) {
-            // clamp and encode here; the consumer just copies gendata.preview
-            KcppImages::from_tensors(geninfo.preview_imgs, frames, frame_count,
-                                     preview_max_dimension);
-            if (!geninfo.preview_imgs.empty()) {
-                geninfo.gendata.preview =
-                    encode_preview_frames(geninfo.preview_imgs);
-            }
-            geninfo.preview_dirty = false;
-        } else {
-            // persist the frames; the consumer encodes them (clamping first
-            // unless that was already done here)
-            KcppImages::from_tensors(geninfo.preview_imgs, frames, frame_count,
-                                     geninfo.preview_resize_on_callback
-                                         ? preview_max_dimension : 0);
-            geninfo.preview_dirty = !geninfo.preview_imgs.empty();
-        }
-    }
-
-    {
-        geninfo.gendata.step = step;
-        geninfo.gendata.step_time = step_time;
-    }
-}
-
-void sdtype_request_ongoing_generation_preview()
-{
-    std::lock_guard<std::mutex> lock(geninfo.mux);
-    if (!geninfo.aborted && geninfo.gendata.status != 0 && !geninfo.preview_requested) {
-        geninfo.preview_requested = true;
+    // the event frames are borrowed until the callback returns; retain them
+    // so the consumer can convert them later
+    release_preview_frames();
+    geninfo.preview_frames.reserve(frame_count);
+    for (int i = 0; i < frame_count; ++i) {
+        geninfo.preview_frames.emplace_back(sd_tensor_retain(frames[i]), sd_tensor_free);
     }
 }
 
@@ -4578,7 +4494,7 @@ sd_info_outputs sdtype_get_info()
     return output;
 }
 
-sd_info_outputs sdtype_get_ongoing_generation_info()
+sd_info_outputs sdtype_get_ongoing_generation_info(int preview)
 {
     double elapsed_time = 0.0;
     int steps = 0;
@@ -4587,15 +4503,21 @@ sd_info_outputs sdtype_get_ongoing_generation_info()
         std::lock_guard<std::mutex> lock(geninfo.mux);
         gendata = geninfo.gendata;
         steps = geninfo.steps;
-        if (!geninfo.preview_encode_on_callback && geninfo.preview_dirty) {
-            // step_callback only persisted the frames; build the base64 here,
-            // while holding the lock, so the frames aren't duplicated outside
-            // it (this typically overlaps with the next generation step, which
-            // takes far longer than the encoding)
-            geninfo.gendata.preview =
-                encode_preview_frames(geninfo.preview_imgs);
-            gendata.preview = geninfo.gendata.preview;
-            geninfo.preview_dirty = false;
+        if (preview && !geninfo.preview_frames.empty()) {
+            // convert and encode the retained frames here, while holding the
+            // lock: the frames are released right after, so the encode and
+            // the release must not race with the next step replacing them
+            // (this typically overlaps with the next generation step, which
+            // takes far longer than the encoding). When skipping, the frames
+            // are left retained for a later call that wants the preview
+            KcppImages imgs;
+            KcppImages::from_tensors(imgs, geninfo.preview_frames,
+                                     preview_max_dimension);
+            release_preview_frames();
+            if (!imgs.empty()) {
+                geninfo.gendata.preview = encode_preview_frames(imgs);
+                gendata.preview = geninfo.gendata.preview;
+            }
         }
         if (gendata.status != 0) {
             elapsed_time = get_time_delta(geninfo.start_time);
@@ -4617,7 +4539,7 @@ sd_info_outputs sdtype_get_ongoing_generation_info()
         j["status"] = "idle";
     else
         j["status"] = "UNKNOWN";
-    j["preview"] = gendata.preview;
+    j["preview"] = preview ? gendata.preview : "";
 
     static thread_local std::string recent_info;
     recent_info = j.dump();

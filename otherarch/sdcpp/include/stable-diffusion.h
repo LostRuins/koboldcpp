@@ -67,32 +67,6 @@ SD_API const char* sd_get_last_error(void);
 // Returns NULL on failure; see sd_get_last_error().
 SD_API const char* sd_get_generation_metadata(const char* source);
 
-typedef enum {
-    SD_METADATA_READ_JSON       = 1u << 0,
-    SD_METADATA_READ_RAW        = 1u << 1,
-    SD_METADATA_READ_BRIEF      = 1u << 2,
-    SD_METADATA_READ_STRUCTURAL = 1u << 3,
-} sd_metadata_read_flags_t;
-
-// Reads container metadata without loading a model. Flags may be ORed together;
-// zero selects the default text report. Returns NULL on failure.
-// Borrowed until the next call to this function on the same thread.
-SD_API const char* sd_read_metadata(const char* path, uint32_t flags);
-
-typedef enum {
-    SD_METADATA_PNG,
-    SD_METADATA_JPEG,
-    SD_METADATA_XMP,
-    SD_METADATA_AVI,
-} sd_metadata_format_t;
-
-// Builds PNG iTXt chunks, JPEG COM segments, UTF-8 XMP or an AVI INFO chunk.
-// PNG/JPEG/XMP contain the DGL source and inferred infotext; AVI stores source.
-// Does not write files. Borrowed bytes remain valid until the next call to this
-// function on the same thread. Empty source succeeds with NULL, 0.
-// Output pointers are required and cleared on failure.
-SD_API sd_status_t sd_get_metadata_chunk(const char* source, sd_metadata_format_t format, const void** data_out, size_t* size_out);
-
 // File access for generation and DGL contexts
 
 typedef enum {
@@ -134,6 +108,9 @@ SD_API sd_tensor_t* sd_tensor_create(
     const void* data,
     size_t data_size);
 
+// Creates an immutable tensor by copying consecutive equal-sized chunks.
+SD_API sd_tensor_t* sd_tensor_create_from_chunks(sd_tensor_type_t type, size_t rank, const int64_t* shape, const void* const* chunks, size_t chunk_count, size_t chunk_bytes);
+
 // retain returns the same immutable handle with one additional ownership reference.
 SD_API sd_tensor_t* sd_tensor_retain(const sd_tensor_t* tensor);
 SD_API void sd_tensor_free(sd_tensor_t* tensor);
@@ -146,6 +123,21 @@ SD_API const void* sd_tensor_data(const sd_tensor_t* tensor);
 // Saves a NumPy .npy file. NumPy shape is the reverse of sd_tensor shape.
 // Failures use sd_get_last_error().
 SD_API bool sd_tensor_save(const sd_tensor_t* tensor, const char* path);
+
+// Decodes a video held in memory as the DGL video::load operation reads a file: AVI (RGB or
+// MJPEG), animated WebP and independent-frame VP8 WebM are built in, and other formats use
+// the FFmpeg fallback when it is available. fps is at most 1000000; 0 keeps the source
+// frame rate and fails when the input has no fixed rate. max_frames 0 keeps every frame.
+// frames_out receives U8 [3,W,H,T]. With samples_out, the soundtrack is returned as
+// F32 [C,N] with its rate in *sample_rate_out, or NULL when the input has none.
+// Free returned tensors with sd_tensor_free. Failures use sd_get_last_error().
+SD_API sd_status_t sd_video_decode(const void* data,
+                                   size_t size,
+                                   int fps,
+                                   size_t max_frames,
+                                   sd_tensor_t** frames_out,
+                                   sd_tensor_t** samples_out,
+                                   uint32_t* sample_rate_out);
 
 // Options
 
@@ -211,14 +203,17 @@ SD_API sd_status_t sd_opt_unset(sd_opt_t* params, const char* key);
 SD_API sd_status_t sd_ctx_create(const sd_ctx_opt_t* params, sd_ctx_t** ctx_out);
 SD_API void sd_ctx_free(sd_ctx_t* ctx);
 // Borrows the context used for generation, or returns NULL if ctx is NULL.
-// It shares component caches and can run scripts between generation calls.
+// It shares component caches and callback registrations for progress and file
+// access. It can run scripts between generation calls.
 // Its lifetime is tied to ctx. Do not pass it to sd_dgl_ctx_free().
 SD_API sd_dgl_ctx_t* sd_ctx_get_dgl_ctx(sd_ctx_t* ctx);
 // Copies the new model configuration into an idle context. The execution
 // settings, callbacks, and DGL component cache belong to the existing context.
 // Returns SD_STATUS_BUSY during generation, DGL execution, or a model probe.
 SD_API sd_status_t sd_ctx_set_model_options(sd_ctx_t* ctx, const sd_ctx_opt_t* params);
-// Applies to generated programs and model probing. Register or clear while idle.
+// Applies to generated programs, model probing and scripts run on the borrowed
+// DGL context. Register or clear while idle. Returns SD_STATUS_BUSY during
+// generation, script execution or model probing. A NULL callback clears it.
 SD_API sd_status_t sd_ctx_set_file_access_callback(sd_ctx_t* ctx, sd_dgl_file_access_cb_t callback, void* userdata);
 
 SD_API sd_status_t sd_generate_image(sd_ctx_t* ctx, const sd_img_gen_opt_t* params, sd_result_t** result_out);
@@ -229,6 +224,10 @@ SD_API bool sd_ctx_supports_video_generation(const sd_ctx_t* sd_ctx);
 
 // Probes model metadata lazily; returns a static string, or "Unknown" on error.
 SD_API const char* sd_get_model_version_name(const sd_ctx_t* sd_ctx);
+// Returns the frame count a video request for `frames` produces (Wan, for example, aligns
+// 6 to 9), or 0 on error or when it does not fit in an int. model_options NULL uses the
+// context's model; otherwise those model options are inspected without changing the context.
+SD_API int sd_ctx_get_video_frame_count(sd_ctx_t* sd_ctx, const sd_ctx_opt_t* model_options, int frames);
 
 enum sd_cancel_mode_t {
     // Stop the current generation as soon as possible.
@@ -282,51 +281,74 @@ enum sd_log_level_t {
 };
 
 typedef void (*sd_log_cb_t)(enum sd_log_level_t level, const char* text, void* data);
-SD_API void sd_set_log_callback(sd_log_cb_t sd_log_cb, void* data);
+// Set use_output_thread to queue callbacks on the library's output thread.
+// Otherwise, each callback runs on its emitting thread and may run concurrently
+// with other log callbacks. A NULL callback clears the registration.
+// Ordinary calls drain queued logs and wait for the previous callback to finish.
+// Calls from a log callback or the output thread skip these waits and discard
+// pending deliveries to the previous callback. Keep its data valid until any
+// invocations already in flight finish. Call outside locks the callback may need.
+SD_API void sd_set_log_callback(sd_log_cb_t sd_log_cb, void* data, bool use_output_thread);
 
-typedef void (*sd_progress_cb_t)(int step, int steps, float time, void* data);
-SD_API void sd_set_progress_callback(sd_progress_cb_t cb, void* data);
+typedef struct {
+    int frame_count;
+    const sd_tensor_t* const* frames;
+} sd_progress_frames_t;
+
+typedef struct {
+    int sample_pass;
+    float step_seconds;
+    sd_progress_frames_t denoised;
+    sd_progress_frames_t noisy;
+} sd_sampling_progress_t;
+
+typedef struct {
+    uint64_t bytes_processed;
+    float elapsed_seconds;
+} sd_loading_progress_t;
 
 typedef struct {
     const char* stage;
     const char* detail;
     const char* unit;
-    int sample_pass;
     int64_t completed;
     int64_t total;
+    // "sampling" carries sd_sampling_progress_t. Counted "loading" carries
+    // sd_loading_progress_t.
+    // NULL when there is no payload. Only interpret data for a recognized stage.
+    const void* stage_data;
 } sd_generation_progress_t;
 typedef void (*sd_generation_progress_cb_t)(const sd_generation_progress_t* progress, void* data);
 
-// Context-local generation events, independent of preview and the legacy progress callback.
-// Strings and the event are valid only during the synchronous callback. Callbacks must not throw.
-// total == 0 means unknown; sample_pass counts from 1 since callback registration.
-// Register/clear only while the context is idle. Passing NULL clears the callback.
-SD_API void sd_set_generation_progress_callback(sd_ctx_t* ctx, sd_generation_progress_cb_t cb, void* data);
+typedef struct {
+    // NULL or "none" disables previews. Other modes are "proj", "tae" and "vae".
+    const char* mode;
+    // A positive interval N selects every Nth logical step. A negative interval
+    // selects logical step -interval. Zero selects the first pass's final step.
+    int interval;
+    bool denoised;
+    bool noisy;
+} sd_preview_options_t;
 
 typedef struct {
-    int sample_pass;
-    int total_steps;
-} sd_preview_info_t;
+    bool console_progress;
+    sd_preview_options_t preview;
+} sd_progress_options_t;
 
-// Frames are borrowed during the callback; retain a tensor to keep its snapshot.
-typedef void (*sd_preview_cb_t)(int step, int frame_count, const sd_tensor_t* const* frames, bool is_noisy, void* data);
-
-// In each sampling pass, a positive interval previews every Nth denoiser step, while a
-// negative interval previews only completed logical step -interval. Zero previews the final
-// completed step of the first sampling pass (base-resolution or high-noise).
-// Mode is "none", "proj", "tae" or "vae"; invalid input preserves registration.
-SD_API sd_status_t sd_set_preview_callback(
-    sd_preview_cb_t cb,
-    const char* mode,
-    int interval,
-    bool denoised,
-    bool noisy,
-    void* data);
-
-// Query from a preview callback. Passes are numbered from 1 since the last
-// sd_set_preview_callback call; total_steps is the actual count in that pass.
-// Both fields are zero before sampling starts.
-SD_API sd_preview_info_t sd_get_preview_info();
+// Register or clear while idle. A NULL callback clears registration and ignores
+// options. When registering, a NULL options pointer uses defaults. Options are
+// copied. Invalid options preserve the previous registration. Built-in progress
+// is shown when no callback is registered or console_progress is true.
+// Callbacks run synchronously on the executing thread and must not throw.
+// The event, strings, payloads and frames are borrowed until the callback
+// returns. Use sd_tensor_retain() to keep a frame. total == 0 means unknown.
+// Each sampling pass starts at completed == 0 and reports each completed logical
+// step once. sample_pass counts from 1 per request, including across batch images.
+SD_API sd_status_t sd_ctx_set_progress_callback(
+    sd_ctx_t* ctx,
+    sd_generation_progress_cb_t callback,
+    void* userdata,
+    const sd_progress_options_t* options);
 
 // Resolves <image:source> markers. The returned U8 [C,W,H] tensor is borrowed
 // and copied before the next callback. Register/clear while ctx is idle.
@@ -342,6 +364,12 @@ SD_API void sd_set_backend_eval_callback(sd_graph_eval_callback_t cb, void* data
 
 SD_API sd_status_t sd_upscaler_create(const sd_upscaler_opt_t* opt, sd_upscaler_t** out);
 SD_API void sd_upscaler_free(sd_upscaler_t* upscaler);
+// Same registration and console progress options as sd_ctx_set_progress_callback.
+SD_API sd_status_t sd_upscaler_set_progress_callback(
+    sd_upscaler_t* upscaler,
+    sd_generation_progress_cb_t callback,
+    void* userdata,
+    const sd_progress_options_t* options);
 SD_API sd_status_t sd_upscale(sd_upscaler_t* upscaler, const sd_upscale_opt_t* opt, sd_result_t** out);
 SD_API int sd_upscaler_get_scale(const sd_upscaler_t* upscaler);
 
@@ -360,63 +388,63 @@ SD_API sd_dgl_ctx_t* sd_dgl_ctx_create_once(void);
 SD_API void sd_dgl_ctx_free(sd_dgl_ctx_t* ctx);
 // Sets options on an idle context: max_vram, max_ram, conditioning_cache_size, batched_cfg,
 // n_threads, auto_fit, enable_mmap, eager_load, disable_prefetch, disable_segmented_compute,
-// embed_metadata (default on; controls generation metadata in DGL image/video saves),
-// console_progress (default off; keeps built-in progress output alongside callbacks).
+// embed_metadata (default on; controls generation metadata in DGL image/video saves).
 // Threading, placement and weight-loading options invalidate cached models when changed.
 SD_API bool sd_dgl_ctx_set(sd_dgl_ctx_t* ctx, const char* key, const char* value);
 
-// Releases idle GPU staging buffers that have RAM originals.
-// Clears idle buffer caches on supported backends.
-// Returns SD_STATUS_BUSY during DGL execution or generation.
-SD_API sd_status_t sd_dgl_ctx_release_staging(sd_dgl_ctx_t* ctx);
 // Unloads cached model components and clears idle buffer caches on supported backends.
 // The context keeps its settings and callbacks.
 // Subsequent requests reload components as needed. Returns SD_STATUS_BUSY during execution.
 SD_API sd_status_t sd_dgl_ctx_unload_models(sd_dgl_ctx_t* ctx);
 
-// Optional per-context callback. A null callback restores unrestricted file access.
-SD_API bool sd_dgl_ctx_set_file_access_callback(sd_dgl_ctx_t* ctx, sd_dgl_file_access_cb_t callback, void* userdata);
+// Same registration contract as sd_ctx_set_file_access_callback. A NULL
+// callback restores file access according to the process's permissions.
+SD_API sd_status_t sd_dgl_ctx_set_file_access_callback(sd_dgl_ctx_t* ctx, sd_dgl_file_access_cb_t callback, void* userdata);
 
-// Callbacks run synchronously on the executing thread. Set or clear while idle.
-// Pass counts start at 1 in each run. Data supplied by the library is borrowed
-// until the callback returns. Callbacks may request cancellation and must not throw.
-typedef void (*sd_dgl_preview_cb_t)(
-    const sd_preview_info_t* info,
-    int step,
-    int frame_count,
-    const sd_tensor_t* const* frames,
-    bool is_noisy,
-    void* userdata);
-SD_API sd_status_t sd_dgl_ctx_set_progress_callback(sd_dgl_ctx_t* ctx, sd_generation_progress_cb_t callback, void* userdata);
-// Modes: none, proj, tae, vae. Pass NULL as callback to clear.
-// Sampling uses projection previews by default. Positive intervals count
-// completed logical steps; supply preview(decoder=...) for tae or vae decoding.
-SD_API sd_status_t sd_dgl_ctx_set_preview_callback(
+// Same callback contract as sd_ctx_set_progress_callback. In DGL scripts,
+// supply preview(decoder=...) for decoder-based previews.
+SD_API sd_status_t sd_dgl_ctx_set_progress_callback(
     sd_dgl_ctx_t* ctx,
-    sd_dgl_preview_cb_t callback,
-    const char* mode,
-    int interval,
-    bool denoised,
-    bool noisy,
-    void* userdata);
+    sd_generation_progress_cb_t callback,
+    void* userdata,
+    const sd_progress_options_t* options);
+
+typedef enum {
+    SD_DGL_INPUT_TENSOR,
+    SD_DGL_INPUT_BYTES,
+    SD_DGL_INPUT_STRING,
+} sd_dgl_input_kind_t;
 
 typedef struct {
     const char* name;
-    const sd_tensor_t* tensor;
-} sd_dgl_tensor_input_t;
+    sd_dgl_input_kind_t kind;
+    union {
+        const sd_tensor_t* tensor;
+        struct {
+            const void* data;
+            size_t size;
+        } bytes;
+        const char* string;
+    } value;
+} sd_dgl_input_t;
 
 // Checks syntax and types without creating a context or loading models.
 // Set allow_tensor_inputs to accept named tensor parameters in fn main(name, ...).
 SD_API sd_status_t sd_dgl_check(const char* source, bool allow_tensor_inputs);
 
+// Checks source with the same named bindings as sd_dgl_run, without a context,
+// copying input values, or loading models.
+SD_API sd_status_t sd_dgl_check_inputs(const char* source, const sd_dgl_input_t* inputs, size_t input_count);
+
 // Compiles source once per call, binds inputs and executes in the required context.
-// Supply every declared tensor parameter exactly once, or NULL, 0 for no inputs.
-// The run retains tensors as needed; result tensors can share their storage.
+// Supply every main parameter exactly once, or NULL, 0 for no inputs.
+// The run retains tensors and copies strings and byte inputs. Strings are
+// NUL-terminated. Byte inputs can contain NUL.
 // On failure, *result_out is NULL. Compare the return value with SD_STATUS_OK.
 SD_API sd_status_t sd_dgl_run(
     sd_dgl_ctx_t* ctx,
     const char* source,
-    const sd_dgl_tensor_input_t* inputs,
+    const sd_dgl_input_t* inputs,
     size_t input_count,
     sd_dgl_result_t** result_out);
 // Thread-safe. Requests cooperative cancellation of the current run only,
@@ -557,6 +585,11 @@ SD_API void disable_imatrix_collection(void);
 // assignment specs. Returns the number of bytes required, excluding the null
 // terminator. Passing nullptr or buffer_size 0 only queries the required size.
 SD_API size_t sd_list_devices(char* buffer, size_t buffer_size);
+// Report the free and total memory in bytes of the device named `device`, a
+// name from sd_list_devices such as CUDA0. The figures come from the backend
+// and may be estimates; both are zero when the backend has none available.
+// Returns false if the device is not found or a pointer is null.
+SD_API bool sd_device_memory(const char* device, size_t* free_bytes, size_t* total_bytes);
 
 // Register comma-separated RPC endpoints (host:port) before listing devices.
 // Repeated endpoints are safe; nullptr or an empty string is a no-op.

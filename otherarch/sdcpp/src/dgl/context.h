@@ -34,6 +34,7 @@ namespace sd::dgl {
         std::mutex mutex;
         RunEvents* active_run = nullptr;
         bool generating       = false;
+        bool probing_model    = false;
         RunCallbacks callbacks;
         FileAccessPolicy file_access;
         std::shared_ptr<SDBackendPool> backends = std::make_shared<SDBackendPool>();
@@ -69,6 +70,7 @@ namespace sd::dgl {
         Value cache_resource(ResourceKey identity, std::string revision, std::string lora_revision, ModelLoader::Dependencies dependencies, Value value, uint64_t last_use);
         bool auto_fit_ = true;
         models::ModelExecutionOptions model_execution_;
+        SDBackendAssignment linear_type_;
         size_t conditioning_cache_size_;
         void set_model_execution_option(const std::string& key, const std::string& value);
     };

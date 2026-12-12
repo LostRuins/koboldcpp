@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 #include "core/ggml_extend.h"
 #include "core/option_types.h"
 #include "core/util.h"
+#include "model/vae/geometry.hpp"
 
 static thread_local char last_error[512] = {};
 
@@ -60,17 +62,6 @@ enum sd_type_t str_to_sd_type(const char* str) {
     return SD_TYPE_COUNT;
 }
 
-sd_status_t sd_set_preview_callback(sd_preview_cb_t cb, const char* mode, int interval, bool denoised, bool noisy, void* data) {
-    sd::api::clear_error();
-    if (!mode)
-        return sd::api::error(SD_STATUS_INVALID_ARGUMENT, "preview.mode", "mode is required");
-    const auto parsed = str_to_preview(mode);
-    if (parsed == PREVIEW_COUNT)
-        return sd::api::error(SD_STATUS_INVALID_ARGUMENT, "preview.mode", "unknown preview mode");
-    sd_set_preview_callback_impl(cb, parsed, interval, denoised, noisy, data);
-    return SD_STATUS_OK;
-}
-
 void sd_set_prompt_image_callback(sd_ctx_t* ctx, sd_prompt_image_cb_t callback, void* data) {
     if (!ctx || !ctx->engine)
         return;
@@ -82,16 +73,16 @@ void sd_set_prompt_image_callback(sd_ctx_t* ctx, sd_prompt_image_cb_t callback, 
     }
 }
 
-void sd_set_generation_progress_callback(sd_ctx_t* ctx, sd_generation_progress_cb_t callback, void* data) {
-    if (!ctx || !ctx->engine)
-        return;
-    auto& engine = *ctx->engine;
-    std::lock_guard<std::recursive_mutex> lock(engine.mutex);
-    if (!engine.executing) {
-        engine.progress      = callback;
-        engine.progress_data = data;
-        engine.sample_pass   = 0;
-    }
+sd_status_t sd_ctx_set_progress_callback(sd_ctx_t* ctx, sd_generation_progress_cb_t callback, void* userdata, const sd_progress_options_t* options) {
+    return sd::api::call([&] {
+        if (!ctx || !ctx->engine)
+            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "context is required");
+        auto& engine = *ctx->engine;
+        std::unique_lock<std::recursive_mutex> lock(engine.mutex, std::try_to_lock);
+        if (!lock.owns_lock() || engine.executing)
+            return sd::api::error(SD_STATUS_BUSY, nullptr, "context is busy");
+        return sd_dgl_ctx_set_progress_callback(&engine.execution, callback, userdata, options);
+    });
 }
 
 sd_status_t sd_ctx_create(const sd_ctx_opt_t* options, sd_ctx_t** out) {
@@ -127,7 +118,6 @@ static sd_status_t set_model_options(sd_ctx_t* context, const sd_ctx_opt_t* opti
         sd::api::GenerationRun replacement(engine);
         sd::api::GenerationModel candidate(sd::api::copy_options(options), sd::api::Context);
         if (kind != SD_RESULT_INVALID) {
-            sd::FileAccessScope access(engine.file_access);
             const bool video = kind == SD_RESULT_VIDEO;
             if (!sd::api::supports_generation(candidate.definition(engine), video))
                 return sd::api::error(SD_STATUS_UNSUPPORTED, nullptr, video ? "selected model does not support vid_gen" : "selected model does not support img_gen");
@@ -174,7 +164,6 @@ static const ModelDefinition* context_definition(const sd_ctx_t* context) {
         if (family != VERSION_COUNT) {
             definition = find_model_definition(family);
         } else {
-            sd::FileAccessScope access(engine.file_access);
             definition = &engine.model.definition(engine);
         }
         sd::api::clear_error();
@@ -199,6 +188,30 @@ const char* sd_get_model_version_name(const sd_ctx_t* context) {
     return definition ? definition->name : "Unknown";
 }
 
+int sd_ctx_get_video_frame_count(sd_ctx_t* context, const sd_ctx_opt_t* model_options, int frames) {
+    if (frames <= 0)
+        return 0;
+    const ModelDefinition* definition = nullptr;
+    if (!model_options) {
+        definition = context_definition(context);
+    } else {
+        sd::api::call([&] {
+            if (!context || !context->engine)
+                return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "context is required");
+            auto& engine = *context->engine;
+            sd::api::GenerationModel candidate(sd::api::copy_options(model_options), sd::api::Context);
+            definition = &candidate.definition(engine);
+            sd::api::clear_error();
+            return SD_STATUS_OK;
+        },
+                      SD_STATUS_LOAD_FAILED);
+    }
+    if (!definition)
+        return 0;
+    const int64_t aligned = sd::vae::aligned_frame_count(definition->version, frames);
+    return aligned <= std::numeric_limits<int>::max() ? int(aligned) : 0;
+}
+
 sd_status_t sd_ctx_set_file_access_callback(sd_ctx_t* context, sd_dgl_file_access_cb_t callback, void* data) {
     return sd::api::call([&] {
         if (!context || !context->engine)
@@ -207,8 +220,7 @@ sd_status_t sd_ctx_set_file_access_callback(sd_ctx_t* context, sd_dgl_file_acces
         std::unique_lock<std::recursive_mutex> lock(engine.mutex, std::try_to_lock);
         if (!lock.owns_lock() || engine.executing)
             return sd::api::error(SD_STATUS_BUSY, nullptr, "context is busy");
-        engine.file_access = {callback, data};
-        return SD_STATUS_OK;
+        return sd_dgl_ctx_set_file_access_callback(&engine.execution, callback, data);
     });
 }
 

@@ -6,18 +6,30 @@
 #include <cstdint>
 #include <iterator>
 #include <mutex>
+#include <set>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "model/adapter/lora.hpp"
+#include "model/adapter/lora_merge.h"
+#include "weights/accounting.h"
+#include "weights/capacity.h"
+#include "weights/weight_copy.h"
+#include "weights/weight_reader.h"
 
 static size_t aligned_offset(const void* buffer, size_t offset, size_t alignment) {
     GGML_ASSERT(alignment != 0 && (alignment & (alignment - 1)) == 0);
     size_t align = (alignment - ((reinterpret_cast<uintptr_t>(buffer) + offset) % alignment)) % alignment;
     return offset + align;
 }
+
+using sd::weights::BackendBuffer;
+using HostWeightCopies = sd::weights::WeightCopies;
+using sd::weights::copy_weights;
+using sd::weights::weight_copy_bytes;
 
 static bool lora_specs_equal(const std::vector<ModelManager::LoraSpec>& lhs,
                              const std::vector<ModelManager::LoraSpec>& rhs) {
@@ -35,10 +47,6 @@ static bool lora_specs_equal(const std::vector<ModelManager::LoraSpec>& lhs,
         }
     }
     return true;
-}
-
-static std::string lora_id(const ModelManager::LoraSpec& lora) {
-    return lora.is_high_noise ? "|high_noise|" + lora.path : lora.path;
 }
 
 static bool backend_supports_host_buffer(ggml_backend_t backend) {
@@ -64,9 +72,17 @@ static bool device_supports_param_op(ggml_backend_dev_t device,
     if (op == GGML_OP_NONE) {
         return true;
     }
-    if (device == nullptr || weight == nullptr || buft == nullptr || weight->buffer != nullptr) {
+    if (device == nullptr || weight == nullptr || buft == nullptr) {
         return false;
     }
+
+    // Probe a detached copy so resident weights can be checked without touching their buffer.
+    ggml_tensor probe = *weight;
+    probe.buffer      = nullptr;
+    probe.view_src    = nullptr;
+    probe.view_offs   = 0;
+    probe.data        = nullptr;
+    probe.extra       = nullptr;
 
     ggml_init_params params;
     params.mem_size   = ggml_tensor_overhead() * 2;
@@ -80,25 +96,24 @@ static bool device_supports_param_op(ggml_backend_dev_t device,
     ggml_tensor* op_tensor = nullptr;
     if (op == GGML_OP_GET_ROWS) {
         ggml_tensor* indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-        op_tensor            = ggml_get_rows(ctx, weight, indices);
+        op_tensor            = ggml_get_rows(ctx, &probe, indices);
     } else if (op == GGML_OP_CUSTOM) {
         op_tensor         = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
         op_tensor->op     = op;
-        op_tensor->src[0] = weight;
+        op_tensor->src[0] = &probe;
     }
     if (op_tensor == nullptr) {
         ggml_free(ctx);
         return false;
     }
 
-    weight->buffer = ggml_backend_buft_alloc_buffer(buft, 0);
-    if (weight->buffer == nullptr) {
+    probe.buffer = ggml_backend_buft_alloc_buffer(buft, 0);
+    if (probe.buffer == nullptr) {
         ggml_free(ctx);
         return false;
     }
     bool supported = ggml_backend_dev_supports_op(device, op_tensor);
-    ggml_backend_buffer_free(weight->buffer);
-    weight->buffer = nullptr;
+    ggml_backend_buffer_free(probe.buffer);
     ggml_free(ctx);
     return supported;
 }
@@ -119,7 +134,7 @@ bool ModelManager::remove_resource(ResourceId id) {
     if (found == resources_.end() || found->second.applying_loras_)
         return false;
     std::unordered_set<TensorState*> states;
-    for (const auto& state : tensor_states_) {
+    for (const auto& state : store_.tensor_states()) {
         if (state->resource == &found->second)
             states.insert(state.get());
     }
@@ -207,8 +222,8 @@ bool ModelManager::set_loras(Resource& resource, std::vector<LoraSpec> loras, SD
         resource.loras_ = std::move(loras);
         return true;
     }
-    if (!runtime_owners_.empty() || std::any_of(tensor_states_.begin(), tensor_states_.end(), [&](const auto& state) {
-            return state->resource == &resource && state->pin_count != 0;
+    if (!runtime_owners_.empty() || std::any_of(store_.tensor_states().begin(), store_.tensor_states().end(), [&](const auto& state) {
+            return state->resource == &resource && state->pin_count() != 0;
         })) {
         LOG_ERROR("cannot change LoRA configuration during execution");
         return false;
@@ -224,7 +239,7 @@ bool ModelManager::set_loras(Resource& resource, std::vector<LoraSpec> loras, SD
 
 std::set<std::string> ModelManager::tensor_names(const Resource& resource) const {
     std::set<std::string> names;
-    for (const auto& state : tensor_states_) {
+    for (const auto& state : store_.tensor_states()) {
         if (state->resource == &resource && state->component != ModelComponent::LoRA &&
             (!resource.shared_weights_key_.empty() || resource.model_sources_.count(state->source_file) == 0)) {
             names.insert(state->name);
@@ -297,25 +312,26 @@ bool ModelManager::register_param_tensors(Resource& resource, ModelComponent com
         if (tensor == nullptr) {
             continue;
         }
-        if (tensor_states_by_tensor_.count(tensor) != 0 || !new_tensors.insert(tensor).second) {
+        if (store_.tensor_index().count(tensor) != 0 || !new_tensors.insert(tensor).second) {
             LOG_ERROR("model manager tensor name '%s' is already registered", name.c_str());
             return false;
         }
         ggml_set_name(tensor, name.c_str());
 
-        auto state             = std::make_unique<TensorState>();
-        state->resource        = &resource;
-        state->name            = name;
-        state->tensor          = tensor;
-        state->component       = component;
-        state->source_file     = source_file;
-        state->source_version  = source_version;
-        state->sources         = find_tensor_sources(*state, sources);
-        state->is_int8_weight  = !state->sources.empty() && state->sources.front().is_int8_tensorwise;
-        state->residency_mode  = residency_mode;
-        state->compute_backend = compute_backend;
-        state->params_backend  = params_backend;
-        auto split_buffer      = resource.split_buffer_types_.find(compute_backend);
+        auto state               = std::make_unique<TensorState>();
+        state->resource          = &resource;
+        state->name              = name;
+        state->tensor            = tensor;
+        state->component         = component;
+        state->source_file       = source_file;
+        state->source_version    = source_version;
+        state->sources           = find_tensor_sources(*state, sources);
+        state->is_int8_weight    = !state->sources.empty() && state->sources.front().is_int8_tensorwise;
+        state->residency_mode    = residency_mode;
+        state->compute_backend   = compute_backend;
+        state->preferred_backend = params_backend;
+        store_.reset_location(*state);
+        auto split_buffer = resource.split_buffer_types_.find(compute_backend);
         if (allow_split_buffer && split_buffer != resource.split_buffer_types_.end()) {
             state->split_buffer_type = split_buffer->second;
         }
@@ -345,17 +361,14 @@ bool ModelManager::register_param_tensors(Resource& resource, ModelComponent com
     }
 
     resolved_tensor_states_.clear();
-    for (auto& state : new_states) {
-        TensorState* registered_state                      = state.get();
-        tensor_states_by_tensor_[registered_state->tensor] = registered_state;
-        tensor_states_.push_back(std::move(state));
-    }
+    for (auto& state : new_states)
+        store_.add_state(std::move(state));
     return true;
 }
 
 bool ModelManager::unregister_param_tensors(Resource& resource, ModelComponent component, size_t* registered_tensor_size) {
     std::unordered_set<TensorState*> states;
-    for (auto& state : tensor_states_) {
+    for (auto& state : store_.tensor_states()) {
         if (state->resource == &resource && state->component == component)
             states.insert(state.get());
     }
@@ -369,8 +382,8 @@ bool ModelManager::unregister_param_tensors(const std::vector<ggml_tensor*>& ten
 bool ModelManager::unregister_param_tensors(const std::vector<ggml_tensor*>& tensors, const Resource* resource) {
     std::unordered_set<TensorState*> states;
     for (auto tensor : tensors) {
-        auto found = tensor_states_by_tensor_.find(tensor);
-        if (found != tensor_states_by_tensor_.end()) {
+        auto found = store_.tensor_index().find(tensor);
+        if (found != store_.tensor_index().end()) {
             if (resource && found->second->resource != resource) {
                 LOG_ERROR("cannot unregister a tensor from a different model resource");
                 return false;
@@ -385,11 +398,11 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
                                             size_t* registered_tensor_size,
                                             bool keep_registration) {
     size_t released_size = 0;
-    for (auto& state : tensor_states_) {
+    for (auto& state : store_.tensor_states()) {
         if (state == nullptr || target_states.count(state.get()) == 0) {
             continue;
         }
-        if (state->pin_count > 0) {
+        if (state->pin_count() > 0) {
             LOG_ERROR("model manager cannot unregister active %s tensor '%s'",
                       model_component_name(state->component),
                       state->name.c_str());
@@ -406,7 +419,7 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
 
     std::vector<ParamsStorageBlock*> storage_blocks_to_release;
     std::unordered_set<TensorState*> affected_storage_states;
-    for (const auto& block : params_storage_blocks_) {
+    for (const auto& block : store_.storage_blocks()) {
         if (block == nullptr) {
             continue;
         }
@@ -442,25 +455,28 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
     }
     // An idle staging block must be released as a whole before unregistering any member.
     auto staging_states = target_states;
-    for (const auto& block : compute_staging_blocks_) {
+    for (const auto& block : store_.compute_blocks()) {
         const bool intersects = std::any_of(block->staged_tensors.begin(), block->staged_tensors.end(), [&](const auto& entry) {
             return entry.first && target_states.count(entry.first);
         });
         const bool idle       = std::all_of(block->staged_tensors.begin(), block->staged_tensors.end(), [](const auto& entry) {
-            return !entry.first || entry.first->pin_count == 0;
+            return !entry.first || entry.first->pin_count() == 0;
         });
         if (intersects && idle)
             for (const auto& entry : block->staged_tensors)
                 if (entry.first)
                     staging_states.insert(entry.first);
     }
-    release_compute_staging_blocks(false, &staging_states);
+    store_.release_compute_staging_blocks(false, &staging_states);
 
-    for (TensorState* state : affected_storage_states) {
+    // A target whose staging block another weight still pins keeps its staged copy.
+    auto active_states = affected_storage_states;
+    active_states.insert(target_states.begin(), target_states.end());
+    for (TensorState* state : active_states) {
         if (state == nullptr) {
             continue;
         }
-        if (state->pin_count > 0 || state->staged_to_compute_backend) {
+        if (state->pin_count() > 0 || state->staged()) {
             LOG_ERROR("model manager cannot unregister %s while tensor '%s' is active",
                       model_component_name(state->component),
                       state->name.c_str());
@@ -470,28 +486,19 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
 
     for (ParamsStorageBlock* block : storage_blocks_to_release) {
         if (block != nullptr) {
-            free_params_storage_block(*block);
-            erase_params_storage_block(block);
+            store_.free_params_storage_block(*block);
+            store_.erase_params_storage_block(block);
         }
     }
-    for (auto& block : params_storage_blocks_) {
-        if (block->shared) {
-            auto& states = block->states;
-            states.erase(std::remove_if(states.begin(), states.end(), [&](auto* state) {
-                             return target_states.count(state) != 0;
-                         }),
-                         states.end());
-        }
-    }
+    store_.leave_shared_blocks(target_states);
 
     resolved_tensor_states_.clear();
     if (keep_registration) {
         for (auto* state : target_states) {
-            state->tensor->buffer           = nullptr;
-            state->tensor->data             = nullptr;
-            state->tensor->extra            = nullptr;
-            state->loaded_to_params_backend = false;
-            state->applied_lora_epoch       = UINT64_MAX;
+            state->tensor->buffer = nullptr;
+            state->tensor->data   = nullptr;
+            state->tensor->extra  = nullptr;
+            store_.forget(*state);
         }
         return true;
     }
@@ -501,19 +508,7 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
             state->lora_int8_partner                    = nullptr;
         }
     }
-    for (auto it = tensor_states_by_tensor_.begin(); it != tensor_states_by_tensor_.end();) {
-        if (target_states.count(it->second) > 0) {
-            it = tensor_states_by_tensor_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    tensor_states_.erase(std::remove_if(tensor_states_.begin(),
-                                        tensor_states_.end(),
-                                        [&](const std::unique_ptr<TensorState>& s) {
-                                            return s == nullptr || target_states.count(s.get()) > 0;
-                                        }),
-                         tensor_states_.end());
+    store_.remove_states(target_states);
 
     if (registered_tensor_size != nullptr) {
         if (released_size > *registered_tensor_size) {
@@ -528,7 +523,7 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
 ModelManager::ResourceMemory ModelManager::resource_memory(const Resource& resource) const {
     ResourceMemory result;
     result.split = resource.layer_split_;
-    for (const auto& state : tensor_states_) {
+    for (const auto& state : store_.tensor_states()) {
         if (state->resource != &resource || !state->tensor)
             continue;
         const auto bytes = ggml_nbytes(state->tensor);
@@ -536,9 +531,20 @@ ModelManager::ResourceMemory ModelManager::resource_memory(const Resource& resou
         result.largest_tensor = std::max(result.largest_tensor, bytes);
         if (state->compute_backend && std::find(result.compute_backends.begin(), result.compute_backends.end(), state->compute_backend) == result.compute_backends.end())
             result.compute_backends.push_back(state->compute_backend);
-        result.params_backend = state->params_backend;
+        result.params_backend = state->preferred_backend;
         result.mode           = state->residency_mode;
         result.split          = result.split || state->split_buffer_type || state->tensor->view_src;
+    }
+    // Split participants are configured before every tensor is assigned to them.
+    auto add_backend = [&](ggml_backend_t backend) {
+        if (backend && std::find(result.compute_backends.begin(), result.compute_backends.end(), backend) == result.compute_backends.end())
+            result.compute_backends.push_back(backend);
+    };
+    for (auto backend : resource.layer_split_backends_)
+        add_backend(backend);
+    for (const auto& [_, devices] : resource.split_buffer_limits_) {
+        for (const auto& [backend, limit] : devices)
+            add_backend(backend);
     }
     return result;
 }
@@ -547,8 +553,8 @@ bool ModelManager::place_resource_params(Resource& resource, ggml_backend_t back
     if (resource.layer_split_)
         return false;
     std::unordered_set<TensorState*> changed;
-    for (const auto& state : tensor_states_)
-        if (state->resource == &resource && (state->params_backend != backend || state->residency_mode != mode)) {
+    for (const auto& state : store_.tensor_states())
+        if (state->resource == &resource && (state->preferred_backend != backend || state->residency_mode != mode)) {
             if (state->split_buffer_type || state->tensor->view_src)
                 return false;
             changed.insert(state.get());
@@ -556,9 +562,10 @@ bool ModelManager::place_resource_params(Resource& resource, ggml_backend_t back
     if (!changed.empty() && !unregister_tensor_states(changed, nullptr, true))
         return false;
     for (auto* state : changed) {
-        state->params_backend                = backend;
+        state->preferred_backend             = backend;
         state->residency_mode                = mode;
         state->params_follow_compute_backend = mode == ResidencyMode::Disk;
+        store_.reset_location(*state);
     }
     return true;
 }
@@ -566,31 +573,86 @@ bool ModelManager::place_resource_params(Resource& resource, ggml_backend_t back
 size_t ModelManager::next_weight_use(const TensorState& state) const {
     if (planned_next_use_.empty())
         return 0;
-    const auto found = planned_next_use_.find(state.resource->shared_weights_key_);
+    const auto found = planned_next_use_.find(resource_of(state).shared_weights_key_);
     return found == planned_next_use_.end() ? SIZE_MAX : found->second;
 }
 
 bool ModelManager::load_all_params_eagerly(const Resource& resource) {
-    std::vector<TensorState*> all_states;
-    all_states.reserve(tensor_states_.size());
-    for (const auto& s : tensor_states_) {
-        if (s->resource == &resource) {
-            all_states.push_back(s.get());
+    // Eager loading only moves file reads ahead. Weights take the highest location on their
+    // residency chain with free capacity and never reclaim resident weights; the rest load on use.
+    constexpr size_t compute_reserve = 2048ULL * 1024 * 1024;
+    std::map<ggml_backend_t, size_t> device_bytes;
+    size_t host_bytes = 0;
+    size_t candidates = 0;
+    std::vector<TensorState*> placed;
+    for (const auto& state : store_.tensor_states()) {
+        if (state->resource != &resource || should_ignore(*state) || state->sources.empty() ||
+            state->loaded() || state->staged())
+            continue;
+        ++candidates;
+        if (state->split_buffer_type) {
+            // The row split is not known yet, so every participant must have room for the whole weight.
+            const auto buft = params_buffer_type_for(*state);
+            if (!buft)
+                return false;
+            const size_t bytes = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, state->tensor), ggml_backend_buft_get_alignment(buft));
+            const auto devices = split_devices_for({state.get()});
+            const bool fits    = !devices.empty() && std::all_of(devices.begin(), devices.end(), [&](const auto& device) {
+                return check_capacity({device.first, 0, device_bytes[device.first] + bytes + compute_reserve, 0, device.second}, {},
+                                      DeviceMemoryCheck::Inspect)
+                    .fits();
+            });
+            if (fits) {
+                for (const auto& device : devices)
+                    device_bytes[device.first] += bytes;
+                placed.push_back(state.get());
+            }
+            continue;
+        }
+        if (state->tensor->view_src || !state->compute_backend) {
+            placed.push_back(state.get());
+            continue;
+        }
+        for (auto backend = home_backend(*state); backend; backend = next_residency_backend(*state, backend)) {
+            const auto buft = params_buffer_type_for(*state, backend);
+            if (!buft)
+                return false;
+            const size_t bytes = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, state->tensor), ggml_backend_buft_get_alignment(buft));
+            bool fits          = false;
+            if (ggml_backend_buft_is_host(buft)) {
+                size_t available = 0;
+                fits             = fits_host_capacity(host_bytes + bytes, true, 0, available);
+                if (fits)
+                    host_bytes += bytes;
+            } else {
+                auto& pending = device_bytes[backend];
+                fits          = check_capacity({backend, 0, pending + bytes + compute_reserve}, {}, DeviceMemoryCheck::Inspect).fits();
+                if (fits)
+                    pending += bytes;
+            }
+            if (fits) {
+                store_.move_to(*state, backend);
+                placed.push_back(state.get());
+                break;
+            }
         }
     }
-    return load_tensors_to_params_backend(all_states);
+    if (placed.size() != candidates)
+        LOG_VERBOSE("model manager eagerly loaded %zu weight tensors; the rest load on first use", placed.size());
+    return load_tensors_to_params_backend(placed);
 }
 
 bool ModelManager::validate_registered_tensors(const Resource& resource) {
     bool ok = true;
     std::vector<TensorState*> share;
-    for (const auto& state : tensor_states_) {
+    for (const auto& state : store_.tensor_states()) {
         if (state->resource != &resource)
             continue;
         bool state_ok = validate_tensor(*state);
         if (state_ok) {
             state->metadata_validated = true;
-            if (!resource.shared_weights_key_.empty() && !state->loaded_to_params_backend)
+            if (!resource.shared_weights_key_.empty() && !state->loaded() &&
+                !state->staged())
                 share.push_back(state.get());
         }
         ok = state_ok && ok;
@@ -622,7 +684,7 @@ bool ModelManager::validate_param_tensors(const std::vector<ggml_tensor*>& tenso
     return true;
 }
 
-bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states) {
+bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states, bool* capacity_failure, uintptr_t prefetch_owner) {
     std::vector<TensorState*> need_load;
     need_load.reserve(states.size());
     for (TensorState* state : states) {
@@ -635,11 +697,13 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
             }
             state->metadata_validated = true;
         }
-        if (!state->loaded_to_params_backend) {
+        if (!state->loaded() && !state->staged()) {
             need_load.push_back(state);
         }
     }
     reuse_shared_weights(need_load);
+    const auto stages_from_file = [](const TensorState* state) { return state->param_source() == ParamSource::ModelFile; };
+    need_load.erase(std::remove_if(need_load.begin(), need_load.end(), stages_from_file), need_load.end());
     if (need_load.empty()) {
         return true;
     }
@@ -648,8 +712,8 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
     if (!mmap_params(need_load, created_storage_blocks)) {
         for (ParamsStorageBlock* block : created_storage_blocks) {
             if (block != nullptr) {
-                free_params_storage_block(*block);
-                erase_params_storage_block(block);
+                store_.free_params_storage_block(*block);
+                store_.erase_params_storage_block(block);
             }
         }
         return false;
@@ -663,12 +727,13 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
         }
     }
 
-    if (!alloc_params_buffers(need_alloc, states, created_storage_blocks) ||
-        !load_tensors(need_load)) {
+    const bool allocated = alloc_params_buffers(need_alloc, states, created_storage_blocks, capacity_failure);
+    need_load.erase(std::remove_if(need_load.begin(), need_load.end(), stages_from_file), need_load.end());
+    if (!allocated || !load_tensors(need_load, need_alloc, prefetch_owner)) {
         for (ParamsStorageBlock* block : created_storage_blocks) {
             if (block != nullptr) {
-                free_params_storage_block(*block);
-                erase_params_storage_block(block);
+                store_.free_params_storage_block(*block);
+                store_.erase_params_storage_block(block);
             }
         }
         return false;
@@ -688,26 +753,27 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
         }
     }
     for (const auto& entry : prepared) {
-        LOG_VERBOSE("model manager prepared params backend buffers (%6.2f MB, %zu tensors, %zu blocks, %s) on %s",
-                    entry.second.bytes / (1024.f * 1024.f),
-                    entry.second.tensors, entry.second.blocks,
-                    ggml_backend_buft_is_host(entry.first) ? "RAM" : "VRAM",
-                    ggml_backend_buft_name(entry.first));
+        log_printf(sd::compact_segment_logs() ? SD_LOG_DEBUG : SD_LOG_VERBOSE, __FILE__, __LINE__,
+                   "model manager prepared params backend buffers (%6.2f MB, %zu tensors, %zu blocks, %s) on %s",
+                   entry.second.bytes / (1024.f * 1024.f),
+                   entry.second.tensors, entry.second.blocks,
+                   ggml_backend_buft_is_host(entry.first) ? "RAM" : "VRAM",
+                   ggml_backend_buft_name(entry.first));
     }
 
     std::set<std::string_view> shared_groups;
     bool shared_loras = false;
     for (auto* state : need_load) {
-        if (!state->resource->shared_weights_key_.empty()) {
-            shared_groups.insert(state->resource->shared_weights_key_);
+        if (!resource_of(*state).shared_weights_key_.empty()) {
+            shared_groups.insert(resource_of(*state).shared_weights_key_);
             shared_loras |= state->component == ModelComponent::LoRA;
         }
     }
     if (!shared_groups.empty()) {
         std::vector<TensorState*> share;
-        for (const auto& state : tensor_states_) {
-            if (!state->loaded_to_params_backend && state->metadata_validated &&
-                (shared_groups.count(state->resource->shared_weights_key_) != 0 ||
+        for (const auto& state : store_.tensor_states()) {
+            if (!state->loaded() && !state->staged() && state->metadata_validated &&
+                (shared_groups.count(resource_of(*state).shared_weights_key_) != 0 ||
                  (shared_loras && state->component == ModelComponent::LoRA)))
                 share.push_back(state.get());
         }
@@ -720,16 +786,215 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
 
 bool ModelManager::has_lora_int8_pair(const TensorState& state) {
     return state.lora_int8_partner &&
-           state.resource->lora_targets_.count(state.is_int8_weight ? state.name : state.lora_int8_partner->name) != 0;
+           resource_of(state).lora_targets_.count(state.is_int8_weight ? state.name : state.lora_int8_partner->name) != 0;
 }
 
 bool ModelManager::needs_lora_staging(const TensorState& state) {
     return state.component != ModelComponent::LoRA &&
-           (has_lora_int8_pair(state) || (!state.resource->shared_weights_key_.empty() &&
-                                          state.resource->lora_targets_.count(state.name) != 0));
+           (has_lora_int8_pair(state) || (!resource_of(state).shared_weights_key_.empty() &&
+                                          resource_of(state).lora_targets_.count(state.name) != 0));
 }
 
-bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorState*>& states) {
+bool ModelManager::compute_params_resident(const TensorState& state) {
+    return state.staged() ||
+           (state.param_source() == ParamSource::Backend && state.compute_backend == state.params_backend() &&
+            !needs_lora_staging(state) && state.loaded());
+}
+
+const ModelManager::CachedLoraWeight* ModelManager::reusable_lora_weight(const TensorState& state) {
+    auto current = [](const TensorState& tensor) {
+        const auto* cached = tensor.cached_lora().get();
+        return cached && cached->lora_epoch == resource_of(tensor).current_lora_epoch_ &&
+                       cached->compute_backend == tensor.compute_backend
+                   ? cached
+                   : nullptr;
+    };
+    const auto* cached = current(state);
+    if (cached && has_lora_int8_pair(state) && !current(*state.lora_int8_partner)) {
+        return nullptr;
+    }
+    return cached;
+}
+
+bool ModelManager::preserves_batch_merge(TensorState& state) const {
+    return lora_batch_spills_ && lora_batch_spills_->count(&state) &&
+           state.applied_epoch() == resource_of(state).current_lora_epoch_;
+}
+
+bool ModelManager::cache_merged_lora_weights(const ComputeStagingBlock& block) {
+    if (!block.buffer || ggml_backend_buffer_is_host(block.buffer)) {
+        return true;
+    }
+    auto merged_in_block = [&](const TensorState& state) {
+        return state.tensor && !state.tensor->view_src && state.tensor->buffer == block.buffer &&
+               state.storage_epoch() != state.applied_epoch() &&
+               state.applied_epoch() == resource_of(state).current_lora_epoch_;
+    };
+    std::vector<TensorState*> states;
+    for (const auto& [state, _] : block.staged_tensors) {
+        if (!state || !merged_in_block(*state) || reusable_lora_weight(*state))
+            continue;
+        const bool spill = lora_batch_spills_ && lora_batch_spills_->count(state);
+        if (!spill && (lora_batch_spills_ || state->residency_mode == ResidencyMode::Disk))
+            continue;
+        if (has_lora_int8_pair(*state) && !merged_in_block(*state->lora_int8_partner)) {
+            if (spill)
+                return false;
+            continue;
+        }
+        states.push_back(state);
+    }
+    if (states.empty()) {
+        return true;
+    }
+
+    struct HostBlock {
+        BackendBuffer buffer{nullptr, ggml_backend_buffer_free};
+        std::vector<CachedLoraWeight> weights;
+    };
+    auto host = std::make_shared<HostBlock>();
+    host->weights.resize(states.size());
+    HostWeightCopies copies;
+    for (size_t i = 0; i < states.size(); ++i) {
+        auto& weight           = host->weights[i];
+        weight.compute_backend = states[i]->compute_backend;
+        weight.lora_epoch      = states[i]->applied_epoch();
+        copies.emplace_back(states[i]->tensor, &weight.tensor);
+    }
+    // Pinned like offloaded weights, so segment prefetch uploads the cache asynchronously.
+    auto host_buft = ggml_backend_cpu_buffer_type();
+    if (auto device = ggml_backend_get_device(block.compute_backend); device && !sd_backend_is_amd_vulkan(device)) {
+        if (auto pinned = sd_backend_dev_host_buffer_type(device))
+            host_buft = pinned;
+    }
+    const size_t bytes = weight_copy_bytes(host_buft, copies);
+    size_t available   = 0;
+    const bool spill   = lora_batch_spills_ != nullptr;
+    // A completed batch needs its merged copy back. Outside the merge, caching is optional.
+    if (bytes == SIZE_MAX || !(spill ? ensure_host_capacity(bytes, {}, true, 0, HostCapacityPolicy::Optional)
+                                     : fits_host_capacity(bytes, true, 0, available)))
+        return !spill;
+    host->buffer = copy_weights(host_buft, block.compute_backend, copies, bytes);
+    if (!host->buffer) {
+        return !spill;
+    }
+    for (size_t i = 0; i < states.size(); ++i) {
+        store_.cache_merged(*states[i], std::shared_ptr<const CachedLoraWeight>(host, &host->weights[i]));
+    }
+    LOG_DEBUG("model manager cached %.2f MiB of merged LoRA weights in RAM", bytes / (1024.0 * 1024.0));
+    return true;
+}
+
+void ModelManager::place_first_loads(const DeviceMemoryRequest& request, const std::vector<TensorState*>& states) {
+    std::vector<TensorState*> candidates;
+    size_t next_use = SIZE_MAX;
+    std::unordered_set<sd::weights::ResourceId> resources;
+    for (auto* state : states) {
+        if (!state || should_ignore(*state) || state->sources.empty() || state->loaded() ||
+            state->staged() || state->param_source() != ParamSource::Backend ||
+            state->residency_mode == ResidencyMode::Disk || state->split_buffer_type || state->tensor->view_src ||
+            state->usage_op == GGML_OP_CUSTOM || has_lora_int8_pair(*state) || needs_lora_staging(*state) ||
+            state->params_backend() != home_backend(*state) || sd_backend_is_cpu(state->params_backend()))
+            continue;
+        candidates.push_back(state);
+        next_use = std::min(next_use, next_weight_use(*state));
+    }
+    if (candidates.empty())
+        return;
+    for (auto* state : states) {
+        if (state)
+            resources.insert(reinterpret_cast<sd::weights::ResourceId>(state->resource));
+    }
+    std::map<ggml_backend_t, std::vector<TensorState*>> by_home;
+    for (auto* state : candidates)
+        by_home[state->params_backend()].push_back(state);
+    const ReclaimScope scope{&resources, next_use};
+    size_t host_left = 0;
+    if (!fits_host_capacity(0, true, 0, host_left))
+        host_left = 0;
+    for (auto& [home, group] : by_home) {
+        const bool compute = ggml_backend_get_device(home) == ggml_backend_get_device(request.compute_backend);
+        // The compute device must also hold the request's runtime buffers and remaining weights.
+        const auto capacity = compute ? check_capacity(request, states, DeviceMemoryCheck::Reclaimable, false, scope)
+                                      : check_capacity({home, request.owner_id}, group, DeviceMemoryCheck::Reclaimable, false, scope);
+        if (capacity.fits(true))
+            continue;
+        // Placing new weights in their params backend would displace resident weights.
+        // In order, each weight goes to RAM while it has room, otherwise its compute copy reads the model file.
+        for (auto* state : group) {
+            const auto host   = next_residency_backend(*state, home);
+            const auto buft   = host ? params_buffer_type_for(*state, host) : nullptr;
+            const bool ram    = buft && ggml_backend_buft_is_host(buft);
+            const size_t size = ram ? GGML_PAD(ggml_backend_buft_get_alloc_size(buft, state->tensor), ggml_backend_buft_get_alignment(buft)) : 0;
+            // A compute device without support for the weight's op reads it from RAM, as
+            // params_buffer_type_for() would place it, so it cannot read the model file directly.
+            const bool supported = device_supports_param_op(ggml_backend_get_device(state->compute_backend), state->tensor,
+                                                            state->usage_op, ggml_backend_get_default_buffer_type(state->compute_backend));
+            if (ram && (size <= host_left || !supported)) {
+                host_left -= std::min(size, host_left);
+                store_.move_to(*state, host);
+            } else if (!supported) {
+                continue;
+            } else {
+                store_.move_to(*state, state->compute_backend);
+                store_.read_from_file(*state, true);
+            }
+        }
+        LOG_DEBUG("model manager placed %zu new weight tensors below %s to keep resident weights",
+                  group.size(), ggml_backend_name(home));
+    }
+}
+
+ggml_backend_t ModelManager::host_backend_for(const TensorState& state) const {
+    if (state.preferred_backend && sd_backend_is_cpu(state.preferred_backend)) {
+        return state.preferred_backend;
+    }
+    if (!host_backend_) {
+        host_backend_.reset(sd_backend_cpu_init());
+    }
+    return host_backend_.get();
+}
+
+bool ModelManager::prefers_compute_residency(const TensorState& state) const {
+    const auto home = home_backend(state);
+    return state.residency_mode != ResidencyMode::Disk &&
+           (!home || !state.compute_backend || ggml_backend_get_device(home) == ggml_backend_get_device(state.compute_backend));
+}
+
+ggml_backend_t ModelManager::next_residency_backend(const TensorState& state, ggml_backend_t from) const {
+    const auto home = home_backend(state);
+    if (!from || !home) {
+        return nullptr;
+    }
+    // params backend -> RAM -> model file
+    std::vector<ggml_backend_t> chain{home};
+    const bool disk = state.residency_mode == ResidencyMode::Disk;
+    // A mapped model file already serves reloads from the page cache.
+    const bool mapped = resource_of(state).enable_mmap_ && state.sources.size() == 1 && state.source_file == 0;
+    if (!disk && !mapped && !sd_backend_is_cpu(home)) {
+        chain.push_back(host_backend_for(state));
+    }
+    const auto device = ggml_backend_get_device(from);
+    for (size_t i = 0; i + 1 < chain.size(); ++i) {
+        const bool same = sd_backend_is_cpu(from) ? sd_backend_is_cpu(chain[i]) : ggml_backend_get_device(chain[i]) == device;
+        if (same) {
+            return chain[i + 1];
+        }
+    }
+    return nullptr;
+}
+
+sd::AllocStatus ModelManager::reserve_device_capacity(const DeviceMemoryRequest& request,
+                                                      const std::vector<ggml_tensor*>& required_params,
+                                                      const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                                                      const std::vector<ggml_tensor*>& protected_params,
+                                                      std::string* device_memory_error) {
+    return capacity_provider().reserve(request, required_params, preferred_eviction_order, protected_params, device_memory_error);
+}
+
+bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorState*>& states,
+                                                    bool& capacity_failure,
+                                                    uintptr_t prefetch_owner) {
     std::map<std::tuple<ggml_backend_t, ggml_backend_buffer_type_t, Resource*, ModelLoader::FileId>, std::vector<TensorState*>> states_by_staging_target;
     for (TensorState* state : states) {
         if (state == nullptr || should_ignore(*state) || (state->sources.empty() && is_optional_missing_tensor(state->name))) {
@@ -739,17 +1004,24 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
             LOG_ERROR("model manager compute backend is null for tensor '%s'", state->name.c_str());
             return false;
         }
-        if (state->params_backend == nullptr) {
+        if (state->params_backend() == nullptr) {
             LOG_ERROR("model manager params backend is null for tensor '%s'", state->name.c_str());
             return false;
         }
         // Custom CPU operators must retain host weights even when the runner uses a GPU.
-        if (state->staged_to_compute_backend ||
+        if (state->staged() ||
             (!needs_lora_staging(*state) &&
-             (state->usage_op == GGML_OP_CUSTOM || state->compute_backend == state->params_backend))) {
+             (state->usage_op == GGML_OP_CUSTOM ||
+              (state->param_source() == ParamSource::Backend && state->compute_backend == state->params_backend())))) {
+            if (!state->staged() && !state->tensor->data) {
+                LOG_ERROR("model manager tensor '%s' is not loaded to params backend", state->name.c_str());
+                return false;
+            }
             continue;
         }
-        if (!state->loaded_to_params_backend || state->tensor == nullptr || state->tensor->data == nullptr) {
+        if (state->tensor == nullptr ||
+            (state->param_source() != ParamSource::ModelFile &&
+             (!state->loaded() || state->tensor->data == nullptr))) {
             LOG_ERROR("model manager tensor '%s' is not loaded to params backend", state->name.c_str());
             return false;
         }
@@ -757,7 +1029,7 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
         if (staging_buft == nullptr) {
             staging_buft = ggml_backend_get_default_buffer_type(state->compute_backend);
         }
-        states_by_staging_target[{state->compute_backend, staging_buft, state->resource, state->source_file}].push_back(state);
+        states_by_staging_target[{state->compute_backend, staging_buft, resource_ptr(*state), state->source_file}].push_back(state);
     }
 
     for (const auto& pair : states_by_staging_target) {
@@ -782,25 +1054,31 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
             if (chunk.empty()) {
                 return true;
             }
-            if (retain_weights_ && ggml_backend_buft_is_host(staging_buft) && !ensure_host_capacity(bytes, states)) {
+            if (ggml_backend_buft_is_host(staging_buft) && !ensure_host_capacity(bytes, states)) {
                 return false;
             }
 #ifdef _WIN32
             // WDDM device allocations also consume the system commit budget.
-            if (retain_weights_ && !ggml_backend_buft_is_host(staging_buft) &&
+            if (!ggml_backend_buft_is_host(staging_buft) &&
                 sd_backend_is(compute_backend, "CUDA") && !ensure_host_capacity(0, states, false, bytes)) {
                 return false;
             }
 #endif
-            if (retain_weights_ && !ggml_backend_buft_is_host(staging_buft) &&
-                std::any_of(chunk.begin(), chunk.end(), [](const auto* state) {
-                    return needs_lora_staging(*state) && state->params_backend == state->compute_backend;
-                })) {
+            if (!ggml_backend_buft_is_host(staging_buft) &&
+                (max_vram_.bytes_for_backend(compute_backend) > 0 || std::any_of(chunk.begin(), chunk.end(), [](const auto* state) {
+                     return state->param_source() == ParamSource::ModelFile || needs_lora_staging(*state);
+                 }))) {
                 std::vector<ggml_tensor*> protected_params;
                 for (auto* state : states)
                     protected_params.push_back(state->tensor);
-                if (!execution_engine()->ensure_capacity(*this, {compute_backend, 0, bytes}, {}, {}, protected_params))
+                // prepare_params() loads released weights of this request again after staging.
+                DeviceMemoryRequest request{compute_backend, 0, bytes};
+                request.reloadable_params = &protected_params;
+                const auto status         = reserve_device_capacity(request, {}, {}, protected_params);
+                if (status != sd::AllocStatus::Success) {
+                    capacity_failure = status == sd::AllocStatus::DeviceAllocFailed;
                     return false;
+                }
             }
             ggml_init_params init_params;
             init_params.mem_size   = std::max<size_t>(1, chunk.size()) * ggml_tensor_overhead();
@@ -820,32 +1098,64 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
             ggml_backend_buffer_t compute_buffer =
                 ggml_backend_alloc_ctx_tensors_from_buft(staging_ctx, staging_buft);
             if (compute_buffer == nullptr) {
-                LOG_ERROR("model manager alloc compute params backend buffer failed, num_tensors = %zu",
-                          staged_tensors.size());
+                capacity_failure   = !ggml_backend_buft_is_host(staging_buft);
+                const auto message = sd_format("model manager failed to allocate a %zu-byte weight staging buffer on %s",
+                                               bytes, ggml_backend_name(compute_backend));
+                if (!capacity_failure)
+                    host_memory_error_ = message;
+                LOG_ERROR("%s", message.c_str());
                 ggml_free(staging_ctx);
                 return false;
             }
             ggml_backend_buffer_set_usage(compute_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            // Compute copies without a params copy read the model file directly.
+            std::vector<sd::weights::ReadTarget> file_reads;
+            for (auto& [state, staging_tensor] : staged_tensors) {
+                if (state->param_source() != ParamSource::ModelFile || reusable_lora_weight(*state))
+                    continue;
+                if (const auto* source = prefetched_file_tensor(prefetch_owner, *state)) {
+                    ggml_backend_tensor_copy(source, staging_tensor);
+                    sd::record_weight_upload(source, staging_tensor);
+                } else {
+                    file_reads.push_back(read_target(*state, staging_tensor));
+                }
+            }
+            if (!file_reads.empty() && !sd::weights::read_weights(file_reads)) {
+                ggml_backend_buffer_free(compute_buffer);
+                ggml_free(staging_ctx);
+                return false;
+            }
+            auto block = std::make_unique<ComputeStagingBlock>();
+            std::vector<uint64_t> epochs;
             for (auto& staged_tensor : staged_tensors) {
                 TensorState* state          = staged_tensor.first;
                 ggml_tensor* managed_tensor = state->tensor;
                 ggml_tensor* staging_tensor = staged_tensor.second;
-                ggml_backend_tensor_copy(managed_tensor, staging_tensor);
+                // The compute copy carries the merge of its source.
+                uint64_t epoch = UINT64_MAX;
+                if (const auto* cached = reusable_lora_weight(*state)) {
+                    ggml_backend_tensor_copy(&cached->tensor, staging_tensor);
+                    sd::record_weight_upload(&cached->tensor, staging_tensor);
+                    epoch = cached->lora_epoch;
+                } else if (state->param_source() != ParamSource::ModelFile) {
+                    ggml_backend_tensor_copy(managed_tensor, staging_tensor);
+                    sd::record_weight_upload(managed_tensor, staging_tensor);
+                    epoch = state->storage_epoch();
+                }
                 std::swap(managed_tensor->buffer, staging_tensor->buffer);
                 std::swap(managed_tensor->data, staging_tensor->data);
                 std::swap(managed_tensor->extra, staging_tensor->extra);
-                state->staged_to_compute_backend = true;
+                epochs.push_back(epoch);
             }
             ggml_backend_synchronize(compute_backend);
 
-            auto block             = std::make_unique<ComputeStagingBlock>();
             block->compute_backend = compute_backend;
             block->buffer          = compute_buffer;
             block->staging_ctx     = staging_ctx;
             block->staged_tensors  = std::move(staged_tensors);
             staged_bytes += ggml_backend_buffer_get_size(compute_buffer);
             ++staged_blocks;
-            compute_staging_blocks_.push_back(std::move(block));
+            store_.add_compute(std::move(block), epochs);
             return true;
         };
 
@@ -878,189 +1188,43 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
         if (!stage_chunk(chunk, chunk_size)) {
             return false;
         }
-        LOG_VERBOSE("model manager staged compute params (%6.2f MB, %zu tensors, %zu blocks) to %s, taking %.2fs",
-                    staged_bytes / (1024.f * 1024.f),
-                    target_states.size(),
-                    staged_blocks,
-                    ggml_backend_name(compute_backend),
-                    (ggml_time_ms() - t0) / 1000.f);
+        log_printf(sd::compact_segment_logs() ? SD_LOG_DEBUG : SD_LOG_VERBOSE, __FILE__, __LINE__,
+                   "model manager staged compute params (%6.2f MB, %zu tensors, %zu blocks) to %s, taking %.2fs",
+                   staged_bytes / (1024.f * 1024.f),
+                   target_states.size(), staged_blocks, ggml_backend_name(compute_backend),
+                   (ggml_time_ms() - t0) / 1000.f);
     }
 
-    return true;
-}
-
-bool ModelManager::apply_loras_to_params(const std::vector<TensorState*>& states) {
-    std::map<Resource*, std::vector<TensorState*>> groups;
-    for (auto* state : states) {
-        if (state && !state->resource->loras_.empty() && !state->resource->applying_loras_)
-            groups[state->resource].push_back(state);
-    }
-    for (const auto& [resource, tensors] : groups) {
-        if (!apply_resource_loras(*resource, tensors))
-            return false;
-    }
-    return true;
-}
-
-bool ModelManager::apply_resource_loras(Resource& resource, const std::vector<TensorState*>& states) {
-    struct ApplyGuard {
-        Resource& resource;
-        ~ApplyGuard() { resource.applying_loras_ = false; }
-    } guard{resource};
-    resource.applying_loras_ = true;
-
-    struct LoraApplyGroup {
-        std::map<std::string, ggml_tensor*> model_tensors;
-        std::map<ggml_tensor*, LoraInt8Weight> int8_weights;
-        std::vector<TensorState*> states;
-    };
-
-    using ApplyTarget = std::tuple<ggml_backend_t, ggml_backend_t, ResidencyMode>;
-    std::map<ApplyTarget, LoraApplyGroup> groups;
-    for (TensorState* state : states) {
-        if (state == nullptr || state->tensor == nullptr || state->component == ModelComponent::LoRA ||
-            should_ignore(*state) || (state->sources.empty() && is_optional_missing_tensor(state->name))) {
-            continue;
-        }
-        if (needs_lora_staging(*state)) {
-            if (!state->staged_to_compute_backend)
-                return false;
-        } else if (!resource.shared_weights_key_.empty()) {
-            continue;
-        } else if (state->component == ModelComponent::LatentUpsampler || resource.model_sources_.count(state->source_file) != 0) {
-            continue;
-        }
-        if (state->applied_lora_epoch == resource.current_lora_epoch_) {
-            continue;
-        }
-        if (state->compute_backend == nullptr) {
-            LOG_ERROR("model manager compute backend is null for lora target tensor '%s'", state->name.c_str());
-            return false;
-        }
-        if (state->tensor->buffer != nullptr &&
-            ggml_backend_buffer_get_type(state->tensor->buffer) == split_buffer_type_for(*state)) {
-            if (!resource.warned_split_lora_skip_) {
-                LOG_WARN(
-                    "model manager skipping direct lora application to row-split tensors "
-                    "(use --lora-apply-mode at_runtime with row split)");
-                resource.warned_split_lora_skip_ = true;
-            }
-            state->applied_lora_epoch = resource.current_lora_epoch_;
-            continue;
-        }
-        if (state->tensor->data == nullptr) {
-            LOG_ERROR("model manager lora target tensor '%s' is not prepared", state->name.c_str());
-            return false;
-        }
-        LoraApplyGroup& group = groups[{state->compute_backend, state->params_backend, state->residency_mode}];
-        if (state->is_int8_weight) {
-            if (resource.lora_targets_.count(state->name) == 0)
-                continue;
-            if (!state->lora_int8_partner || !state->lora_int8_partner->staged_to_compute_backend) {
-                LOG_ERROR("model manager INT8 LoRA target '%s' has no staged weight scale", state->name.c_str());
-                return false;
-            }
-            const auto& storage               = state->sources.front();
-            group.int8_weights[state->tensor] = {state->lora_int8_partner->tensor, storage.int8_convrot ? storage.int8_convrot_group_size : 0};
-        } else if (has_lora_int8_pair(*state)) {
-            group.states.push_back(state);
-            continue;
-        }
-        group.model_tensors[state->name] = state->tensor;
-        group.states.push_back(state);
-    }
-
-    if (groups.empty()) {
-        return true;
-    }
-
-    std::set<std::string> all_tensor_names = tensor_names(resource);
-    for (auto& group_pair : groups) {
-        ggml_backend_t compute_backend = std::get<0>(group_pair.first);
-        LoraApplyGroup& group          = group_pair.second;
-        for (const LoraSpec& lora_spec : resource.loras_) {
-            if (group.model_tensors.empty()) {
-                continue;
-            }
-
-            std::string id     = lora_id(lora_spec);
-            const auto* target = group.states.front();
-            auto lora          = lora_spec.prepared.lock();
-            if (lora && (lora->backend() != compute_backend || lora->params_backend != target->params_backend))
-                lora.reset();
-            const bool temporary = !lora;
-            if (temporary) {
-                // The temporary runner is destroyed before this manager call returns.
-                auto borrowed_manager = std::shared_ptr<ModelManager>(this, [](ModelManager*) {});
-                auto weights          = std::make_shared<ResourceHandle>(std::move(borrowed_manager), resource.id);
-                lora                  = std::make_shared<LoraModel>(id, compute_backend, target->params_backend,
-                                                                    std::move(weights), lora_spec.file_id, resource.lora_version_,
-                                                                    target->residency_mode);
-            }
-
-            LoraModel::filter_t lora_tensor_filter = nullptr;
-            if (!lora_spec.tensor_name_prefix_filter.empty()) {
-                lora_tensor_filter = [&](const std::string& tensor_name) {
-                    return starts_with(tensor_name, lora_spec.tensor_name_prefix_filter);
-                };
-            }
-            if (temporary && !lora->init_params(resource.n_threads_, lora_tensor_filter)) {
-                LOG_WARN("load lora tensors from %s failed", lora_spec.path.c_str());
-                if (lora_spec.required) {
-                    return false;
-                }
-                continue;
-            }
-            if (lora->lora_tensors.empty()) {
-                if (lora_spec.required) {
-                    LOG_ERROR("required lora has no tensors: %s", lora_spec.path.c_str());
-                    return false;
-                }
-                continue;
-            }
-            lora->multiplier = lora_spec.multiplier;
-            if (!lora->apply(group.model_tensors, all_tensor_names, resource.lora_version_, resource.n_threads_, false, group.int8_weights))
-                return false;
-            if (temporary)
-                lora->release_loaded_tensors();
-            else
-                lora->runner_end();
-        }
-
-        for (TensorState* state : group.states) {
-            if (state != nullptr) {
-                state->applied_lora_epoch = resource.current_lora_epoch_;
-            }
-        }
-    }
     return true;
 }
 
 void ModelManager::reset_lora_applied_params(Resource& resource) {
     std::unordered_set<TensorState*> affected;
-    for (auto& state : tensor_states_) {
-        if (state->resource == &resource && state->component != ModelComponent::LoRA && state->applied_lora_epoch != UINT64_MAX) {
+    for (auto& state : store_.tensor_states()) {
+        if (state->resource != &resource || state->component == ModelComponent::LoRA) {
+            continue;
+        }
+        store_.drop_merged_cache(*state);
+        if (state->applied_epoch() != UINT64_MAX) {
             affected.insert(state.get());
         }
     }
     if (!resource.shared_weights_key_.empty()) {
-        for (auto it = compute_staging_blocks_.begin(); it != compute_staging_blocks_.end();) {
-            if (std::any_of((*it)->staged_tensors.begin(), (*it)->staged_tensors.end(), [&](const auto& item) {
-                    return affected.count(item.first) != 0;
-                })) {
-                free_compute_staging_block(**it);
-                it = compute_staging_blocks_.erase(it);
-            } else {
-                ++it;
-            }
+        std::vector<ComputeStagingBlock*> stale;
+        for (const auto& block : store_.compute_blocks()) {
+            if (std::any_of(block->staged_tensors.begin(), block->staged_tensors.end(),
+                            [&](const auto& item) { return affected.count(item.first) != 0; }))
+                stale.push_back(block.get());
         }
+        for (auto* block : stale)
+            store_.release_compute(block);
     } else {
         invalidate_sources(affected);
     }
 }
 
 bool ModelManager::should_ignore(const TensorState& state) const {
-    if (state.resource != &default_resource_ || state.resource->model_sources_.count(state.source_file) != 0) {
+    if (state.resource != &default_resource_ || resource_of(state).model_sources_.count(state.source_file) != 0) {
         return false;
     }
     for (const auto& ignore_prefix : common_ignore_tensors_) {
@@ -1138,10 +1302,10 @@ bool ModelManager::mmap_params(const std::vector<TensorState*>& states,
             continue;
         }
         ggml_backend_dev_t device = nullptr;
-        if (!sd_backend_is_cpu(state->compute_backend) && !sd_backend_is_cpu(state->params_backend)) {
+        if (!sd_backend_is_cpu(state->compute_backend) && !sd_backend_is_cpu(state->params_backend())) {
             device = ggml_backend_get_device(state->compute_backend);
         }
-        MmapGroup& group              = groups[{state->resource, device}];
+        MmapGroup& group              = groups[{resource_ptr(*state), device}];
         group.candidates[state->name] = state->tensor;
         group.states[state->name]     = state;
     }
@@ -1153,7 +1317,7 @@ bool ModelManager::mmap_params(const std::vector<TensorState*>& states,
         if (device != nullptr && resource->writable_mmap_) {
             continue;
         }
-        auto mmap_store = resource->model_loader_.mmap_tensors(group.candidates, {}, resource->writable_mmap_, device);
+        auto mmap_store = sd::weights::map_weights(resource->model_loader_, group.candidates, resource->writable_mmap_, device);
         if (mmap_store.empty()) {
             continue;
         }
@@ -1169,7 +1333,7 @@ bool ModelManager::mmap_params(const std::vector<TensorState*>& states,
         }
 
         if (!block->states.empty()) {
-            params_storage_blocks_.push_back(std::move(block));
+            store_.add_storage(std::move(block));
             created_storage_blocks.push_back(raw);
         }
     }
@@ -1177,186 +1341,142 @@ bool ModelManager::mmap_params(const std::vector<TensorState*>& states,
 }
 
 bool ModelManager::can_mmap_storage(const TensorState& state) const {
-    if (state.sources.size() > 1 || state.source_file != 0 || !state.resource->enable_mmap_ || state.residency_mode != ResidencyMode::ParamBackend) {
+    if (state.sources.size() > 1 || state.source_file != 0 || !resource_of(state).enable_mmap_ || state.residency_mode != ResidencyMode::ParamBackend) {
         return false;
     }
-    if (state.compute_backend == nullptr || state.params_backend == nullptr) {
+    if (state.compute_backend == nullptr || state.params_backend() == nullptr) {
         return false;
     }
-    if (max_ram_bytes_ != 0 && state.resource->writable_mmap_) {
+    if (max_ram_bytes_ != 0 && resource_of(state).writable_mmap_) {
         return false;
     }
     return sd_backend_is_cpu(state.compute_backend) ||
-           sd_backend_is_cpu(state.params_backend) ||
+           sd_backend_is_cpu(state.params_backend()) ||
            backend_supports_host_buffer(state.compute_backend);
 }
 
+size_t ModelManager::cached_lora_bytes() const {
+    std::unordered_set<ggml_backend_buffer_t> buffers;
+    size_t bytes = 0;
+    for (const auto& state : store_.tensor_states()) {
+        if (state->cached_lora() && buffers.insert(state->cached_lora()->tensor.buffer).second) {
+            const auto size = ggml_backend_buffer_get_size(state->cached_lora()->tensor.buffer);
+            bytes += std::min(size, SIZE_MAX - bytes);
+        }
+    }
+    return bytes;
+}
+
 size_t ModelManager::host_weight_bytes() const {
-    size_t bytes    = 0;
+    size_t bytes    = cached_lora_bytes();
     auto add        = [&](size_t size) { bytes += std::min(size, SIZE_MAX - bytes); };
     auto add_buffer = [&](ggml_backend_buffer_t buffer) {
         if (buffer && ggml_backend_buffer_is_host(buffer))
             add(ggml_backend_buffer_get_size(buffer));
     };
-    for (const auto& block : params_storage_blocks_) {
+    for (const auto& block : store_.storage_blocks()) {
         add_buffer(block->buffer);
         // Private writable mappings can hold anonymous pages after merging a LoRA.
-        if (!block->mmap_tensor_stores.empty() && block->states.front()->resource->writable_mmap_) {
+        if (!block->mmap_tensor_stores.empty() && resource_of(*block->states.front()).writable_mmap_) {
             for (auto* state : block->states)
                 add(ggml_nbytes(state->tensor));
         }
     }
-    for (const auto& block : compute_staging_blocks_)
+    for (const auto& block : store_.compute_blocks())
         add_buffer(block->buffer);
     for (const auto& entry : prefetch_blocks_) {
         for (const auto& block : entry.second->staging_blocks)
             add_buffer(block->buffer);
+        if (const auto& file = entry.second->file) {
+            add_buffer(file->host.get());
+            add(file->scratch_bytes);
+        }
     }
     return bytes;
 }
 
-bool ModelManager::evict_host_weight_block(const std::unordered_set<TensorState*>& protected_states) {
-    auto idle = [&](TensorState* state) {
-        return state->pin_count == 0 && !protected_states.count(state);
-    };
-    std::map<TensorState*, ComputeStagingBlock*> staging_for_tensor;
-    auto staging_idle = [&](const ComputeStagingBlock& block) {
-        return std::all_of(block.staged_tensors.begin(), block.staged_tensors.end(),
-                           [&](const auto& entry) { return idle(entry.first); });
-    };
-    size_t farthest              = 0;
-    uint64_t oldest              = UINT64_MAX;
-    ParamsStorageBlock* storage  = nullptr;
-    ComputeStagingBlock* staging = nullptr;
-    bool prefer_staged           = false;
-    auto better                  = [&](size_t next, uint64_t last, bool shared) {
-        return next > farthest || (next == farthest &&
-                                   ((shared && !prefer_staged) || (shared == prefer_staged && last < oldest)));
-    };
-    for (const auto& block : compute_staging_blocks_) {
-        uint64_t last_use = 0;
-        size_t next_use   = planned_next_use_.empty() ? 0 : SIZE_MAX;
-        for (const auto& entry : block->staged_tensors) {
-            auto* state = entry.first;
-            staging_for_tensor.emplace(state, block.get());
-            last_use = std::max(last_use, state->last_use_epoch);
-            next_use = std::min(next_use, next_weight_use(*state));
-        }
-        const bool shared = std::any_of(block->staged_tensors.begin(), block->staged_tensors.end(), [](const auto& entry) {
-            return !entry.first->resource->shared_weights_key_.empty();
-        });
-        if (better(next_use, last_use, shared) &&
-            ggml_backend_buffer_is_host(block->buffer) && staging_idle(*block)) {
-            farthest      = next_use;
-            oldest        = last_use;
-            staging       = block.get();
-            prefer_staged = shared;
-        }
+bool ModelManager::fits_host_capacity(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) const {
+    constexpr size_t headroom = 1024ULL * 1024 * 1024;
+    const size_t resident     = max_ram_bytes_ ? host_weight_bytes() : 0;
+    available                 = weight_allocation && max_ram_bytes_ ? max_ram_bytes_ - std::min(max_ram_bytes_, resident) : SIZE_MAX;
+    const auto memory         = sd::backend_fit::available_host_memory();
+    const int64_t free_ram    = memory.available_bytes();
+    if (free_ram >= 0) {
+        const auto free_bytes = static_cast<uint64_t>(free_ram);
+        available             = static_cast<size_t>(std::min<uint64_t>(
+            available, free_bytes > headroom ? free_bytes - headroom : 0));
+        if (free_bytes < headroom)
+            return false;
     }
-
-    std::unordered_set<ComputeStagingBlock*> dependent_staging;
-    for (const auto& block : params_storage_blocks_) {
-        if (!block->buffer || !ggml_backend_buffer_is_host(block->buffer))
-            continue;
-        uint64_t last_use = 0;
-        size_t next_use   = planned_next_use_.empty() ? 0 : SIZE_MAX;
-        std::unordered_set<ComputeStagingBlock*> dependencies;
-        const bool reclaimable = std::all_of(block->states.begin(), block->states.end(), [&](TensorState* state) {
-            if (!idle(state) || state->sources.empty() || state->applied_lora_epoch != UINT64_MAX ||
-                state->tensor->view_src != nullptr)
+    if (pending_device_commit > 0) {
+        const int64_t free_commit = memory.commit_bytes;
+        if (free_commit >= 0) {
+            const auto free_bytes = static_cast<uint64_t>(free_commit);
+            const auto reserve    = pending_device_commit + std::min(headroom, SIZE_MAX - pending_device_commit);
+            if (free_bytes < reserve) {
+                available = 0;
                 return false;
-            last_use = std::max(last_use, state->last_use_epoch);
-            next_use = std::min(next_use, next_weight_use(*state));
-            if (state->staged_to_compute_backend) {
-                auto it = staging_for_tensor.find(state);
-                if (it == staging_for_tensor.end())
-                    return false;
-                dependencies.insert(it->second);
             }
-            return true;
-        });
-        if (reclaimable && better(next_use, last_use, false) &&
-            std::all_of(dependencies.begin(), dependencies.end(), [&](const auto* block) { return staging_idle(*block); })) {
-            farthest          = next_use;
-            oldest            = last_use;
-            storage           = block.get();
-            prefer_staged     = false;
-            dependent_staging = std::move(dependencies);
+            available = std::min(available, static_cast<size_t>(free_bytes - reserve));
         }
     }
-    if (!storage && !staging)
-        return false;
-    if (!storage)
-        dependent_staging.insert(staging);
-    for (auto it = compute_staging_blocks_.begin(); it != compute_staging_blocks_.end();) {
-        if (dependent_staging.count(it->get())) {
-            LOG_VERBOSE("model manager evicted %.2f MiB of staged weights on %s for RAM",
-                        ggml_backend_buffer_get_size((*it)->buffer) / (1024.0 * 1024.0),
-                        ggml_backend_name((*it)->compute_backend));
-            free_compute_staging_block(**it);
-            it = compute_staging_blocks_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    if (storage) {
-        LOG_VERBOSE("model manager evicted %.2f MiB of weight storage from RAM",
-                    ggml_backend_buffer_get_size(storage->buffer) / (1024.0 * 1024.0));
-        free_params_storage_block(*storage);
-        erase_params_storage_block(storage);
-    }
-    return true;
+    return pending <= available && (!max_ram_bytes_ || resident <= max_ram_bytes_);
 }
 
-bool ModelManager::ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation, size_t pending_device_commit) {
-    constexpr size_t headroom = 1024ULL * 1024 * 1024;
-    size_t available          = 0;
-    auto fits                 = [&] {
-        const size_t resident  = max_ram_bytes_ ? host_weight_bytes() : 0;
-        available              = weight_allocation && max_ram_bytes_ ? max_ram_bytes_ - std::min(max_ram_bytes_, resident) : SIZE_MAX;
-        const int64_t free_ram = sd::backend_fit::available_ram_bytes();
-        if (free_ram >= 0) {
-            const auto free_bytes = static_cast<uint64_t>(free_ram);
-            available             = static_cast<size_t>(std::min<uint64_t>(
-                available, free_bytes > headroom ? free_bytes - headroom : 0));
-            if (free_bytes < headroom)
-                return false;
-        }
-        if (pending_device_commit > 0) {
-            const int64_t free_commit = sd::backend_fit::available_commit_bytes();
-            if (free_commit >= 0) {
-                const auto free_bytes = static_cast<uint64_t>(free_commit);
-                const auto reserve    = pending_device_commit + std::min(headroom, SIZE_MAX - pending_device_commit);
-                if (free_bytes < reserve) {
-                    available = 0;
-                    return false;
-                }
-                available = std::min(available, static_cast<size_t>(free_bytes - reserve));
-            }
-        }
-        return pending <= available && (!max_ram_bytes_ || resident <= max_ram_bytes_);
-    };
+bool ModelManager::ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation, size_t pending_device_commit, HostCapacityPolicy policy, const sd::weights::PriorityLimit* limit) {
+    size_t available    = 0;
+    auto fits           = [&] { return fits_host_capacity(pending, weight_allocation, pending_device_commit, available); };
+    const bool optional = policy == HostCapacityPolicy::Optional;
     host_memory_error_.clear();
-    if (fits())
+    if (fits_host_capacity_after_prefetch_reclaim(pending, weight_allocation, pending_device_commit, available))
         return true;
 
     if (!weight_allocation || !max_ram_bytes_ || pending <= max_ram_bytes_) {
         std::unordered_set<TensorState*> protected_states(required_states.begin(), required_states.end());
         protect_prefetched_states(protected_states);
-        while (evict_host_weight_block(protected_states) || (evict_idle_resource_ && evict_idle_resource_())) {
+        while (evict_host_weight_block(protected_states, limit) ||
+               (!optional && evict_idle_resource_ && evict_idle_resource_())) {
             if (fits())
                 return true;
         }
     }
-    const size_t resident = host_weight_bytes();
-    host_memory_error_    = std::string(weight_allocation ? "RAM weight capacity exceeded. Requested " : "RAM graph capacity exceeded. Requested ") + std::to_string(pending) +
-                            " bytes, " + std::to_string(available) + " bytes available, " +
-                            std::to_string(resident) + " bytes resident";
+    if (optional) {
+        return false;
+    }
+    const size_t resident            = host_weight_bytes();
+    const size_t pending_weights     = weight_allocation ? pending : 0;
+    const bool fits_configured_limit = max_ram_bytes_ == 0 ||
+                                       (resident <= max_ram_bytes_ && pending_weights <= max_ram_bytes_ - resident);
+    if (fits_configured_limit) {
+        const auto memory   = sd::backend_fit::available_host_memory();
+        const auto raw_free = memory.available_bytes();
+        // GGML's scheduler cannot report failure for all of its host allocations.
+        if (policy == HostCapacityPolicy::Advisory || raw_free < 0 || static_cast<uint64_t>(raw_free) >= pending) {
+            if (pending == 0 && pending_device_commit == 0)
+                return true;
+            LOG_WARN(
+                "host memory precheck estimated %zu bytes available for %zu host bytes and %zu pending device commit bytes "
+                "(latest available physical RAM %lld bytes, process commit %lld bytes). Trying allocation",
+                available, pending, pending_device_commit, static_cast<long long>(memory.physical_bytes),
+                static_cast<long long>(memory.commit_bytes));
+            return true;
+        }
+        available = static_cast<size_t>(raw_free);
+    }
+    const char* reason = policy == HostCapacityPolicy::Required && fits_configured_limit
+                             ? "Insufficient reported host memory for scheduler metadata"
+                             : "Configured host weight limit exceeded";
+    host_memory_error_ = std::string(reason) + ". Requested " + std::to_string(pending) +
+                         " bytes, " + std::to_string(available) + " bytes available, " +
+                         std::to_string(resident) + " bytes resident";
     if (max_ram_bytes_)
         host_memory_error_ += ", max_ram is " + std::to_string(max_ram_bytes_) + " bytes";
     if (pending_device_commit)
         host_memory_error_ += ", pending device commit is " + std::to_string(pending_device_commit) + " bytes";
-    LOG_ERROR("%s", host_memory_error_.c_str());
+    if (fits_configured_limit)
+        LOG_WARN("%s", host_memory_error_.c_str());
+    else
+        LOG_ERROR("%s", host_memory_error_.c_str());
     return false;
 }
 
@@ -1369,16 +1489,21 @@ bool ModelManager::set_max_ram(size_t bytes) {
     return false;
 }
 
-bool ModelManager::ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit) {
+bool ModelManager::ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit, bool require_available) {
     std::vector<TensorState*> states;
-    return resolve_required_tensor_states(protected_params, states) && ensure_host_capacity(pending, states, false, pending_device_commit);
+    const auto policy = require_available ? HostCapacityPolicy::Required : HostCapacityPolicy::Advisory;
+    return resolve_required_tensor_states(protected_params, states) && ensure_host_capacity(pending, states, false, pending_device_commit, policy);
 }
 
 bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                                         const std::vector<TensorState*>& required_states,
-                                        std::vector<ParamsStorageBlock*>& created_storage_blocks) {
-    std::map<std::tuple<ggml_backend_buffer_type_t, int, Resource*, ModelLoader::FileId>, std::vector<TensorState*>> states_by_buffer_type;
+                                        std::vector<ParamsStorageBlock*>& created_storage_blocks,
+                                        bool* capacity_failure) {
+    // Originals of merged weights get blocks of their own: once merged, compute reads only their
+    // merged copies, so reclaim can release the whole block without touching weights still read in place.
+    std::map<std::tuple<ggml_backend_buffer_type_t, int, Resource*, ModelLoader::FileId, bool>, std::vector<TensorState*>> states_by_buffer_type;
     std::vector<ggml_tensor*> protected_params;
+    std::vector<std::pair<TensorState*, size_t>> host_weights;
     size_t host_bytes = 0;
     for (TensorState* state : states) {
         if (state == nullptr || state->tensor == nullptr) {
@@ -1388,20 +1513,64 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
         if (params_buft == nullptr) {
             return false;
         }
-        if (retain_weights_ && ggml_backend_buft_is_host(params_buft)) {
+        if (ggml_backend_buft_is_host(params_buft)) {
             const size_t bytes = GGML_PAD(ggml_backend_buft_get_alloc_size(params_buft, state->tensor),
                                           ggml_backend_buft_get_alignment(params_buft));
             host_bytes += std::min(bytes, SIZE_MAX - host_bytes);
+            host_weights.emplace_back(state, bytes);
         }
-        states_by_buffer_type[{params_buft, static_cast<int>(state->residency_mode), state->resource, state->source_file}].push_back(state);
+        states_by_buffer_type[{params_buft, static_cast<int>(state->residency_mode), resource_ptr(*state), state->source_file,
+                               needs_lora_staging(*state)}]
+            .push_back(state);
+    }
+    size_t host_left = 0;
+    if (host_bytes > 0 && !fits_host_capacity_after_prefetch_reclaim(host_bytes, true, 0, host_left)) {
+        // Reserve RAM for tensors the compute device cannot read directly from a device buffer.
+        std::unordered_set<const ggml_tensor*> view_bases;
+        for (auto* state : required_states) {
+            for (auto* source = state && state->tensor ? state->tensor->view_src : nullptr; source; source = source->view_src)
+                view_bases.insert(source);
+        }
+        std::vector<std::pair<TensorState*, size_t>> file_candidates;
+        host_bytes = 0;
+        for (const auto& [state, bytes] : host_weights) {
+            auto compute = state->compute_backend;
+            if (sd_backend_is_cpu(state->params_backend()) && compute && !sd_backend_is_cpu(compute) &&
+                !state->sources.empty() && !state->split_buffer_type && state->usage_op != GGML_OP_CUSTOM &&
+                !view_bases.count(state->tensor)) {
+                const auto buft = ggml_backend_get_default_buffer_type(compute);
+                if (buft && !ggml_backend_buft_is_host(buft) &&
+                    device_supports_param_op(ggml_backend_get_device(compute), state->tensor, state->usage_op, buft)) {
+                    file_candidates.emplace_back(state, bytes);
+                    continue;
+                }
+            }
+            host_bytes += std::min(bytes, SIZE_MAX - host_bytes);
+        }
+        host_left -= std::min(host_left, host_bytes);
+        for (const auto& [state, bytes] : file_candidates) {
+            if (bytes <= host_left) {
+                host_bytes += bytes;
+                host_left -= bytes;
+            } else {
+                store_.move_to(*state, state->compute_backend);
+                store_.read_from_file(*state, true);
+            }
+        }
+        for (auto& [key, group] : states_by_buffer_type) {
+            if (ggml_backend_buft_is_host(std::get<0>(key))) {
+                group.erase(std::remove_if(group.begin(), group.end(), [](const auto* state) {
+                                return state->param_source() == ParamSource::ModelFile;
+                            }),
+                            group.end());
+            }
+        }
     }
     if (host_bytes > 0 && !ensure_host_capacity(host_bytes, required_states))
         return false;
-    if (retain_weights_) {
-        for (auto* state : required_states) {
-            if (state)
-                protected_params.push_back(state->tensor);
-        }
+    for (auto* state : required_states) {
+        if (state)
+            protected_params.push_back(state->tensor);
     }
 
     for (const auto& pair : states_by_buffer_type) {
@@ -1419,30 +1588,48 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                 return true;
             }
 
-            if (retain_weights_ && !ggml_backend_buft_is_host(params_buft)) {
+            std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> cached_buffer(nullptr, ggml_backend_buffer_free);
+            if (!ggml_backend_buft_is_host(params_buft)) {
                 const auto* state      = chunk.front();
-                auto backend           = state->residency_mode == ResidencyMode::Disk ? state->compute_backend : state->params_backend;
-                const auto& placements = state->resource->split_buffer_limits_;
+                auto backend           = state->params_backend();
+                const auto& placements = resource_of(*state).split_buffer_limits_;
                 auto placement         = placements.find(params_buft);
                 const auto devices     = placement == placements.end()
                                              ? std::vector<std::pair<ggml_backend_t, size_t>>{{backend, 0}}
                                              : placement->second;
+                if (placement == placements.end() && backend != nullptr &&
+                    ggml_backend_get_default_buffer_type(backend) == params_buft) {
+                    cached_buffer.reset(sd_backend_try_alloc_buffer_from_cache(params_buft, chunk_size));
+                }
+                const size_t reused_bytes = cached_buffer ? chunk_size : 0;
                 for (const auto& [device, limit] : devices) {
-                    if (device && !execution_engine()->ensure_capacity(
-                                      *this, {device, 0, chunk_size, 0, limit}, {}, {}, protected_params)) {
-                        LOG_ERROR("model manager cannot fit params buffer on %s", ggml_backend_name(device));
+                    DeviceMemoryRequest request{device, 0, chunk_size, 0, limit, reused_bytes};
+                    request.recoverable = capacity_failure != nullptr;
+                    const auto status   = device ? reserve_device_capacity(request, {}, {}, protected_params) : sd::AllocStatus::Success;
+                    if (status != sd::AllocStatus::Success) {
+                        if (capacity_failure && status == sd::AllocStatus::DeviceAllocFailed) {
+                            *capacity_failure = true;
+                            LOG_INFO("model manager cannot fit params buffer on %s", ggml_backend_name(device));
+                        } else {
+                            LOG_ERROR("model manager cannot fit params buffer on %s", ggml_backend_name(device));
+                        }
                         return false;
                     }
                 }
 #ifdef _WIN32
-                if (sd_backend_is(backend, "CUDA") && !ensure_host_capacity(0, required_states, false, chunk_size))
+                if (sd_backend_is(backend, "CUDA") && !ensure_host_capacity(0, required_states, false, chunk_size - reused_bytes))
                     return false;
 #endif
             }
-            ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
+            ggml_backend_buffer_t buffer = cached_buffer ? cached_buffer.release() : ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
             if (buffer == nullptr) {
-                LOG_ERROR("model manager alloc params backend buffer failed, size = %.2fMB",
-                          chunk_size / (1024.0 * 1024.0));
+                const auto message = sd_format("model manager failed to allocate a %zu-byte weight buffer from %s",
+                                               chunk_size, ggml_backend_buft_name(params_buft));
+                if (ggml_backend_buft_is_host(params_buft))
+                    host_memory_error_ = message;
+                else if (capacity_failure)
+                    *capacity_failure = true;
+                LOG_ERROR("%s", message.c_str());
                 return false;
             }
             ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -1473,12 +1660,10 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                 offset += tensor_size;
             }
 
-            auto block              = std::make_unique<ParamsStorageBlock>();
-            block->buffer           = buffer;
-            block->states           = chunk;
-            ParamsStorageBlock* raw = block.get();
-            params_storage_blocks_.push_back(std::move(block));
-            created_storage_blocks.push_back(raw);
+            auto block    = std::make_unique<ParamsStorageBlock>();
+            block->buffer = buffer;
+            block->states = chunk;
+            created_storage_blocks.push_back(store_.add_storage(std::move(block)));
 
             return true;
         };
@@ -1509,175 +1694,67 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
     return true;
 }
 
-bool ModelManager::load_tensor_parts(TensorState& state) {
-    auto ctx = std::unique_ptr<ggml_context, decltype(&ggml_free)>(
-        ggml_init({state.sources.size() * ggml_tensor_overhead(), nullptr, true}), ggml_free);
-    if (!ctx) {
-        return false;
-    }
-    const size_t size = ggml_nbytes(state.tensor);
-    std::vector<uint8_t> buffer;
-    void* data = state.tensor->data;
-    if (!ggml_backend_buffer_is_host(state.tensor->buffer)) {
-        buffer.resize(size);
-        data = buffer.data();
-    }
-    std::map<std::string, ggml_tensor*> parts;
-    std::set<std::string> names;
-    size_t offset = 0;
-    for (const auto& source : state.sources) {
-        auto part              = ggml_new_tensor(ctx.get(), state.tensor->type, source.n_dims, source.ne);
-        const size_t part_size = ggml_nbytes(part);
-        if (part_size > size - offset) {
-            return false;
-        }
-        part->data         = static_cast<uint8_t*>(data) + offset;
-        parts[source.name] = part;
-        names.insert(source.name);
-        offset += part_size;
-    }
-    if (offset != size) {
-        return false;
-    }
-    std::set<std::string> loaded;
-    std::mutex mutex;
-    auto callback = [&](const TensorStorage& source, ggml_tensor** dst) {
-        *dst      = nullptr;
-        auto part = parts.find(source.name);
-        if (part != parts.end()) {
-            *dst = part->second;
-            std::lock_guard<std::mutex> lock(mutex);
-            loaded.insert(source.name);
-        }
-        return true;
-    };
-    auto& resource     = *state.resource;
-    const bool success = state.source_file == 0
-                             ? resource.model_loader_.load_tensors(callback, resource.enable_mmap_, &names, false)
-                             : source_loader(resource, state.source_file).load_file_tensors(state.source_file, state.source_version, callback, names, resource.enable_mmap_);
-    if (!success || loaded != names) {
-        return false;
-    }
-    if (!buffer.empty()) {
-        // Upload the assembled tensor once, including for row-split backend buffers.
-        ggml_backend_tensor_set(state.tensor, buffer.data(), 0, size);
-    }
-    state.loaded_to_params_backend = true;
-    return true;
+sd::weights::ReadTarget ModelManager::read_target(const TensorState& state, ggml_tensor* destination) {
+    auto& resource = resource_of(state);
+    auto source    = resource.model_sources_.find(state.source_file);
+    sd::weights::ReadTarget target;
+    target.loader      = source == resource.model_sources_.end() ? &resource.model_loader_ : &source->second;
+    target.file        = state.source_file;
+    target.version     = state.source_version;
+    target.use_mmap    = resource.enable_mmap_;
+    target.name        = state.name;
+    target.sources     = &state.sources;
+    target.destination = destination;
+    return target;
 }
 
-bool ModelManager::load_tensors(const std::vector<TensorState*>& states) {
-    using ReadGroup = std::tuple<Resource*, ModelLoader::FileId, SDVersion>;
-    using ReadBatch = std::map<std::string, std::vector<ggml_tensor*>>;
-    std::map<ReadGroup, std::vector<ReadBatch>> groups;
-    size_t part_count = 0;
-    for (const auto* state : states) {
-        if (state != nullptr && state->sources.size() > 1 && ggml_backend_buffer_is_host(state->tensor->buffer)) {
-            part_count += state->sources.size();
+bool ModelManager::load_tensors(const std::vector<TensorState*>& states,
+                                const std::vector<TensorState*>& need_alloc,
+                                uintptr_t prefetch_owner) {
+    // Collected after mmap and shared reuse, need_alloc contains the destinations safe to overwrite.
+    std::unordered_set<TensorState*> writable;
+    if (prefetch_owner)
+        writable.insert(need_alloc.begin(), need_alloc.end());
+    std::vector<sd::weights::ReadTarget> targets;
+    targets.reserve(states.size());
+    for (auto* state : states) {
+        if (!state)
+            continue;
+        if (const auto* source = writable.count(state) ? prefetched_file_tensor(prefetch_owner, *state) : nullptr) {
+            ggml_backend_tensor_copy(source, state->tensor);
+            sd::record_weight_upload(source, state->tensor);
+        } else {
+            targets.push_back(read_target(*state, state->tensor));
         }
     }
-    auto parts_ctx = std::unique_ptr<ggml_context, decltype(&ggml_free)>(
-        part_count > 0 ? ggml_init({part_count * ggml_tensor_overhead(), nullptr, true}) : nullptr, ggml_free);
-    if (part_count > 0 && !parts_ctx) {
+    if (!sd::weights::read_weights(targets))
         return false;
-    }
-    auto add_destination = [&](const TensorState& state, const std::string& name, ggml_tensor* tensor) {
-        auto& batches = groups[{state.resource, state.source_file, state.source_version}];
-        // The loader supplies one destination per name; incompatible destinations need another batch.
-        auto batch = std::find_if(batches.begin(), batches.end(), [&](const ReadBatch& candidate) {
-            auto found = candidate.find(name);
-            return found == candidate.end() ||
-                   (found->second.front()->type == tensor->type && ggml_are_same_shape(found->second.front(), tensor));
-        });
-        if (batch == batches.end()) {
-            batches.emplace_back();
-            batch = std::prev(batches.end());
-        }
-        (*batch)[name].push_back(tensor);
-    };
-    for (auto* state : states) {
-        if (state == nullptr)
-            continue;
-        if (state->sources.size() > 1) {
-            if (ggml_backend_buffer_is_host(state->tensor->buffer)) {
-                const size_t size = ggml_nbytes(state->tensor);
-                size_t offset     = 0;
-                for (const auto& source : state->sources) {
-                    auto* part             = ggml_new_tensor(parts_ctx.get(), state->tensor->type, source.n_dims, source.ne);
-                    const size_t part_size = ggml_nbytes(part);
-                    if (part_size > size - offset) {
-                        return false;
-                    }
-                    part->data   = static_cast<uint8_t*>(state->tensor->data) + offset;
-                    part->buffer = state->tensor->buffer;
-                    add_destination(*state, source.name, part);
-                    offset += part_size;
-                }
-                if (offset != size) {
-                    return false;
-                }
-            } else if (!load_tensor_parts(*state)) {
-                return false;
-            }
-            continue;
-        }
-        add_destination(*state, state->name, state->tensor);
-    }
-    for (auto& group : groups) {
-        for (auto& batch : group.second) {
-            std::set<std::string> names;
-            std::set<std::string> loaded;
-            std::mutex mutex;
-            for (const auto& entry : batch)
-                names.insert(entry.first);
-            auto callback = [&](const TensorStorage& source, ggml_tensor** dst) {
-                *dst       = nullptr;
-                auto found = batch.find(source.name);
-                if (found == batch.end())
-                    return true;
-                *dst = found->second.front();
-                std::lock_guard<std::mutex> lock(mutex);
-                loaded.insert(source.name);
-                return true;
-            };
-            const auto [resource, file, version] = group.first;
-            bool success                         = file == 0 ? resource->model_loader_.load_tensors(callback, resource->enable_mmap_, &names)
-                                                             : source_loader(*resource, file).load_file_tensors(file, version, callback, names, resource->enable_mmap_);
-            if (!success || loaded != names)
-                return false;
-            for (auto& entry : batch) {
-                auto* first = entry.second.front();
-                for (auto* tensor : entry.second) {
-                    if (tensor != first)
-                        ggml_backend_tensor_copy(first, tensor);
-                }
-            }
-        }
-    }
-    for (auto* state : states) {
-        if (state != nullptr)
-            state->loaded_to_params_backend = true;
-    }
+    store_.bind_loaded(states);
     return true;
 }
 
 ggml_backend_buffer_type_t ModelManager::params_buffer_type_for(const TensorState& state) const {
-    if (state.params_backend == nullptr) {
+    return params_buffer_type_for(state, state.params_backend());
+}
+
+ggml_backend_buffer_type_t ModelManager::params_buffer_type_for(const TensorState& state, ggml_backend_t params_backend) const {
+    if (params_backend == nullptr) {
         LOG_ERROR("model manager params backend is null for tensor '%s'", state.name.c_str());
         return nullptr;
     }
     ggml_backend_buffer_type_t params_buft = nullptr;
-    if (state.compute_backend != nullptr && state.params_backend != state.compute_backend &&
-        sd_backend_is_cpu(state.params_backend)) {
+    if (state.compute_backend != nullptr && params_backend != state.compute_backend &&
+        sd_backend_is_cpu(params_backend)) {
+        // Keeping offloaded weights in Vulkan host buffers can exhaust AMD's GTT.
         ggml_backend_dev_t compute_dev = ggml_backend_get_device(state.compute_backend);
-        if (compute_dev != nullptr) {
-            params_buft = ggml_backend_dev_host_buffer_type(compute_dev);
+        if (compute_dev != nullptr && !sd_backend_is_amd_vulkan(compute_dev)) {
+            params_buft = sd_backend_dev_host_buffer_type(compute_dev);
         }
-    } else if (state.params_backend == state.compute_backend) {
+    } else if (params_backend == state.compute_backend) {
         params_buft = split_buffer_type_for(state);
     }
     if (params_buft == nullptr) {
-        params_buft = ggml_backend_get_default_buffer_type(state.params_backend);
+        params_buft = ggml_backend_get_default_buffer_type(params_backend);
     }
     if (state.usage_op != GGML_OP_NONE &&
         state.compute_backend != nullptr) {
@@ -1698,189 +1775,21 @@ ggml_backend_buffer_type_t ModelManager::params_buffer_type_for(const TensorStat
     return params_buft;
 }
 
-void ModelManager::free_compute_staging_block(ComputeStagingBlock& block) {
-    for (auto& staged_tensor : block.staged_tensors) {
-        TensorState* state          = staged_tensor.first;
-        ggml_tensor* staging_tensor = staged_tensor.second;
-        if (state == nullptr || state->tensor == nullptr || staging_tensor == nullptr) {
-            continue;
-        }
-        ggml_tensor* managed_tensor = state->tensor;
-        managed_tensor->buffer      = staging_tensor->buffer;
-        managed_tensor->data        = staging_tensor->data;
-        managed_tensor->extra       = staging_tensor->extra;
-        staging_tensor->buffer      = nullptr;
-        staging_tensor->data        = nullptr;
-        staging_tensor->extra       = nullptr;
-
-        state->staged_to_compute_backend = false;
-        state->applied_lora_epoch        = UINT64_MAX;
-    }
-
-    if (block.buffer != nullptr) {
-        ggml_backend_buffer_free(block.buffer);
-        block.buffer = nullptr;
-    }
-    if (block.staging_ctx != nullptr) {
-        ggml_free(block.staging_ctx);
-        block.staging_ctx = nullptr;
-    }
-    block.staged_tensors.clear();
-}
-
 void ModelManager::protect_prefetched_states(std::unordered_set<TensorState*>& states) const {
     for (const auto& entry : prefetch_blocks_)
         states.insert(entry.second->states.begin(), entry.second->states.end());
-}
-
-void ModelManager::release_idle_gpu_staging() {
-    std::unordered_set<TensorState*> protected_states;
-    protect_prefetched_states(protected_states);
-    std::unordered_set<TensorState*> target_states;
-    for (const auto& block : compute_staging_blocks_) {
-        if (!block->buffer || ggml_backend_buffer_is_host(block->buffer))
-            continue;
-        // Staging swaps the original storage into the block's tensor metadata.
-        for (const auto& [state, original] : block->staged_tensors) {
-            if (state && state->loaded_to_params_backend && original && original->data && original->buffer &&
-                ggml_backend_buffer_is_host(original->buffer) && !protected_states.count(state))
-                target_states.insert(state);
-        }
-    }
-    if (!target_states.empty())
-        release_compute_staging_blocks(false, &target_states);
-}
-
-void ModelManager::release_compute_staging_blocks(bool force,
-                                                  const std::unordered_set<TensorState*>* target_states) {
-    struct ReleaseStats {
-        size_t bytes   = 0;
-        size_t tensors = 0;
-        size_t blocks  = 0;
-    };
-    std::map<ggml_backend_t, ReleaseStats> released;
-    for (auto it = compute_staging_blocks_.begin(); it != compute_staging_blocks_.end();) {
-        ComputeStagingBlock* block = it->get();
-        bool can_release           = force;
-        if (!can_release) {
-            can_release = std::all_of(block->staged_tensors.begin(),
-                                      block->staged_tensors.end(),
-                                      [target_states](const std::pair<TensorState*, ggml_tensor*>& pair) {
-                                          TensorState* state = pair.first;
-                                          if (state == nullptr) {
-                                              return true;
-                                          }
-                                          if (target_states != nullptr &&
-                                              target_states->find(state) == target_states->end()) {
-                                              return false;
-                                          }
-                                          return state->pin_count == 0;
-                                      });
-        }
-
-        if (can_release) {
-            if (block->buffer != nullptr) {
-                auto& stats = released[block->compute_backend];
-                stats.bytes += ggml_backend_buffer_get_size(block->buffer);
-                stats.tensors += block->staged_tensors.size();
-                ++stats.blocks;
-            }
-            free_compute_staging_block(*block);
-            it = compute_staging_blocks_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    for (const auto& entry : released) {
-        LOG_DEBUG("model manager released compute params (%6.2f MB, %zu tensors, %zu blocks) from %s",
-                  entry.second.bytes / (1024.f * 1024.f),
-                  entry.second.tensors, entry.second.blocks,
-                  entry.first != nullptr ? ggml_backend_name(entry.first) : "unknown");
-    }
-}
-
-void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
-    if (block.buffer != nullptr) {
-        LOG_DEBUG("free params buffer: %.2f MB(%s), %zu tensors on %s",
-                  ggml_backend_buffer_get_size(block.buffer) / (1024.0 * 1024.0),
-                  ggml_backend_buffer_is_host(block.buffer) ? "RAM" : "VRAM",
-                  block.states.size(), ggml_backend_buffer_name(block.buffer));
-        ggml_backend_buffer_free(block.buffer);
-        block.buffer = nullptr;
-    }
-    block.mmap_tensor_stores.clear();
-
-    for (TensorState* state : block.states) {
-        if (state == nullptr || state->tensor == nullptr) {
-            continue;
-        }
-        state->tensor->buffer = nullptr;
-        state->tensor->data   = nullptr;
-        state->tensor->extra  = nullptr;
-
-        state->loaded_to_params_backend = false;
-        state->applied_lora_epoch       = UINT64_MAX;
-    }
-    block.states.clear();
-}
-
-void ModelManager::release_params_storage_blocks(bool force,
-                                                 const std::unordered_set<TensorState*>* target_states) {
-    for (auto it = params_storage_blocks_.begin(); it != params_storage_blocks_.end();) {
-        ParamsStorageBlock* block = it->get();
-        bool can_release          = force;
-        if (!can_release) {
-            can_release = std::all_of(block->states.begin(),
-                                      block->states.end(),
-                                      [target_states](TensorState* state) {
-                                          if (state == nullptr) {
-                                              return true;
-                                          }
-                                          if (target_states != nullptr &&
-                                              target_states->find(state) == target_states->end()) {
-                                              return false;
-                                          }
-                                          return state->pin_count == 0 &&
-                                                 !state->staged_to_compute_backend &&
-                                                 state->residency_mode == ResidencyMode::Disk;
-                                      });
-        }
-
-        if (can_release) {
-            free_params_storage_block(*block);
-            it = params_storage_blocks_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
-void ModelManager::erase_params_storage_block(ParamsStorageBlock* block) {
-    auto it = std::find_if(params_storage_blocks_.begin(),
-                           params_storage_blocks_.end(),
-                           [block](const std::unique_ptr<ParamsStorageBlock>& item) {
-                               return item.get() == block;
-                           });
-    if (it != params_storage_blocks_.end()) {
-        params_storage_blocks_.erase(it);
-    }
 }
 
 void ModelManager::release_all() {
     clear_all_prefetched_params();
     runtime_residencies_.clear();
     runtime_owners_.clear();
-    for (auto& state : tensor_states_) {
-        state->pin_count          = 0;
-        state->applied_lora_epoch = UINT64_MAX;
-    }
-    release_compute_staging_blocks(true);
-    release_params_storage_blocks(true);
+    store_.release_all();
 }
 
 ggml_tensor* ModelManager::resolve_param_tensor(ggml_tensor* tensor) const {
     for (auto* current = tensor; current != nullptr; current = current->view_src) {
-        if (tensor_states_by_tensor_.count(current) != 0)
+        if (store_.tensor_index().count(current) != 0)
             return current;
     }
     return nullptr;
@@ -1915,13 +1824,13 @@ bool ModelManager::resolve_required_tensor_states(const std::vector<ggml_tensor*
         if (tensor == nullptr) {
             continue;
         }
-        auto found = tensor_states_by_tensor_.find(tensor);
+        auto found = store_.tensor_index().find(tensor);
         // Unregistered views can be rebound without changing the parameter list.
-        cacheable &= found != tensor_states_by_tensor_.end();
-        for (auto view = tensor->view_src; found == tensor_states_by_tensor_.end() && view != nullptr; view = view->view_src) {
-            found = tensor_states_by_tensor_.find(view);
+        cacheable &= found != store_.tensor_index().end();
+        for (auto view = tensor->view_src; found == store_.tensor_index().end() && view != nullptr; view = view->view_src) {
+            found = store_.tensor_index().find(view);
         }
-        if (found == tensor_states_by_tensor_.end()) {
+        if (found == store_.tensor_index().end()) {
             LOG_ERROR("model manager tensor '%s' is not registered", ggml_get_name(tensor));
             return false;
         }
@@ -1965,42 +1874,53 @@ bool ModelManager::assign_compute_backend(const std::vector<ggml_tensor*>& tenso
             continue;
         }
 
-        const bool params_follow_compute = state->params_follow_compute_backend ||
-                                           state->residency_mode == ResidencyMode::Disk;
-        const bool compute_changes       = state->compute_backend != compute_backend;
-        const bool params_changes        = params_follow_compute && state->params_backend != compute_backend;
-        if (!compute_changes && !params_changes) {
+        if (state->compute_backend == compute_backend) {
+            if (state->params_follow_compute_backend || state->residency_mode == ResidencyMode::Disk)
+                state->preferred_backend = compute_backend;
             continue;
         }
-
-        if (params_changes)
-            detach_shared_weight(*state);
-        if (retain_weights_ && state->pin_count == 0 &&
-            (state->staged_to_compute_backend || (params_changes && state->loaded_to_params_backend))) {
+        const auto old_device  = state->compute_backend ? ggml_backend_get_device(state->compute_backend) : nullptr;
+        const bool same_device = old_device == ggml_backend_get_device(compute_backend);
+        auto on_old_device     = [&] {
+            return !same_device && state->params_backend() && !sd_backend_is_cpu(state->params_backend()) &&
+                   ggml_backend_get_device(state->params_backend()) == old_device;
+        };
+        auto evict_copy = [&](ggml_backend_buffer_t buffer) {
             const auto candidates = evictable_compute_backend_blocks(state->compute_backend, {});
-            const auto found      = std::find_if(candidates.begin(), candidates.end(), [&](const auto& block) {
-                return std::find(block.tensors.begin(), block.tensors.end(), state->tensor) != block.tensors.end();
-            });
+            const auto found      = std::find_if(candidates.begin(), candidates.end(),
+                                                 [buffer](const auto& block) { return block.buffer == buffer; });
             if (found != candidates.end())
                 evict_compute_backend_block(*found);
-        }
-        if (params_changes)
-            detach_shared_weight(*state);
-        if (state->pin_count > 0 || state->staged_to_compute_backend) {
+        };
+        if (state->pin_count() == 0 && state->staged())
+            evict_copy(state->compute_copy()->buffer);
+        if (state->pin_count() > 0 || state->staged()) {
             LOG_ERROR("model manager cannot move active tensor '%s' to another compute backend",
                       state->name.c_str());
             return false;
         }
-        if (params_changes && state->loaded_to_params_backend) {
+        // Params stored on the previous compute device do not follow it to another device.
+        if (state->loaded() && on_old_device()) {
+            if (!resource_of(*state).shared_weights_key_.empty())
+                store_.detach_shared_weight(*state);
+            if (state->loaded())
+                evict_copy(state->storage_copy()->buffer);
+        }
+        // Eviction can move loaded weights to RAM; only weights left on the old device block the move.
+        if (state->loaded() && on_old_device()) {
             LOG_ERROR("model manager cannot move loaded tensor '%s' to another params backend",
                       state->name.c_str());
             return false;
         }
 
+        const bool follows = state->params_follow_compute_backend || state->residency_mode == ResidencyMode::Disk;
+        const bool home    = state->params_backend() == state->compute_backend;
+        store_.drop_merged_cache(*state);
         state->compute_backend = compute_backend;
-        if (params_follow_compute) {
-            state->params_backend = compute_backend;
-        }
+        if (follows)
+            state->preferred_backend = compute_backend;
+        if (!state->loaded() || (same_device && home))
+            store_.reset_location(*state);
     }
 
     return true;
@@ -2017,11 +1937,7 @@ size_t ModelManager::compute_backend_alloc_size(const std::vector<TensorState*>&
         if (state->usage_op == GGML_OP_CUSTOM && !sd_backend_is_cpu(state->compute_backend) && !needs_lora_staging(*state)) {
             continue;
         }
-        const bool compute_resident =
-            state->compute_backend == state->params_backend && !needs_lora_staging(*state)
-                ? state->loaded_to_params_backend
-                : state->staged_to_compute_backend;
-        if (missing_only && compute_resident) {
+        if (missing_only && compute_params_resident(*state)) {
             continue;
         }
         if (!seen.insert(state).second || should_ignore(*state) || (state->sources.empty() && is_optional_missing_tensor(state->name))) {
@@ -2029,7 +1945,8 @@ size_t ModelManager::compute_backend_alloc_size(const std::vector<TensorState*>&
         }
 
         ggml_backend_buffer_type_t buffer_type = nullptr;
-        if (state->compute_backend == state->params_backend && !needs_lora_staging(*state)) {
+        if (state->compute_backend == state->params_backend() && !needs_lora_staging(*state) &&
+            state->param_source() == ParamSource::Backend && !state->staged()) {
             buffer_type = params_buffer_type_for(*state);
         } else {
             buffer_type = split_buffer_type_for(*state);
@@ -2087,7 +2004,7 @@ size_t ModelManager::compute_backend_resident_bytes(ggml_backend_t compute_backe
         for (auto buffer : entry.second.model_loader_.get_device_mmap_buffers())
             add_buffer(buffer);
     }
-    for (const auto& block : params_storage_blocks_) {
+    for (const auto& block : store_.storage_blocks()) {
         if (block != nullptr) {
             add_buffer(block->buffer);
             for (const auto& store : block->mmap_tensor_stores) {
@@ -2095,7 +2012,7 @@ size_t ModelManager::compute_backend_resident_bytes(ggml_backend_t compute_backe
             }
         }
     }
-    for (const auto& block : compute_staging_blocks_) {
+    for (const auto& block : store_.compute_blocks()) {
         if (block != nullptr) {
             add_buffer(block->buffer);
         }
@@ -2107,39 +2024,21 @@ size_t ModelManager::compute_backend_resident_bytes(ggml_backend_t compute_backe
                     add_buffer(block->buffer);
                 }
             }
+            if (const auto& file = entry.second->file; file && file->device)
+                add_buffer(file->device->buffer);
         }
     }
     return total_size;
 }
 
 ModelManager::RAMBudget ModelManager::available_ram_for_fit() const {
-    size_t reclaimable = 0;
-    auto add           = [&](ggml_backend_buffer_t buffer) {
-        if (buffer && ggml_backend_buffer_is_host(buffer))
-            reclaimable += std::min(ggml_backend_buffer_get_size(buffer), SIZE_MAX - reclaimable);
-    };
-    std::map<const TensorState*, bool> staged_idle;
-    for (const auto& block : compute_staging_blocks_) {
-        const bool idle = std::all_of(block->staged_tensors.begin(), block->staged_tensors.end(), [](const auto& entry) {
-            return entry.first->pin_count == 0;
-        });
-        for (const auto& [state, _] : block->staged_tensors)
-            staged_idle[state] = idle;
-        if (idle)
-            add(block->buffer);
-    }
-    for (const auto& block : params_storage_blocks_)
-        if (block->mmap_tensor_stores.empty() && std::all_of(block->states.begin(), block->states.end(), [&](const auto* state) {
-                return state->pin_count == 0 && !state->sources.empty() && state->applied_lora_epoch == UINT64_MAX &&
-                       !state->tensor->view_src && (!state->staged_to_compute_backend || (staged_idle.count(state) && staged_idle.at(state)));
-            }))
-            add(block->buffer);
-    const auto resident = host_weight_bytes();
-    const auto fixed    = resident - std::min(resident, reclaimable);
-    int64_t free        = sd::backend_fit::available_ram_bytes();
-    const auto commit   = sd::backend_fit::available_commit_bytes();
-    if (commit >= 0)
-        free = free < 0 ? commit : std::min(free, commit);
+    // RAM the planner could reclaim for weights, by the same rules as a real reclaim.
+    sd::weights::Request request;
+    request.tier             = sd::weights::Tier::Host;
+    const size_t reclaimable = sd::weights::reclaimable_bytes(residency_snapshot(request, nullptr), request);
+    const auto resident      = host_weight_bytes();
+    const auto fixed         = resident - std::min(resident, reclaimable);
+    const int64_t free       = sd::backend_fit::available_host_memory().available_bytes();
     constexpr size_t reserve = 1024ULL * 1024 * 1024;
     size_t available         = free < 0 ? 0 : size_t(std::max<int64_t>(free - reserve, 0));
     available += std::min(reclaimable, SIZE_MAX - available);
@@ -2150,13 +2049,11 @@ ModelManager::RAMBudget ModelManager::available_ram_for_fit() const {
 size_t ModelManager::available_vram_for_fit(ggml_backend_t backend, size_t free_bytes, size_t total_bytes) const {
     if (backend == nullptr || total_bytes == 0 || free_bytes > total_bytes)
         return free_bytes;
-    size_t reclaimable = 0;
-    for (const auto& block : evictable_compute_backend_blocks(backend, {}))
-        reclaimable += std::min(block.bytes, total_bytes - reclaimable);
-    const auto resident  = compute_backend_resident_bytes(backend);
-    const auto limit     = max_vram_.bytes_for_backend(backend);
-    const auto remaining = resident - std::min(resident, reclaimable) + other_runtime_resident_bytes(0, backend);
-    size_t available     = free_bytes + std::min(reclaimable, total_bytes - free_bytes);
+    const size_t reclaimable = std::min(reclaimable_bytes({backend}, backend, {}, {}), total_bytes);
+    const auto resident      = compute_backend_resident_bytes(backend);
+    const auto limit         = max_vram_.bytes_for_backend(backend);
+    const auto remaining     = resident - std::min(resident, reclaimable) + other_runtime_resident_bytes(0, backend);
+    size_t available         = free_bytes + std::min(reclaimable, total_bytes - free_bytes);
     if (limit > 0)
         available = std::min(available, limit > remaining ? limit - remaining : 0);
     return available;
@@ -2197,52 +2094,6 @@ size_t ModelManager::other_runtime_resident_bytes(uintptr_t owner_id,
     return total_size;
 }
 
-bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors) {
-    if (tensors.empty()) {
-        return true;
-    }
-
-    std::vector<TensorState*> required_states;
-    if (!resolve_required_tensor_states(tensors, required_states)) {
-        return false;
-    }
-
-    for (const auto* state : required_states) {
-        if (state != nullptr && state->sources.empty()) {
-            LOG_ERROR("required tensor '%s' is missing from model metadata", state->name.c_str());
-            return false;
-        }
-    }
-
-    if (!load_tensors_to_params_backend(required_states)) {
-        return false;
-    }
-
-    if (!stage_tensors_to_compute_backend(required_states) ||
-        (retain_weights_ && !ensure_host_capacity(0, required_states))) {
-        const std::unordered_set<TensorState*> failed(required_states.begin(), required_states.end());
-        release_compute_staging_blocks(false, &failed);
-        release_params_storage_blocks(false, &failed);
-        return false;
-    }
-
-    // LoRA execution may reclaim other residency blocks while these weights are in use.
-    const uint64_t use_epoch = ++residency_epoch_;
-    for (TensorState* state : required_states) {
-        if (state != nullptr) {
-            state->pin_count++;
-            state->last_use_epoch = use_epoch;
-        }
-    }
-    if (!apply_loras_to_params(required_states)) {
-        finish_compute_backend_usage(required_states);
-        std::unordered_set<TensorState*> failed(required_states.begin(), required_states.end());
-        invalidate_sources(failed);
-        return false;
-    }
-    return true;
-}
-
 void ModelManager::finish_compute_backend_usage(const std::vector<TensorState*>& states) {
     if (states.empty()) {
         return;
@@ -2253,9 +2104,7 @@ void ModelManager::finish_compute_backend_usage(const std::vector<TensorState*>&
         if (state == nullptr || !target_states.insert(state).second) {
             continue;
         }
-        if (state->pin_count > 0) {
-            state->pin_count--;
-        }
+        store_.release_lease(*state);
     }
 }
 
@@ -2268,117 +2117,6 @@ void ModelManager::release_compute_backend_params(const std::vector<ggml_tensor*
         return;
     }
     finish_compute_backend_usage(required_states);
-}
-
-void ModelManager::evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors) {
-    if (tensors.empty()) {
-        return;
-    }
-    std::unordered_set<TensorState*> target_states;
-    // Session cleanup may follow unregistration, after tensor metadata has been freed.
-    for (auto* tensor : tensors) {
-        const auto found = tensor_states_by_tensor_.find(tensor);
-        if (found != tensor_states_by_tensor_.end() &&
-            (!retain_weights_ || found->second->residency_mode == ResidencyMode::Disk)) {
-            target_states.insert(found->second);
-        }
-    }
-    if (target_states.empty()) {
-        return;
-    }
-
-    for (const auto& block : compute_staging_blocks_) {
-        const bool intersects = std::any_of(
-            block->staged_tensors.begin(),
-            block->staged_tensors.end(),
-            [&](const std::pair<TensorState*, ggml_tensor*>& pair) {
-                return pair.first != nullptr && target_states.count(pair.first) > 0;
-            });
-        const bool fully_evictable = std::all_of(
-            block->staged_tensors.begin(),
-            block->staged_tensors.end(),
-            [](const std::pair<TensorState*, ggml_tensor*>& pair) {
-                return pair.first == nullptr || pair.first->pin_count == 0;
-            });
-        if (intersects && fully_evictable) {
-            for (const auto& pair : block->staged_tensors) {
-                if (pair.first != nullptr) {
-                    target_states.insert(pair.first);
-                }
-            }
-        }
-    }
-    release_compute_staging_blocks(false, &target_states);
-
-    for (const auto& block : params_storage_blocks_) {
-        const bool intersects = std::any_of(
-            block->states.begin(),
-            block->states.end(),
-            [&](TensorState* state) {
-                return state != nullptr && target_states.count(state) > 0;
-            });
-        const bool fully_evictable = std::all_of(
-            block->states.begin(),
-            block->states.end(),
-            [](TensorState* state) {
-                return state == nullptr ||
-                       (state->pin_count == 0 && !state->staged_to_compute_backend &&
-                        state->residency_mode == ResidencyMode::Disk);
-            });
-        if (intersects && fully_evictable) {
-            target_states.insert(block->states.begin(), block->states.end());
-        }
-    }
-    release_params_storage_blocks(false, &target_states);
-}
-WeightResidencyInfo ModelManager::inspect_compute_backend_params(
-    const std::vector<ggml_tensor*>& tensors) const {
-    WeightResidencyInfo info;
-    std::vector<TensorState*> states;
-    if (!resolve_required_tensor_states(tensors, states)) {
-        return info;
-    }
-
-    ggml_backend_t prefetch_compute_backend = nullptr;
-    bool has_missing_params                 = false;
-    bool prefetch_candidate                 = true;
-    for (TensorState* state : states) {
-        if (state == nullptr || should_ignore(*state) ||
-            (state->sources.empty() && is_optional_missing_tensor(state->name))) {
-            continue;
-        }
-        const bool compute_resident =
-            state->compute_backend == state->params_backend && !needs_lora_staging(*state)
-                ? state->loaded_to_params_backend
-                : state->staged_to_compute_backend;
-        if (compute_resident) {
-            continue;
-        }
-        has_missing_params = true;
-        if (split_buffer_type_for(*state) != nullptr) {
-            prefetch_candidate = false;
-        }
-        if (state->compute_backend == state->params_backend ||
-            state->compute_backend == nullptr || sd_backend_is_cpu(state->compute_backend)) {
-            prefetch_candidate = false;
-            continue;
-        }
-        if (prefetch_compute_backend == nullptr) {
-            prefetch_compute_backend = state->compute_backend;
-        } else if (prefetch_compute_backend != state->compute_backend) {
-            prefetch_candidate = false;
-        }
-    }
-    info.missing_bytes = compute_backend_alloc_size(states, true);
-    if (has_missing_params && prefetch_candidate && prefetch_compute_backend != nullptr) {
-        ggml_backend_dev_t device = ggml_backend_get_device(prefetch_compute_backend);
-        if (device != nullptr) {
-            ggml_backend_dev_props props{};
-            ggml_backend_dev_get_props(device, &props);
-            info.async_prefetch_supported = props.caps.async;
-        }
-    }
-    return info;
 }
 
 void ModelManager::register_runtime_owner(uintptr_t owner_id) {
@@ -2399,7 +2137,7 @@ void ModelManager::remove_runtime_owner(uintptr_t owner_id) {
 std::map<ggml_backend_t, size_t> ModelManager::split_devices_for(const std::vector<TensorState*>& states) const {
     std::map<ggml_backend_t, size_t> devices;
     for (const auto* state : states) {
-        const auto& placements = state->resource->split_buffer_limits_;
+        const auto& placements = resource_of(*state).split_buffer_limits_;
         auto placement         = placements.find(split_buffer_type_for(*state));
         if (placement == placements.end())
             continue;
@@ -2415,92 +2153,82 @@ std::map<ggml_backend_t, size_t> ModelManager::split_devices_for(const std::vect
 ModelManager::CapacityCheck ModelManager::check_capacity(
     const DeviceMemoryRequest& request,
     const std::vector<TensorState*>& states,
+    DeviceMemoryCheck check,
     bool log_details,
-    bool allow_reclamation) const {
-    CapacityCheck result;
-    if (request.compute_backend == nullptr || sd_backend_is_cpu(request.compute_backend)) {
-        return result;
-    }
-    auto add             = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
-    const size_t missing = compute_backend_alloc_size(states, true);
-    // Backend scratch buffers and pipelines are not included in graph measurements.
-    size_t safety_margin = 512ULL * 1024ULL * 1024ULL;
+    const ReclaimScope& scope) const {
+    if (request.compute_backend == nullptr || sd_backend_is_cpu(request.compute_backend))
+        return {};
+    auto add = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
+    sd::weights::CapacityDemand demand;
+    demand.missing_weights   = compute_backend_alloc_size(states, true);
+    demand.pending_runtime   = request.pending_allocation_bytes;
+    demand.resident_runtime  = request.runtime_resident_bytes;
+    demand.reused_allocation = add(request.reused_buffer_bytes,
+                                   request.prefetch_buffer && request.prefetch_buffer->buffer ? request.prefetch_buffer->bytes : 0);
+    demand.safety_margin     = 512ULL * 1024ULL * 1024ULL;
 #ifdef _WIN32
-    if (sd_backend_is(request.compute_backend, "CUDA")) {
-        // Avoid WDDM allocation churn when transient buffers compete with reusable staging buffers.
-        safety_margin = 1024ULL * 1024ULL * 1024ULL;
-    }
+    // Avoid WDDM allocation churn when transient buffers compete with reusable staging buffers.
+    if (sd_backend_is(request.compute_backend, "CUDA"))
+        demand.safety_margin = 1024ULL * 1024ULL * 1024ULL;
 #endif
-    result.required_device_bytes = add(add(request.pending_allocation_bytes, missing), safety_margin);
-    result.required_budget_bytes = add(request.runtime_peak_bytes(), missing);
+    demand.reclaim = check == DeviceMemoryCheck::Reclaimable;
 
-    std::vector<ggml_tensor*> protected_params;
-    if (allow_reclamation) {
-        protected_params.reserve(states.size());
-        for (const auto* state : states)
-            protected_params.push_back(state->tensor);
-    }
-    auto account_device = [&](ggml_backend_t backend, size_t limit) {
+    // Snapshot every device the request touches; the evaluation itself reads no live state.
+    std::vector<sd::weights::DeviceSnapshot> snapshots;
+    auto snapshot = [&](ggml_backend_t backend, size_t limit) {
         auto device = ggml_backend_get_device(backend);
         if (device == nullptr)
             return;
-        size_t free_bytes = 0, total_bytes = 0;
-        ggml_backend_dev_memory(device, &free_bytes, &total_bytes);
-        const size_t weights_resident = compute_backend_resident_bytes(backend);
-        const size_t other_runtime    = other_runtime_resident_bytes(request.owner_id, backend);
-        size_t reclaimable            = 0;
-        if (allow_reclamation) {
-            for (const auto& block : evictable_compute_backend_blocks(backend, protected_params))
-                reclaimable += std::min(block.bytes, weights_resident - reclaimable);
+        sd::weights::DeviceSnapshot item;
+        item.backend          = backend;
+        item.device           = device;
+        item.weights_resident = compute_backend_resident_bytes(backend);
+        item.other_runtime    = other_runtime_resident_bytes(request.owner_id, backend);
+        if (demand.reclaim) {
+            // The same actions plan_reclaim() executes; weights that load again count against them.
+            item.reclaimable = reclaimable_bytes(request, backend, states, states, scope);
         }
-        const size_t resident = add(weights_resident - reclaimable, other_runtime);
-
-        if (retain_weights_) {
-            const auto shared_limit = max_vram_.bytes_for_backend(backend);
-            if (shared_limit > 0)
-                limit = limit == 0 ? shared_limit : std::min(limit, shared_limit);
-        }
-        if (limit > 0) {
-            result.requires_reclamation |= resident > limit;
-            result.available_budget_bytes = std::min(result.available_budget_bytes, resident < limit ? limit - resident : 0);
-        }
-        if (log_details) {
-            LOG_WARN("model manager memory on %s: reported free %.2f MB / total %.2f MB, tracked weights %.2f MB / other runtime %.2f MB / current runtime %.2f MB",
-                     ggml_backend_name(backend),
-                     free_bytes / (1024.0 * 1024.0), total_bytes / (1024.0 * 1024.0),
-                     weights_resident / (1024.0 * 1024.0), other_runtime / (1024.0 * 1024.0),
-                     request.runtime_resident_bytes / (1024.0 * 1024.0));
-        }
-        if (free_bytes == 0 && total_bytes == 0)
-            return;
-        // Vulkan's heap budget subtraction can underflow when usage exceeds the budget.
-        if (total_bytes > 0 && free_bytes > total_bytes && sd_backend_is(backend, "Vulkan")) {
-            if (ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                result.available_device_bytes = 0;
-                return;
-            }
-            LOG_VERBOSE("ignoring impossible free memory report on %s (%.2f MB free / %.2f MB total), using tracked residency",
-                        ggml_backend_name(backend), free_bytes / (1024.0 * 1024.0), total_bytes / (1024.0 * 1024.0));
-            free_bytes                   = total_bytes;
-            result.wrapped_device_report = true;
-        }
-        free_bytes = add(free_bytes, reclaimable);
-        if (total_bytes > 0) {
-            const size_t used = add(resident, request.runtime_resident_bytes);
-            free_bytes        = std::min(free_bytes, used < total_bytes ? total_bytes - used : 0);
-        }
-        result.available_device_bytes = std::min(result.available_device_bytes, free_bytes);
+        const auto shared_limit = max_vram_.bytes_for_backend(backend);
+        item.limit              = shared_limit > 0 ? (limit == 0 ? shared_limit : std::min(limit, shared_limit)) : limit;
+        item.pool_accounted     = sd_backend_get_buffer_cache_memory(device, item.free_bytes, item.total_bytes, item.pool_bytes);
+        if (demand.reclaim && item.pool_bytes > 0)
+            ggml_backend_dev_memory(device, &item.free_without_pool, &item.total_without_pool);
+        item.vulkan     = sd_backend_is(backend, "Vulkan");
+        item.integrated = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        snapshots.push_back(item);
     };
-    account_device(request.compute_backend, request.max_backend_bytes);
     // GGML exposes only the split buffer's total size, so charge it on each participant.
-    for (const auto& [backend, limit] : split_devices_for(states))
-        account_device(backend, limit);
+    auto devices         = split_devices_for(states);
+    auto primary         = devices.find(request.compute_backend);
+    size_t primary_limit = request.max_backend_bytes;
+    if (primary != devices.end()) {
+        if (primary->second > 0)
+            primary_limit = primary_limit == 0 ? primary->second : std::min(primary_limit, primary->second);
+        devices.erase(primary);
+    }
+    snapshot(request.compute_backend, primary_limit);
+    for (const auto& [backend, limit] : devices)
+        snapshot(backend, limit);
+
+    auto result = sd::weights::evaluate_capacity(demand, snapshots);
+    for (const auto& item : snapshots) {
+        if (log_details) {
+            LOG_WARN("model manager memory on %s: reported free %.2f MiB / total %.2f MiB, tracked weights %.2f MiB / other runtime %.2f MiB / current runtime %.2f MiB / idle buffer pool %.2f MiB",
+                     ggml_backend_name(item.backend), item.free_bytes / (1024.0 * 1024.0), item.total_bytes / (1024.0 * 1024.0),
+                     item.weights_resident / (1024.0 * 1024.0), item.other_runtime / (1024.0 * 1024.0),
+                     request.runtime_resident_bytes / (1024.0 * 1024.0), item.pool_bytes / (1024.0 * 1024.0));
+        }
+        if (item.vulkan && item.integrated && item.total_bytes > 0 && item.free_bytes > item.total_bytes)
+            LOG_VERBOSE("ignoring impossible free memory report on %s (%.2f MB free / %.2f MB total), using tracked residency",
+                        ggml_backend_name(item.backend), item.free_bytes / (1024.0 * 1024.0), item.total_bytes / (1024.0 * 1024.0));
+    }
     return result;
 }
 
 DeviceMemoryCapacity ModelManager::inspect_compute_backend_capacity(
     const DeviceMemoryRequest& request,
     const std::vector<ggml_tensor*>& params,
+    DeviceMemoryCheck check,
     bool log_details) const {
     std::vector<TensorState*> states;
     if (request.compute_backend == nullptr || !resolve_required_tensor_states(params, states, request.compute_backend)) {
@@ -2508,157 +2236,34 @@ DeviceMemoryCapacity ModelManager::inspect_compute_backend_capacity(
         result.valid = false;
         return result;
     }
-    return check_capacity(request, states, log_details);
-}
-
-std::vector<WeightResidencyBlock> ModelManager::evictable_compute_backend_blocks(
-    ggml_backend_t backend,
-    const std::vector<ggml_tensor*>& protected_params) const {
-    std::vector<WeightResidencyBlock> result;
-    if (backend == nullptr) {
-        return result;
-    }
-    std::vector<TensorState*> protected_list;
-    if (!resolve_required_tensor_states(protected_params, protected_list)) {
-        return result;
-    }
-    std::unordered_set<TensorState*> protected_states(protected_list.begin(), protected_list.end());
-    protect_prefetched_states(protected_states);
-    const auto device = ggml_backend_get_device(backend);
-    const bool cpu    = sd_backend_is_cpu(backend);
-    auto on_device    = [&](ggml_backend_buffer_t buffer) {
-        if (buffer == nullptr) {
-            return false;
-        }
-        if (cpu) {
-            return ggml_backend_buffer_is_host(buffer);
-        }
-        if (ggml_backend_buffer_is_host(buffer)) {
-            return false;
-        }
-        const auto type  = ggml_backend_buffer_get_type(buffer);
-        const auto split = split_buffer_devices_.find(type);
-        if (split != split_buffer_devices_.end()) {
-            return std::any_of(split->second.begin(), split->second.end(), [&](const auto& entry) {
-                return ggml_backend_get_device(entry.first) == device;
-            });
-        }
-        return ggml_backend_buft_get_device(type) == device;
-    };
-    auto append = [&](ggml_backend_buffer_t buffer, const std::vector<TensorState*>& states, bool storage) {
-        if (!on_device(buffer) || states.empty()) {
-            return;
-        }
-        WeightResidencyBlock candidate;
-        candidate.buffer   = buffer;
-        candidate.backend  = backend;
-        candidate.bytes    = ggml_backend_buffer_get_size(buffer);
-        candidate.next_use = planned_next_use_.empty() ? 0 : SIZE_MAX;
-        for (auto* state : states) {
-            if (state == nullptr) {
-                continue;
-            }
-            if (state->pin_count != 0 || protected_states.count(state) != 0) {
-                return;
-            }
-            if (storage) {
-                if (state->staged_to_compute_backend) {
-                    return;
-                }
-                if (state->residency_mode != ResidencyMode::Disk) {
-                    const bool direct_gpu_storage = !cpu && state->params_backend &&
-                                                    !sd_backend_is_cpu(state->params_backend) &&
-                                                    state->compute_backend == state->params_backend;
-                    if ((!retain_weights_ && !direct_gpu_storage) ||
-                        state->sources.empty() || state->applied_lora_epoch != UINT64_MAX ||
-                        state->split_buffer_type != nullptr || state->tensor->view_src != nullptr) {
-                        return;
-                    }
-                    candidate.requires_demotion = true;
-                }
-            }
-            candidate.tensors.push_back(state->tensor);
-            candidate.next_use       = std::min(candidate.next_use, next_weight_use(*state));
-            candidate.last_use_epoch = std::max(candidate.last_use_epoch, state->last_use_epoch);
-        }
-        result.push_back(std::move(candidate));
-    };
-    for (const auto& block : compute_staging_blocks_) {
-        std::vector<TensorState*> states;
-        states.reserve(block->staged_tensors.size());
-        for (const auto& entry : block->staged_tensors) {
-            states.push_back(entry.first);
-        }
-        append(block->buffer, states, false);
-    }
-    for (const auto& block : params_storage_blocks_) {
-        // Loader-retained mappings cannot be reclaimed by freeing a storage block.
-        if (block->mmap_tensor_stores.empty()) {
-            append(block->buffer, block->states, true);
-        }
-    }
-    return result;
-}
-
-bool ModelManager::evict_compute_backend_block(const WeightResidencyBlock& block) {
-    const auto candidates = evictable_compute_backend_blocks(block.backend, {});
-    const auto found      = std::find_if(candidates.begin(), candidates.end(), [&](const auto& candidate) {
-        return candidate.buffer == block.buffer && candidate.tensors == block.tensors &&
-               candidate.requires_demotion == block.requires_demotion;
-    });
-    if (found == candidates.end()) {
-        return false;
-    }
-    for (auto it = compute_staging_blocks_.begin(); it != compute_staging_blocks_.end(); ++it) {
-        if ((*it)->buffer == block.buffer) {
-            LOG_DEBUG("model manager evicted %.2f MiB of staged weights on %s",
-                      block.bytes / (1024.0 * 1024.0), ggml_backend_name(block.backend));
-            free_compute_staging_block(**it);
-            compute_staging_blocks_.erase(it);
-            return true;
-        }
-    }
-    for (auto it = params_storage_blocks_.begin(); it != params_storage_blocks_.end(); ++it) {
-        if ((*it)->buffer == block.buffer) {
-            LOG_DEBUG("model manager evicted %.2f MiB of weight storage on %s",
-                      block.bytes / (1024.0 * 1024.0), ggml_backend_name(block.backend));
-            if (block.requires_demotion && !retain_weights_) {
-                for (auto* state : (*it)->states) {
-                    if (state != nullptr) {
-                        state->residency_mode = ResidencyMode::Disk;
-                    }
-                }
-            }
-            free_params_storage_block(**it);
-            params_storage_blocks_.erase(it);
-            return true;
-        }
-    }
-    return false;
+    return check_capacity(request, states, check, log_details);
 }
 
 bool ModelManager::fits_compute_backend_capacity(
     const DeviceMemoryRequest& request,
     const std::vector<ggml_tensor*>& required_params,
-    bool allow_reclamation) const {
+    DeviceMemoryCheck check) const {
     std::vector<TensorState*> states;
     if (!resolve_required_tensor_states(required_params, states, request.compute_backend)) {
         return false;
     }
-    return check_capacity(request, states).fits() ||
-           (retain_weights_ && allow_reclamation && check_capacity(request, states, false, true).fits());
+    return check == DeviceMemoryCheck::Reclaimable
+               ? check_capacity(request, states, DeviceMemoryCheck::Inspect).fits() || check_capacity(request, states, check).fits()
+               : check_capacity(request, states, check).fits();
 }
 
-bool ModelManager::ensure_compute_backend_capacity(
+sd::AllocStatus ModelManager::reserve_compute_backend_capacity(
     const DeviceMemoryRequest& request,
     const std::vector<ggml_tensor*>& required_params,
     const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
     const std::vector<ggml_tensor*>& protected_params,
     std::string* device_memory_error) {
-    if (retain_weights_) {
+    {
         std::vector<TensorState*> states;
         if (!resolve_required_tensor_states(required_params, states, request.compute_backend))
-            return false;
+            return sd::AllocStatus::Failed;
+        if (request.compute_backend && !sd_backend_is_cpu(request.compute_backend))
+            place_first_loads(request, states);
         const auto devices = split_devices_for(states);
         if (devices.size() > 1) {
             auto protected_weights = protected_params;
@@ -2668,13 +2273,17 @@ bool ModelManager::ensure_compute_backend_capacity(
                 if (backend == request.compute_backend)
                     continue;
                 const auto pending = request.pending_allocation_bytes;
-                const DeviceMemoryRequest peer{backend, request.owner_id,
-                                               pending > SIZE_MAX - missing ? SIZE_MAX : pending + missing,
-                                               request.runtime_resident_bytes, limit};
-                if (!execution_engine()->ensure_capacity(*this, peer, {}, preferred_eviction_order, protected_weights, device_memory_error))
-                    return false;
+                DeviceMemoryRequest peer{backend, request.owner_id,
+                                         pending > SIZE_MAX - missing ? SIZE_MAX : pending + missing,
+                                         request.runtime_resident_bytes, limit};
+                peer.quiet        = request.quiet;
+                peer.recoverable  = request.recoverable;
+                const auto status = reserve_device_capacity(peer, {}, preferred_eviction_order, protected_weights, device_memory_error);
+                if (status != sd::AllocStatus::Success) {
+                    return status;
+                }
             }
         }
     }
-    return execution_engine()->ensure_capacity(*this, request, required_params, preferred_eviction_order, protected_params, device_memory_error);
+    return reserve_device_capacity(request, required_params, preferred_eviction_order, protected_params, device_memory_error);
 }

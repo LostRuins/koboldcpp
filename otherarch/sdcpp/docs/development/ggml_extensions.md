@@ -109,15 +109,13 @@ and backend `graph_plan_*` interfaces do not dispatch these extensions.
 
 ## Backend services
 
-Packed ComfyUI INT4 linear layers use `sd.linear_w4_convrot.v1`, built by
-`ggml_ext_mul_mat_w4_convrot`. The operator consumes byte-packed I8 weights and the
-explicit output of `sd.quantize_i8_convrot.v1`; F32 callers get a quantization
-node during graph construction. Logical output dimensions are stored in the
-operator attributes, so backend copies of the packed activation do not need to
-retain the producer's op marker. W4A4 uses row scales; W4A8 additionally exposes
-the codebook, channel scales, and FP8 relative scales as tensor dependencies.
-CPU, CUDA/HIP/MUSA, and Vulkan register kernels through the same extension API
-as INT8. No ggml submodule changes are required.
+ComfyUI W4A4 linear layers use `sd.linear_w4_convrot.v1`. W4A8 uses the same
+`sd.linear_i8.v1` node as W8A8 with packed weights, a codebook, and FP8 relative
+scales. The backend decodes that projection's weights into scheduler workspace
+before running the shared INT8 GEMM with its channel scales. Both formats consume the explicit output of
+`sd.quantize_i8_convrot.v1`. Logical output dimensions are stored in the linear
+operator attributes so backend copies of the packed activation can be used
+directly.
 
 Services are discovered through `ggml_backend_reg_get_proc_address`:
 
@@ -286,7 +284,7 @@ backend paths have been removed. CPU, CUDA/HIP/MUSA, and Vulkan register kernels
 and fusion rules through the extension interfaces.
 
 For already quantized activations, `ggml_ext_mul_mat_i8_tensorwise` accepts ordinary
-I8 weight and activation tensors. Its optional final `input_scale` parameter is a
+I8 weight and activation tensors. Its optional `input_scale` parameter is a
 separate F32 tensor with one value per activation row. Weight scales have one
 value per output channel; weight scales and bias can be null. Existing calls
 omit `input_scale` and retain their original argument order. It computes `float(int32_dot(W, X)) * X_scale * W_scale + bias`, in that
@@ -509,20 +507,32 @@ weight scales; unsupported custom nodes fall back to CPU.
 ## SageAttention
 
 The `ggml_ext_sage_attn` entry point is declared and implemented in sd.cpp's
-graph construction helpers. It constructs `sd.sage_attn.v1` with explicit Q/K/V inputs
-and scale/mode attributes. ggml has no Sage-specific opcode, allocation rule, or
+graph construction helpers. It constructs `sd.sage_attn.v3` with explicit Q/K/V
+inputs, scale/mode/V-scale attributes, and, in INT8 mode only, an optional
+additive F16 mask. ggml has no Sage-specific opcode, allocation rule, or
 backend dispatch branch.
 
-`src/core/cuda/sage_attention.cu` and its `sageattention/` device headers own the
-CUDA implementation. Quantization and temporary attention output use scheduler
+Q/K/V are F32 or F16 `[head_dim, tokens, heads, batch]` views with contiguous
+rows and arbitrary higher strides, so the model's token-major projections are
+passed without permute, cast, or copy. Head-dimension padding, the V scale, and
+the output crop happen inside the kernels; the output is F32
+`[head_dim, heads, tokens, batch]`. A mask comes with a block classification
+from `sd.sage_mask_class.v1`, which marks each 64-key block of each row group
+as skipped, unmasked, or partially masked. The F16 mask and its classification
+are cached per graph, so layers that share a mask classify it once.
+
+`src/core/cuda/sage_attention.cu` adapts the ggml node to the ggml-independent
+launchers in `src/core/cuda/sage_kernels.cuh`; the `sageattention/` device headers
+hold the attention kernels, including the INT8 P·V kernel in `attn_int8.cuh`. Quantization and temporary attention output use scheduler
 workspace, rather than an oversized output tensor. The implementation obtains
 the backend stream through the public GPU service and converts the final FP16
 output with a local CUDA kernel. It retains the SM80 compatibility path and the
-SageAttention2/2++ toolkit and architecture requirements. Capability checks use
+SageAttention2/2++ toolkit and architecture requirements; the INT8 mode needs
+SM75. Capability checks use
 the application's compiled CUDA target as well as the physical device.
 
 CPU, HIP, MUSA, and Vulkan do not implement this NVIDIA-specific kernel. Existing
-model-level capability checks retain flash/default attention for unsupported
+model-level capability checks use flash attention for unsupported
 layers; a custom Sage node itself does not silently change algorithms.
 
 ## Sol-Attn

@@ -32,7 +32,7 @@ namespace sd::dgl::models {
         bool build_variant(const Model& base, ModelLoader loader) override;
         bool build_runners();
         bool is_using_v_parameterization_for_sd2(bool is_inpaint);
-        bool set_sage_attention_enabled(bool enabled);
+        bool check_quantized_attention(SDAttentionType type);
         void load_alphas_cumprod();
         int get_diffusion_model_down_factor();
         std::vector<float> process_timesteps(const std::vector<float>& timesteps, const Tensor<float>& init_latent, const Tensor<float>& denoise_mask);
@@ -42,6 +42,7 @@ namespace sd::dgl::models {
 
     public:
         SDVersion version() const { return runtime_.version; }
+        bool supports_batched_cfg();
         int get_latent_channel() const;
         bool circular_x = false;
         bool circular_y = false;

@@ -69,30 +69,21 @@ Memory encoding and file saving use the same metadata writer. Disabling metadata
 still disables embedding. Previously generated files with combined WebUI text
 and `SDCPP:` JSON remain readable.
 
-DGL `image::save` (PNG) and `video::save` (AVI) also embed the exact program
-source by default, using `dgl` and `ICMT` respectively. `image::encode` and
-`video::encode` embed it during encoding; `media::save` writes those bytes
-unchanged. WebM uses the `COMMENT` tag. These script functions store the program
-itself without deriving WebUI infotext. Set the DGL context
-option `embed_metadata` to `off` to omit it; `sd-cli -M dgl` forwards
-`--disable-image-metadata` to that option. The switch also disables embedding
-in the ordinary CLI image and video output paths. It does not affect tensor
-data or the source returned by `sd_result_get_generation_info`.
+DGL image and video encoders use the current script as the metadata source
+by default. An explicit `metadata` argument supplies a different source.
+The image writer includes WebUI infotext when it can infer image-generation
+parameters from that source. Set the DGL context option `embed_metadata` to
+`off` to disable automatic source embedding. An explicit empty `metadata`
+argument also produces output without embedded generation metadata.
+`sd-cli` uses `--disable-image-metadata` for both ordinary generation and DGL
+scripts. Server SD API responses populate `infotexts` independently of this
+setting.
 
 Inspect metadata with `sd-cli -M metadata --image FILE`, optionally adding
 `--metadata-format json` for a structured report. This command reads container
 metadata without loading a model.
 
-The C API provides the same reader through `sd_read_metadata(path, flags)`.
-Use zero for the default text report, or combine `SD_METADATA_READ_JSON`,
-`SD_METADATA_READ_RAW`, `SD_METADATA_READ_BRIEF` and
-`SD_METADATA_READ_STRUCTURAL`. A null return indicates an error; inspect
-`sd_get_last_error()`. The returned UTF-8 report is borrowed until the next
-call to this function on the same thread.
-
-For applications that encode their own files, `sd_get_metadata_chunk()` builds
-PNG iTXt chunks, JPEG COM segments, XMP text or an AVI INFO chunk. It returns
-borrowed bytes and their exact size; copy them before the next call on the same
-thread. PNG chunks are inserted after IHDR, JPEG segments after SOI, XMP is
-stored in the container's XMP field, and AVI INFO is a RIFF chunk. Empty source
-returns an empty chunk. This function does not write a file.
+DGL provides the same report through `media::read_metadata(path)` as text.
+Set `format="json"` for a JSON string. Use `raw=true` for raw payloads,
+`brief=true` for a compact text report, or `structural=true` to include
+structural entries. The read follows the DGL context's file access policy.

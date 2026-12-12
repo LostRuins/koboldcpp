@@ -152,6 +152,112 @@ bool sd_ggml_rope_describe(const ggml_tensor* node) {
            std::memcmp(output.ne, node->ne, sizeof(output.ne)) == 0;
 }
 
+static bool vae_pad_3d_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 1 || !attributes || !inputs[0] || inputs[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[0]))
+        return false;
+    SDVAEPad3DParams pad;
+    std::memcpy(&pad, attributes, sizeof(pad));
+    const auto* x = inputs[0];
+    for (auto p : {pad.left, pad.right, pad.top, pad.bottom}) {
+        if (p < 0 || p > 1)
+            return false;
+    }
+    if (pad.front < 0 || x->ne[0] <= std::max(pad.left, pad.right) || x->ne[1] <= std::max(pad.top, pad.bottom) ||
+        x->ne[2] <= 0 || x->ne[3] <= 0)
+        return false;
+    *out = {GGML_TYPE_F32, {x->ne[0] + pad.left + pad.right, x->ne[1] + pad.top + pad.bottom, x->ne[2] + pad.front, x->ne[3]}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_vae_pad_3d_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.vae_pad_3d.v1", sizeof(SDVAEPad3DParams), vae_pad_3d_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_vae_pad_3d_describe(const ggml_tensor* node, SDVAEPad3DParams* params) {
+    if (ggml_ext_op_get(node) != sd_ggml_vae_pad_3d_op() || !ggml_is_contiguous(node) || node->src[1])
+        return false;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    ggml_ext_tensor_desc out;
+    if (!vae_pad_3d_infer(node->src, 1, attributes, &out) || node->type != out.type || std::memcmp(out.ne, node->ne, sizeof(out.ne)) != 0)
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+static bool vae_frame_norm_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 3 || !attributes)
+        return false;
+    for (int i = 0; i < count; ++i) {
+        if (!inputs[i] || inputs[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[i]))
+            return false;
+    }
+    SDVAEFrameNormParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    const auto* x          = inputs[0];
+    const int64_t channels = inputs[1]->ne[0];
+    if (params.groups <= 0 || !(params.eps > 0.f) || channels <= 0 || channels % params.groups != 0 ||
+        ggml_nelements(inputs[1]) != channels || inputs[2]->ne[0] != channels || ggml_nelements(inputs[2]) != channels ||
+        ggml_nelements(x) == 0 || x->ne[3] % channels != 0)
+        return false;
+    *out = {x->type, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_vae_frame_norm_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.vae_frame_norm.v1", sizeof(SDVAEFrameNormParams), vae_frame_norm_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormParams* params) {
+    if (ggml_ext_op_get(node) != sd_ggml_vae_frame_norm_op() || !ggml_is_contiguous(node) || node->src[3])
+        return false;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    ggml_ext_tensor_desc out;
+    if (!vae_frame_norm_infer(node->src, 3, attributes, &out) || node->type != out.type || !ggml_are_same_shape(node, node->src[0]))
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+static bool swiglu_bias_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 2)
+        return false;
+    const auto* x    = inputs[0];
+    const auto* bias = inputs[1];
+    if (!x || !bias || x->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+        !ggml_is_contiguous(bias) || x->ne[0] % 2 != 0 || bias->ne[0] != x->ne[0] || ggml_nelements(bias) != x->ne[0])
+        return false;
+    *out = {GGML_TYPE_F32, {x->ne[0] / 2, x->ne[1], x->ne[2], x->ne[3]}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_swiglu_bias_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.swiglu_bias.v1", 0, swiglu_bias_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node) {
+    ggml_ext_tensor_desc out;
+    return ggml_ext_op_get(node) == sd_ggml_swiglu_bias_op() && !node->src[2] && ggml_is_contiguous(node) &&
+           swiglu_bias_infer(node->src, 2, nullptr, &out) && node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
+}
+
 bool sd_ggml_valid_convrot_group(int group) {
     return group == 1 || group == 4 || group == 16 || group == 64 || group == 256;
 }
@@ -177,8 +283,8 @@ static bool i8_shape(const SDI8Operation& op, const int64_t* shape) {
     const auto* w = op.weight;
     const auto* x = op.input;
     if (!w || !x || w->type != GGML_TYPE_I8 || w->ne[2] != 1 || w->ne[3] != 1 ||
-        !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || x->ne[0] != w->ne[0] ||
-        (op.group_size != 0 && (!sd_ggml_valid_convrot_group(op.group_size) || w->ne[0] % op.group_size)))
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(x) ||
+        (op.group_size != 0 && (!sd_ggml_valid_convrot_group(op.group_size) || op.k() % op.group_size)))
         return false;
     int64_t rows = 1;
     for (int i = 0; i < 3; ++i) {
@@ -186,11 +292,21 @@ static bool i8_shape(const SDI8Operation& op, const int64_t* shape) {
             return false;
         rows *= shape[i];
     }
-    const int64_t k = w->ne[0], n = w->ne[1];
+    const int64_t k = op.k(), n = w->ne[1];
     int64_t height;
     if (n <= 0 || n > (i8_size_limit - 4) / 4 || k <= 0 || k > i8_size_limit - 4 - n * 4 ||
         rows > (i8_size_limit - 3) / (k + 4 + n * 4) || !packed_height(k, rows, &height))
         return false;
+    if (op.codebook) {
+        const auto* scales = op.relative_scale;
+        if (k % 16 || w->ne[0] != k / 2 || k > i8_size_limit / n || !op.weight_scale ||
+            !scale_matches(op.codebook, 16) || scales->type != GGML_TYPE_F8_E4M3 ||
+            !ggml_is_contiguous(scales) || ggml_n_dims(scales) > 2 ||
+            scales->ne[0] != k / 16 || scales->ne[1] != n)
+            return false;
+    } else if (w->ne[0] != k) {
+        return false;
+    }
     if (op.packed) {
         if (x->type != GGML_TYPE_I8 || !sd_ggml_valid_convrot_group(op.group_size) || op.input_scale ||
             x->ne[1] != height || x->ne[2] != 1 || x->ne[3] != 1)
@@ -207,25 +323,58 @@ static bool i8_shape(const SDI8Operation& op, const int64_t* shape) {
     return scale_matches(op.input_scale, rows) && scale_matches(op.weight_scale, w->ne[1]) && scale_matches(op.bias, w->ne[1]);
 }
 
-static bool i8_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* output) {
-    SDI8Attributes attr;
-    std::memcpy(&attr, attributes, sizeof(attr));
-    if (count < 2 || (attr.flags & ~15))
+static constexpr int i8_flags = SD_I8_PACKED | SD_I8_INPUT_SCALE | SD_I8_WEIGHT_SCALE | SD_I8_BIAS | SD_I8_WEIGHT_W4;
+
+static bool i8_operands(ggml_tensor* const* inputs, int count, const SDI8Attributes& attr, SDI8Operation* op) {
+    if (count < 2 || (attr.flags & ~i8_flags))
         return false;
-    SDI8Operation op = {inputs[0], inputs[1], nullptr, nullptr, nullptr, attr.group_size, (attr.flags & SD_I8_PACKED) != 0};
-    int index        = 2;
-    for (auto entry : {std::make_pair(SD_I8_INPUT_SCALE, &op.input_scale), std::make_pair(SD_I8_WEIGHT_SCALE, &op.weight_scale), std::make_pair(SD_I8_BIAS, &op.bias)}) {
+    *op       = {inputs[0], inputs[1], nullptr, nullptr, nullptr, attr.group_size, (attr.flags & SD_I8_PACKED) != 0, nullptr, nullptr, false};
+    int index = 2;
+    for (auto entry : {std::make_pair(SD_I8_INPUT_SCALE, &op->input_scale), std::make_pair(SD_I8_WEIGHT_SCALE, &op->weight_scale), std::make_pair(SD_I8_BIAS, &op->bias)}) {
         if (attr.flags & entry.first) {
-            if (index >= count)
+            if (index >= count || !inputs[index])
                 return false;
             *entry.second = inputs[index++];
         }
     }
-    if (index != count || !i8_shape(op, attr.shape))
+    if (attr.flags & SD_I8_WEIGHT_W4) {
+        if (count - index != 2 || !inputs[index] || !inputs[index + 1])
+            return false;
+        op->codebook       = inputs[index++];
+        op->relative_scale = inputs[index++];
+    }
+    return index == count && i8_shape(*op, attr.shape);
+}
+
+static bool i8_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* output) {
+    SDI8Attributes attr;
+    std::memcpy(&attr, attributes, sizeof(attr));
+    SDI8Operation op;
+    if (!i8_operands(inputs, count, attr, &op))
         return false;
     output->type  = GGML_TYPE_F32;
     output->ne[0] = op.weight->ne[1];
     std::memcpy(output->ne + 1, attr.shape, sizeof(attr.shape));
+    return true;
+}
+
+static bool requantize_i8_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* output) {
+    if (count != 2 || !inputs[0] || !inputs[1] || inputs[1]->type != GGML_TYPE_I8)
+        return false;
+    const auto* weight = inputs[0];
+    const auto block   = sd_ggml_requantize_i8_block(weight->type);
+    if (!block.bytes || ggml_blck_size(weight->type) != block.size || ggml_type_size(weight->type) != block.bytes)
+        return false;
+    const int64_t k = weight->ne[0], n = weight->ne[1];
+    constexpr int64_t scale_bytes = sizeof(float);
+    int group;
+    if (!sd_ggml_convrot_describe(inputs[1], &group) || group != 256 || k % group ||
+        weight->ne[2] != 1 || weight->ne[3] != 1 || !ggml_is_contiguous(weight) ||
+        k <= 0 || k > i8_size_limit - scale_bytes || n <= 0 || inputs[1]->ne[0] != k || n > i8_size_limit / (k + scale_bytes))
+        return false;
+    output->type  = GGML_TYPE_I8;
+    output->ne[0] = (k + scale_bytes) * n;
+    output->ne[1] = output->ne[2] = output->ne[3] = 1;
     return true;
 }
 
@@ -250,34 +399,32 @@ ggml_ext_op_t sd_ggml_i8_op() {
     return op;
 }
 
+ggml_ext_op_t sd_ggml_requantize_i8_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.requantize_i8.v1", 0, requantize_i8_infer};
+        const auto result           = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
 ggml_ext_op_t sd_ggml_convrot_op() {
     static const auto op = [] { ggml_ext_op_desc d = {GGML_EXT_ABI_VERSION, "sd.quantize_i8_convrot.v1", sizeof(int32_t), convrot_infer}; auto result = ggml_ext_register_op(&d); GGML_ASSERT(result); return result; }();
     return op;
 }
 
 bool sd_ggml_i8_describe(const ggml_tensor* node, SDI8Operation* op) {
-    if (!node || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node))
+    if (!node || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || ggml_ext_op_get(node) != sd_ggml_i8_op())
         return false;
-    *op = {node->src[0], node->src[1], nullptr, nullptr, nullptr, 0, false};
-    if (ggml_ext_op_get(node) == sd_ggml_i8_op()) {
-        SDI8Attributes attr;
-        std::memcpy(&attr, ggml_ext_op_attributes(node), sizeof(attr));
-        if (attr.flags & ~15 || std::memcmp(attr.shape, node->ne + 1, sizeof(attr.shape)))
-            return false;
-        op->group_size = attr.group_size;
-        op->packed     = (attr.flags & SD_I8_PACKED) != 0;
-        int index      = 2;
-        if (attr.flags & SD_I8_INPUT_SCALE)
-            op->input_scale = node->src[index++];
-        if (attr.flags & SD_I8_WEIGHT_SCALE)
-            op->weight_scale = node->src[index++];
-        if (attr.flags & SD_I8_BIAS)
-            op->bias = node->src[index++];
-        if (((attr.flags & SD_I8_INPUT_SCALE) && !op->input_scale) || ((attr.flags & SD_I8_WEIGHT_SCALE) && !op->weight_scale) || ((attr.flags & SD_I8_BIAS) && !op->bias))
-            return false;
-    } else
+    SDI8Attributes attr;
+    std::memcpy(&attr, ggml_ext_op_attributes(node), sizeof(attr));
+    if (std::memcmp(attr.shape, node->ne + 1, sizeof(attr.shape)))
         return false;
-    return i8_shape(*op, node->ne + 1) && node->ne[0] == op->weight->ne[1];
+    int count = 0;
+    while (count < GGML_MAX_SRC && node->src[count])
+        ++count;
+    return i8_operands(node->src, count, attr, op) && node->ne[0] == op->weight->ne[1];
 }
 
 bool sd_ggml_convrot_describe(const ggml_tensor* node, int* group) {
@@ -344,9 +491,7 @@ static bool w4_infer(ggml_tensor* const* inputs, int count, const void* attribut
         return false;
     SDW4Attributes attr;
     std::memcpy(&attr, attributes, sizeof(attr));
-    const bool codebook = attr.kind == SDW4Kind::W4A8;
-    if ((!codebook && attr.kind != SDW4Kind::W4A4) || (attr.has_bias != 0 && attr.has_bias != 1) ||
-        count != (codebook ? 5 : 3) + attr.has_bias)
+    if ((attr.has_bias != 0 && attr.has_bias != 1) || count != 3 + attr.has_bias)
         return false;
     for (int i = 0; i < count; ++i)
         if (!inputs[i] || !ggml_is_contiguous(inputs[i]))
@@ -366,11 +511,8 @@ static bool w4_infer(ggml_tensor* const* inputs, int count, const void* attribut
     int64_t height;
     if (!packed_height(k, rows, &height) || n > i8_size_limit / 4 / rows ||
         x->type != GGML_TYPE_I8 || x->ne[0] != k || x->ne[1] != height || x->ne[2] != 1 || x->ne[3] != 1 ||
-        !scale_matches(inputs[2], codebook ? 16 : n) ||
+        !scale_matches(inputs[2], n) ||
         (attr.has_bias && !scale_matches(inputs[count - 1], n)))
-        return false;
-    if (codebook && (k % 16 || !scale_matches(inputs[3], n) || inputs[4]->type != GGML_TYPE_F8_E4M3 ||
-                     inputs[4]->ne[0] != k / 16 || inputs[4]->ne[1] != n || inputs[4]->ne[2] != 1 || inputs[4]->ne[3] != 1))
         return false;
     out->type  = GGML_TYPE_F32;
     out->ne[0] = n;
@@ -393,46 +535,77 @@ bool sd_ggml_w4_describe(const ggml_tensor* node, SDW4Operation* op) {
         return false;
     SDW4Attributes attr;
     std::memcpy(&attr, ggml_ext_op_attributes(node), sizeof(attr));
-    const bool codebook = attr.kind == SDW4Kind::W4A8;
-    const int count     = (codebook ? 5 : 3) + (attr.has_bias != 0);
+    const int count = 3 + (attr.has_bias != 0);
     ggml_ext_tensor_desc out;
     if (!w4_infer(node->src, count, &attr, &out) || node->type != out.type ||
         std::memcmp(node->ne, out.ne, sizeof(out.ne)))
         return false;
-    *op = {node->src[0], node->src[1], node->src[2], codebook ? node->src[3] : nullptr,
-           codebook ? node->src[4] : nullptr, attr.has_bias ? node->src[count - 1] : nullptr, attr.kind};
+    *op = {node->src[0], node->src[1], node->src[2], attr.has_bias ? node->src[3] : nullptr};
     return true;
 }
 
+static bool sage_shape_valid(const ggml_tensor* t) {
+    int64_t elements = 1;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] <= 0 || t->ne[d] > INT64_MAX / int64_t(sizeof(float)) / elements)
+            return false;
+        elements *= t->ne[d];
+    }
+    return true;
+}
+
+static void sage_mask_class_shape(const ggml_tensor* mask, int64_t block_rows, int64_t* ne) {
+    ne[0] = (mask->ne[0] + 63) / 64;
+    ne[1] = mask->ne[1] == 1 ? 1 : (mask->ne[1] + block_rows - 1) / block_rows;
+    ne[2] = mask->ne[2];
+    ne[3] = 1;
+}
+
+static bool sage_mask_valid(const ggml_tensor* mask) {
+    return mask && mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) && sage_shape_valid(mask) && mask->ne[3] == 1;
+}
+
 static bool sage_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
-    if (count != 3 || !attributes)
+    if ((count != 3 && count != 5) || !attributes)
         return false;
     SDSageAttentionParams params;
     std::memcpy(&params, attributes, sizeof(params));
-    if (!std::isfinite(params.scale) || params.scale <= 0.f || params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_2_PLUS_PLUS)
+    if (!std::isfinite(params.scale) || params.scale <= 0.f || !std::isfinite(params.v_scale) || params.v_scale <= 0.f ||
+        params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_INT8)
         return false;
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < 3; ++i) {
         const auto* t = inputs[i];
-        if (!t || !ggml_is_contiguous(t) || t->type != (i == 2 ? GGML_TYPE_F16 : GGML_TYPE_F32))
+        if (!t || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) || t->nb[0] != ggml_type_size(t->type) || !sage_shape_valid(t))
             return false;
-        int64_t elements = 1;
-        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-            if (t->ne[d] <= 0 || t->ne[d] > INT64_MAX / int64_t(sizeof(float)) / elements)
+        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+            if (t->nb[d] % t->nb[0] != 0)
                 return false;
-            elements *= t->ne[d];
         }
     }
     const auto* q = inputs[0];
     const auto* k = inputs[1];
     if (q->ne[0] != k->ne[0] || !ggml_are_same_shape(k, inputs[2]) || q->ne[2] % k->ne[2] != 0 || q->ne[3] != k->ne[3])
         return false;
+    if (count == 5) {
+        const auto* mask    = inputs[3];
+        const auto* classes = inputs[4];
+        if (!sage_mask_valid(mask) || mask->ne[0] != k->ne[1] || (mask->ne[1] != 1 && mask->ne[1] != q->ne[1]) ||
+            (q->ne[2] * q->ne[3]) % mask->ne[2] != 0)
+            return false;
+        if (!classes || classes->type != GGML_TYPE_I8 || !ggml_is_contiguous(classes))
+            return false;
+        int64_t ne[4];
+        sage_mask_class_shape(mask, sd_ggml_sage_mask_block_rows(q->ne[0], mask->ne[1]), ne);
+        if (classes->ne[0] != ne[0] || classes->ne[1] != ne[1] || classes->ne[2] != ne[2] || classes->ne[3] != 1)
+            return false;
+    }
     *out = {GGML_TYPE_F32, {q->ne[0], q->ne[2], q->ne[1], q->ne[3]}};
     return true;
 }
 
 ggml_ext_op_t sd_ggml_sage_attn_op() {
     static const auto op = [] {
-        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.sage_attn.v1", sizeof(SDSageAttentionParams), sage_attn_infer};
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.sage_attn.v3", sizeof(SDSageAttentionParams), sage_attn_infer};
         auto result                 = ggml_ext_register_op(&desc);
         GGML_ASSERT(result);
         return result;
@@ -441,11 +614,53 @@ ggml_ext_op_t sd_ggml_sage_attn_op() {
 }
 
 bool sd_ggml_sage_attn_describe(const ggml_tensor* node, SDSageAttentionParams* params) {
-    if (!node || ggml_ext_op_get(node) != sd_ggml_sage_attn_op() || node->src[3] || !ggml_is_contiguous(node))
+    if (!node || ggml_ext_op_get(node) != sd_ggml_sage_attn_op() || !ggml_is_contiguous(node))
+        return false;
+    const int count = node->src[3] ? 5 : 3;
+    if (count == 5 ? node->src[5] != nullptr : node->src[4] != nullptr)
         return false;
     ggml_ext_tensor_desc output;
     const auto* attributes = ggml_ext_op_attributes(node);
-    if (!sage_attn_infer(node->src, 3, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
+    if (!sage_attn_infer(node->src, count, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+static bool sage_mask_class_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 1 || !attributes || !sage_mask_valid(inputs[0]))
+        return false;
+    SDSageMaskClassParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    if (params.block_rows <= 0)
+        return false;
+    int64_t ne[4];
+    sage_mask_class_shape(inputs[0], params.block_rows, ne);
+    *out = {GGML_TYPE_I8, {ne[0], ne[1], ne[2], ne[3]}};
+    return true;
+}
+
+int32_t sd_ggml_sage_mask_block_rows(int64_t head_dim, int64_t mask_rows) {
+    return mask_rows == 1 ? 1 : head_dim > 128 ? 64
+                                               : 128;
+}
+
+ggml_ext_op_t sd_ggml_sage_mask_class_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.sage_mask_class.v1", sizeof(SDSageMaskClassParams), sage_mask_class_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_sage_mask_class_describe(const ggml_tensor* node, SDSageMaskClassParams* params) {
+    if (!node || ggml_ext_op_get(node) != sd_ggml_sage_mask_class_op() || !ggml_is_contiguous(node) || node->src[1])
+        return false;
+    ggml_ext_tensor_desc output;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    if (!sage_mask_class_infer(node->src, 1, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
         return false;
     std::memcpy(params, attributes, sizeof(*params));
     return true;

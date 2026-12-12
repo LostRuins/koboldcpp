@@ -1,5 +1,5 @@
 #include "model/diffusion/qwen_image.hpp"
-#include "conditioning/conditioner.hpp"
+#include "conditioning/llm_conditioner.h"
 #include "model/diffusion/qwen_image_2_1.hpp"
 #include "model_build_context.h"
 #include "model_definition.h"
@@ -11,13 +11,12 @@ static bool build_qwen_image(const sd::model_builders::Context& ctx, const Token
     const auto& weight_manager     = ctx.weight_manager;
     bool enable_vision             = version != VERSION_QWEN_IMAGE_LAYERED;
     if (ctx.build_conditioner) {
-        result.conditioner = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
-                                                           tensor_storage_map,
-                                                           version,
-                                                           "",
-                                                           enable_vision,
-                                                           weight_manager,
-                                                           tokenizers);
+        result.conditioner = sd::make_llm_conditioner(ctx.backends.runtime_backend(SDBackendModule::TE),
+                                                      tensor_storage_map,
+                                                      version,
+                                                      enable_vision,
+                                                      weight_manager,
+                                                      tokenizers);
     }
     if (version == VERSION_QWEN_IMAGE_2_1) {
         if (ctx.build_diffusion) {

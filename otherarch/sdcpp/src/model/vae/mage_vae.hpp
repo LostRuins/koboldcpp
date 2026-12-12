@@ -257,7 +257,7 @@ namespace MageVAE {
             q      = to_patches(ctx, q);
             k      = to_patches(ctx, k);
             v      = to_patches(ctx, v);
-            h      = ggml_ext_attention_ext(ctx, q, k, v, 1, nullptr, false, ctx->flash_attn_enabled);
+            h      = ggml_ext_attention_ext(ctx, q, k, v, 1, nullptr, false, ctx->attn_type);
             h      = from_patches(ctx, h, np, batch, hp, wp);
             if (pad_h > 0) {
                 h = ggml_ext_slice(ctx, h, 1, 0, height);

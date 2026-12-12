@@ -98,16 +98,17 @@ static inline SDTensorPtr frames_tensor(const SDImage* frames, size_t count) {
         LOG_ERROR("invalid video frame storage size");
         return {};
     }
-    std::vector<uint8_t> pixels(frame_bytes * count);
+    std::vector<const void*> pixels;
+    pixels.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         if (!frames[i].data || frames[i].width != first.width || frames[i].height != first.height || frames[i].channel != first.channel) {
             LOG_ERROR("video frames must have matching dimensions and channels");
             return {};
         }
-        memcpy(pixels.data() + i * frame_bytes, frames[i].data, frame_bytes);
+        pixels.push_back(frames[i].data);
     }
     const int64_t shape[] = {first.channel, first.width, first.height, static_cast<int64_t>(count)};
-    return SDTensorPtr(sd_tensor_create(SD_TENSOR_U8, 4, shape, pixels.data(), pixels.size()));
+    return SDTensorPtr(sd_tensor_create_from_chunks(SD_TENSOR_U8, 4, shape, pixels.data(), pixels.size(), frame_bytes));
 }
 
 static inline SDAudio* retain_result_audio(const sd_result_t* result) {
@@ -324,14 +325,15 @@ static inline bool generate_sd_video(sd_ctx_t* ctx, const SDOptPtr& opt, sd_resu
     return opt && sd_generate_video(ctx, opt.get(), result) == SD_STATUS_OK;
 }
 
-static inline sd_upscaler_t* create_sd_upscaler(const char* path, std::optional<bool> direct, std::optional<int> threads, std::optional<int> tile, const char* backend, const char* params_backend) {
+static inline sd_upscaler_t* create_sd_upscaler(const char* path, std::optional<bool> direct, std::optional<int> threads, std::optional<int> tile, const char* backend, const char* params_backend, const std::optional<std::string>& linear_type) {
     SDOptPtr opt(sd_upscaler_opt_create());
     if (!opt || sd_opt_set_string(opt.get(), "model_path", path) != SD_STATUS_OK ||
         (direct && sd_opt_set_bool(opt.get(), "conv_direct", *direct) != SD_STATUS_OK) ||
         (tile && sd_opt_set_int(opt.get(), "tile_size", *tile) != SD_STATUS_OK) ||
         (threads && sd_opt_set_int(opt.get(), "n_threads", *threads) != SD_STATUS_OK) ||
         (backend && sd_opt_set_string(opt.get(), "backend", backend) != SD_STATUS_OK) ||
-        (params_backend && sd_opt_set_string(opt.get(), "params_backend", params_backend) != SD_STATUS_OK))
+        (params_backend && sd_opt_set_string(opt.get(), "params_backend", params_backend) != SD_STATUS_OK) ||
+        (linear_type && sd_opt_set_string(opt.get(), "linear_type", linear_type->c_str()) != SD_STATUS_OK))
         return nullptr;
     sd_upscaler_t* result = nullptr;
     sd_upscaler_create(opt.get(), &result);
@@ -480,6 +482,7 @@ class SDImageVec {
 private:
     std::vector<SDImage> images_;
     std::vector<std::string> generation_infos_;
+    SDResultPtr video_result_;
 
 public:
     SDImageVec() = default;
@@ -488,7 +491,7 @@ public:
     SDImageVec& operator=(const SDImageVec&) = delete;
 
     SDImageVec(SDImageVec&& other) noexcept
-        : images_(std::move(other.images_)), generation_infos_(std::move(other.generation_infos_)) {
+        : images_(std::move(other.images_)), generation_infos_(std::move(other.generation_infos_)), video_result_(std::move(other.video_result_)) {
     }
 
     SDImageVec& operator=(SDImageVec&& other) noexcept {
@@ -496,6 +499,7 @@ public:
             clear();
             images_           = std::move(other.images_);
             generation_infos_ = std::move(other.generation_infos_);
+            video_result_     = std::move(other.video_result_);
         }
         return *this;
     }
@@ -542,7 +546,29 @@ public:
     }
 
     void adopt_video(sd_result_t* result) {
-        adopt(result);
+        if (!result) {
+            clear();
+            return;
+        }
+        clear();
+        video_result_.reset(result);
+        const size_t count = sd_result_get_image_count(result);
+        images_.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+            images_.push_back(take_result_image(result, i));
+        const auto* source = count ? sd_result_get_generation_info(result, 0) : nullptr;
+        generation_infos_.resize(count, source ? source : "");
+    }
+
+    const sd_tensor_t* video_frames() const {
+        if (!video_result_)
+            return nullptr;
+        const auto* video = sd_result_get_video(video_result_.get());
+        return video ? video->data : nullptr;
+    }
+
+    void release_video_result() {
+        video_result_.reset();
     }
 
     void adopt(SDImage* images, int count) {
@@ -606,6 +632,7 @@ public:
         }
         images_.clear();
         generation_infos_.clear();
+        video_result_.reset();
     }
 };
 

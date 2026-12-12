@@ -10,10 +10,15 @@
 
 #include "api/metadata.h"
 #include "core/file_access.h"
+#include "core/temporary_output.h"
 #include "dgl/ops/audio.h"
+#include "dgl/ops/ffmpeg.h"
 #include "dgl/ops/image.h"
+#include "dgl/ops/media_encoding.h"
+#include "dgl/ops/media_input.h"
 #include "dgl/ops/video_webm.h"
 #include "dgl/ops/video_webp.h"
+#include "dgl/run_events.h"
 
 namespace sd::dgl::ops {
 
@@ -33,20 +38,25 @@ namespace sd::dgl::ops {
         return {uint32_t(shape[1]), uint32_t(shape[2]), 3, const_cast<uint8_t*>(data)};
     }
 
-    VideoReadResult load_video(const std::filesystem::path& path, size_t max_frames, int64_t fps_num, int64_t fps_den, bool include_audio) {
-        std::ifstream file(path, std::ios::binary);
+    VideoReadResult decode_video(MediaInput& input, size_t max_frames, int64_t fps_num, int64_t fps_den, bool include_audio) {
         uint8_t header[12]{};
-        if (!file || !file.read(reinterpret_cast<char*>(header), sizeof(header)))
-            throw std::runtime_error("cannot read video input header");
+        if (input.size() < sizeof(header))
+            throw UnsupportedMedia("cannot read video input header");
+        input.read(0, header, sizeof(header));
         if (!std::memcmp(header, "RIFF", 4)) {
             if (!std::memcmp(header + 8, "AVI ", 4))
-                return load_avi(path, max_frames, fps_num, fps_den, include_audio);
+                return decode_avi(input, max_frames, fps_num, fps_den, include_audio);
             if (!std::memcmp(header + 8, "WEBP", 4))
-                return load_webp(path, max_frames, fps_num, fps_den);
+                return decode_webp(input, max_frames, fps_num, fps_den);
         }
         if (header[0] == 0x1a && header[1] == 0x45 && header[2] == 0xdf && header[3] == 0xa3)
-            return load_webm(path, max_frames, fps_num, fps_den, include_audio);
-        throw std::runtime_error("unsupported video input; expected AVI, WebP or independent-frame VP8 WebM");
+            return decode_webm(input, max_frames, fps_num, fps_den, include_audio);
+        throw UnsupportedMedia("unsupported video input; expected AVI, WebP or independent-frame VP8 WebM");
+    }
+
+    VideoReadResult load_video(const std::filesystem::path& path, size_t max_frames, int64_t fps_num, int64_t fps_den, bool include_audio) {
+        MediaInput input(path);
+        return decode_video_with_fallback(input, max_frames, fps_num, fps_den, include_audio);
     }
 
     static uint32_t fourcc(const char* text) {
@@ -64,39 +74,36 @@ namespace sd::dgl::ops {
     };
 
     class AVIReader {
-        std::ifstream file_;
-        uint64_t size_;
+        MediaInput& input_;
+        bool streaming_;
         size_t chunks_ = 0;
 
     public:
-        explicit AVIReader(const std::filesystem::path& path)
-            : file_(path, std::ios::binary | std::ios::ate) {
-            if (!file_ || file_.tellg() < 12)
-                throw std::runtime_error("cannot read AVI file");
-            size_ = uint64_t(file_.tellg());
-        }
+        AVIReader(MediaInput& input, bool streaming)
+            : input_(input), streaming_(streaming) {}
 
-        uint64_t size() const { return size_; }
+        uint64_t size() const { return input_.size(); }
 
-        std::vector<uint8_t> read(uint64_t offset, uint64_t size) {
-            if (offset > size_ || size > size_ - offset || size > 256 * 1024 * 1024)
-                throw std::runtime_error("invalid AVI data size");
-            std::vector<uint8_t> bytes(size_t(size), 0);
-            file_.seekg(std::streamoff(offset));
-            if (size && !file_.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(size)))
-                throw std::runtime_error("truncated AVI file");
-            return bytes;
+        std::vector<uint8_t> read(uint64_t offset, size_t size) {
+            return input_.read(offset, size);
         }
 
         AVIChunk chunk(uint64_t offset, uint64_t end) {
             if (offset > end || end - offset < 8 || ++chunks_ > 1000000)
                 throw std::runtime_error("invalid AVI chunk structure or too many chunks");
-            auto bytes      = read(offset, 8);
-            uint64_t size   = read_u32(bytes.data() + 4);
+            uint8_t bytes[12]{};
+            input_.read(offset, bytes, 8);
+            const auto id = read_u32(bytes);
+            uint64_t size = read_u32(bytes + 4);
+            if (streaming_ && id == fourcc("LIST") && size == UINT32_MAX && end - offset >= 12) {
+                input_.read(offset + 8, bytes + 8, 4);
+                if (read_u32(bytes + 8) == fourcc("movi"))
+                    return {id, offset + 8, end - offset - 8, end};
+            }
             uint64_t padded = size + (size & 1);
             if (padded > end - offset - 8)
                 throw std::runtime_error("AVI chunk exceeds its container");
-            return {read_u32(bytes.data()), offset + 8, size, offset + 8 + padded};
+            return {id, offset + 8, size, offset + 8 + padded};
         }
     };
 
@@ -135,14 +142,17 @@ namespace sd::dgl::ops {
             if (format.size() < 16 || read_u32(header.data() + 28) != 0)
                 throw std::runtime_error("invalid AVI audio header or nonzero stream start");
             auto p          = format.data();
-            audio->encoding = read_u16(p);
+            audio->encoding = pcm_format_tag(p, format.size());
             audio->channels = read_u16(p + 2);
             audio->rate     = read_u32(p + 4);
             audio->block    = read_u16(p + 12);
             audio->bits     = read_u16(p + 14);
+            if (!((audio->encoding == 1 && (audio->bits == 8 || audio->bits == 16 || audio->bits == 24 || audio->bits == 32)) ||
+                  (audio->encoding == 3 && audio->bits == 32)))
+                throw UnsupportedMedia("AVI audio requires PCM or float32; use video::load(audio=false) to skip unsupported audio");
             if (audio->channels < 1 || audio->channels > 32 || audio->rate < 1000 || audio->rate > 384000 ||
-                !((audio->encoding == 1 && (audio->bits == 8 || audio->bits == 16 || audio->bits == 24 || audio->bits == 32)) || (audio->encoding == 3 && audio->bits == 32)) || audio->block != uint32_t(audio->channels * (audio->bits / 8)))
-                throw std::runtime_error("AVI audio requires PCM or float32; use video::load(audio=false) to skip unsupported audio");
+                audio->block != uint32_t(audio->channels * (audio->bits / 8)))
+                throw std::runtime_error("invalid AVI audio format");
             audio->index = index;
         }
         if (header.empty() || read_u32(header.data()) != fourcc("vids") || stream.index >= 0)
@@ -157,8 +167,10 @@ namespace sd::dgl::ops {
         uint32_t compression   = read_u32(p + 16);
         bool jpeg              = compression == fourcc("MJPG") || compression == fourcc("mjpg");
         if (width < 1 || width > 16384 || height < 1 || height > 16384 || width * height > 64 * 1024 * 1024 ||
-            p[12] != 1 || p[13] != 0 || p[14] != 24 || p[15] != 0 || (!jpeg && compression != 0))
-            throw std::runtime_error("AVI requires 24-bit RGB or MJPEG frames with supported dimensions");
+            p[12] != 1 || p[13] != 0)
+            throw std::runtime_error("invalid AVI video dimensions or planes");
+        if (p[14] != 24 || p[15] != 0 || (!jpeg && compression != 0))
+            throw UnsupportedMedia("AVI requires 24-bit RGB or MJPEG frames with supported dimensions");
         int64_t num = read_u32(header.data() + 24), den = read_u32(header.data() + 20);
         if (!num || !den)
             throw std::runtime_error("AVI has no usable frame rate");
@@ -166,7 +178,7 @@ namespace sd::dgl::ops {
         num /= divisor;
         den /= divisor;
         if (num > 1000000 || den > 1000000 || read_u32(header.data() + 28) != 0)
-            throw std::runtime_error("unsupported AVI frame rate or nonzero stream start");
+            throw UnsupportedMedia("unsupported AVI frame rate or nonzero stream start");
         stream = {index, int(width), int(height), num, den, jpeg, top_down};
     }
 
@@ -199,7 +211,7 @@ namespace sd::dgl::ops {
             auto chunk = reader.chunk(pos, end);
             if (chunk.id == raw || chunk.id == compressed) {
                 if (chunk.size == 0 && !audio)
-                    throw std::runtime_error("AVI dropped frames are unsupported");
+                    throw UnsupportedMedia("AVI dropped frames are unsupported");
                 if (chunk.size)
                     frames.push_back(chunk);
             } else if (chunk.id == fourcc("LIST")) {
@@ -213,16 +225,22 @@ namespace sd::dgl::ops {
         }
     }
 
-    VideoReadResult load_avi(const std::filesystem::path& path, size_t max_frames, int64_t fps_num, int64_t fps_den, bool include_audio) {
-        if (!std::filesystem::is_regular_file(path))
-            throw std::runtime_error("video path is not a regular file");
-        AVIReader reader(path);
+    VideoReadResult decode_avi(MediaInput& input, size_t max_frames, int64_t fps_num, int64_t fps_den, bool include_audio, bool streaming) {
+        AVIReader reader(input, streaming);
         auto root = reader.read(0, 12);
         if (read_u32(root.data()) != fourcc("RIFF") || read_u32(root.data() + 8) != fourcc("AVI "))
             throw std::runtime_error("video input supports AVI (RGB or MJPEG) only");
         uint64_t end = uint64_t(read_u32(root.data() + 4)) + 8;
-        if (end != reader.size() || end < 12)
-            throw std::runtime_error("invalid AVI size; segmented OpenDML AVI is unsupported");
+        if (streaming && end == uint64_t(UINT32_MAX) + 8)
+            end = reader.size();
+        if (end != reader.size() || end < 12) {
+            if (end >= 12 && reader.size() > end && reader.size() - end >= 12) {
+                const auto next = reader.read(end, 12);
+                if (read_u32(next.data()) == fourcc("RIFF") && read_u32(next.data() + 8) == fourcc("AVIX"))
+                    throw UnsupportedMedia("invalid AVI size; segmented OpenDML AVI is unsupported");
+            }
+            throw std::runtime_error("invalid AVI size");
+        }
         AVIStream stream;
         AVIAudioStream audio;
         std::vector<AVIChunk> movies;
@@ -526,12 +544,17 @@ namespace sd::dgl::ops {
     }
 
     void save_video(const sd_tensor_t& frames, const std::filesystem::path& path, const VideoSaveOptions& options) {
-        auto extension = path.extension().u8string();
-        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-        if (extension != ".avi")
-            throw std::runtime_error("video output supports .avi (RGB or MJPEG) only");
         require_file_access(path.u8string(), SD_DGL_FILE_WRITE);
-        write_avi(frames, &path, options);
+        const auto format = media_path_format(path);
+        if (format == "avi")
+            write_avi(frames, &path, options);
+        else if (format == "mp4" && !active_file_access.callback) {
+            const TemporaryOutput temporary(path, ".dgl-mp4-");
+            encode_video_with_ffmpeg(frames, options, format, &temporary.path());
+            check_run_cancelled();
+            std::filesystem::rename(temporary.path(), path);
+        } else
+            write_media_file(path, encode_video(frames, options, format));
     }
 
     VideoReadResult load_frame_directory(const std::filesystem::path& path, size_t max_frames, int64_t fps_num, int64_t fps_den) {

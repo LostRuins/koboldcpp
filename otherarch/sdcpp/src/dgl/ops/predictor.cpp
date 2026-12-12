@@ -311,7 +311,7 @@ namespace sd::dgl::ops {
                 };
                 auto* key   = input(kv.key);
                 auto* value = input(kv.value);
-                auto* image = ggml_ext_attention_ext(&ctx, query, key, value, heads, nullptr, false, ctx.flash_attn_enabled);
+                auto* image = ggml_ext_attention_ext(&ctx, query, key, value, heads, nullptr, false, ctx.attn_type);
                 output      = ggml_add(ctx.ggml_ctx, output, ggml_scale(ctx.ggml_ctx, image, strength));
             }
             return output;
@@ -522,6 +522,9 @@ namespace sd::dgl::ops {
                         return;
                 }
             }
+            if (!pos->dit().supports_batched_cfg())
+                return;
+
             const auto key = std::make_pair(pos, neg);
             auto packed    = resources.batched_conditions.find(key);
             if (packed == resources.batched_conditions.end()) {

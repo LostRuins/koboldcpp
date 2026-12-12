@@ -35,17 +35,21 @@ namespace sd::vae {
         return 8;
     }
 
-    inline int aligned_frames(SDVersion version, int frames) {
+    inline int64_t aligned_frame_count(SDVersion version, int64_t frames) {
         if (frames <= 0)
             throw std::invalid_argument("video frame count must be positive");
         if (sd_version_is_minimax_h3(version))
-            return int(sd::align_video_frame_count(frames, 17, 5));
+            return sd::align_video_frame_count(frames, 17, 5);
         if (sd_version_is_ltxav(version))
-            return int(sd::align_video_frame_count(frames, 8));
+            return sd::align_video_frame_count(frames, 8);
         if (sd_version_is_wan(version) || sd_version_is_lingbot_video(version) ||
             sd_version_is_hunyuan_video(version) || version == VERSION_SEEDVR2)
-            return int(sd::align_video_frame_count(frames, 4));
+            return sd::align_video_frame_count(frames, 4);
         return frames;
+    }
+
+    inline int aligned_frames(SDVersion version, int frames) {
+        return int(aligned_frame_count(version, frames));
     }
 }
 

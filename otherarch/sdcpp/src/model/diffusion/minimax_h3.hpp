@@ -21,7 +21,10 @@
 
 namespace MiniMaxH3 {
 
-    constexpr int H3_GRAPH_SIZE                   = 131072;
+    constexpr int H3_GRAPH_SIZE = 131072;
+    // Graph nodes each token tile adds per transformer layer, and the node budget for all tiles.
+    constexpr int64_t H3_TILE_GRAPH_NODES         = 80;
+    constexpr int64_t H3_TILE_GRAPH_BUDGET        = 3 * H3_GRAPH_SIZE / 2;
     constexpr float DEFAULT_ATTN_CHUNK_BUDGET_GIB = 2.f;
     constexpr float FRAME_RESCALE                 = 5.f / 3.f;
     constexpr float VISUAL_COND_TIMESTEP          = 0.999f;
@@ -286,13 +289,12 @@ namespace MiniMaxH3 {
             }
 
             std::vector<ggml_tensor*> chunks;
-            for (int64_t start = 0; start < x->ne[1]; start += chunk_size) {
-                auto input = ggml_ext_slice(ctx, x, 1, start, std::min(start + chunk_size, x->ne[1]), false);
+            ggml_ext_for_each_token_tile(ctx, x, 0, x->ne[1], chunk_size, false, [&](ggml_tensor* input, int64_t, int64_t) {
                 if (!ggml_is_contiguous(input)) {
                     input = ggml_cont(ctx->ggml_ctx, input);
                 }
                 chunks.push_back(forward_chunk(input));
-            }
+            });
             return ggml_ext_vec_concat(ctx, chunks, 1);
         }
     };
@@ -341,15 +343,15 @@ namespace MiniMaxH3 {
             return ggml_concat(ctx->ggml_ctx, ggml_concat(ctx->ggml_ctx, q, k, 0), v, 0);
         }
 
+        ggml_tensor* packed_heads(GGMLRunnerContext* ctx, ggml_tensor* projected, int part) {
+            return ggml_view_4d(ctx->ggml_ctx, projected, head_dim, heads,
+                                projected->ne[1], projected->ne[2] * projected->ne[3],
+                                head_dim * projected->nb[0], projected->nb[1], projected->nb[2],
+                                part * heads * head_dim * projected->nb[0]);
+        }
+
         std::vector<ggml_tensor*> split_qkv(GGMLRunnerContext* ctx, ggml_tensor* projected) {
-            std::vector<ggml_tensor*> result;
-            for (int i = 0; i < 3; ++i) {
-                result.push_back(ggml_view_4d(ctx->ggml_ctx, projected, head_dim, heads,
-                                              projected->ne[1], projected->ne[2] * projected->ne[3],
-                                              head_dim * projected->nb[0], projected->nb[1], projected->nb[2],
-                                              i * heads * head_dim * projected->nb[0]));
-            }
-            return result;
+            return {packed_heads(ctx, projected, 0), packed_heads(ctx, projected, 1), packed_heads(ctx, projected, 2)};
         }
 
         std::vector<ggml_tensor*> project_qkv(GGMLRunnerContext* ctx,
@@ -409,6 +411,45 @@ namespace MiniMaxH3 {
             return std::dynamic_pointer_cast<UnaryBlock>(blocks["out_proj"])->forward(ctx, x);
         }
 
+        ggml_tensor* project_heads(GGMLRunnerContext* ctx, ggml_tensor* input, const char* name) {
+            auto projected = std::dynamic_pointer_cast<UnaryBlock>(blocks[name])->forward(ctx, input);
+            return ggml_reshape_4d(ctx->ggml_ctx, projected, head_dim, heads, projected->ne[1], input->ne[2]);
+        }
+
+        ggml_tensor* position_projected_heads(GGMLRunnerContext* ctx, ggml_tensor* value, ggml_tensor* pe, int64_t offset, const char* norm_name) {
+            const int64_t tokens = value->ne[2];
+            const int64_t batch  = value->ne[3];
+            auto rope            = ggml_ext_slice(ctx, pe, 3, offset, offset + tokens, false);
+            auto norm            = std::dynamic_pointer_cast<RMSNorm>(blocks[norm_name]);
+            auto positioned      = apply_partial_rope(ctx, norm->forward(ctx, value), rope);
+            return ggml_reshape_4d(ctx->ggml_ctx, positioned, head_dim, tokens, heads, batch);
+        }
+
+        GGMLAttentionKV project_kv(GGMLRunnerContext* ctx, ggml_tensor* input, ggml_tensor* pe, int64_t offset) {
+            ggml_tensor* key;
+            ggml_tensor* value;
+            if (split_projections) {
+                key   = project_heads(ctx, input, "k_proj");
+                value = project_heads(ctx, input, "v_proj");
+            } else {
+                const int64_t inner = head_dim * heads;
+                auto linear         = std::dynamic_pointer_cast<Linear>(blocks["qkv_proj"]);
+                auto kv             = linear->forward_rows(ctx, input, inner, 3 * inner);
+                key                 = packed_heads(ctx, kv, 0);
+                value               = packed_heads(ctx, kv, 1);
+            }
+            return {position_projected_heads(ctx, key, pe, offset, "k_norm"), value};
+        }
+
+        ggml_tensor* project_query(GGMLRunnerContext* ctx, ggml_tensor* input, ggml_tensor* pe, int64_t offset) {
+            if (split_projections) {
+                return position_projected_heads(ctx, project_heads(ctx, input, "q_proj"), pe, offset, "q_norm");
+            }
+            auto linear = std::dynamic_pointer_cast<Linear>(blocks["qkv_proj"]);
+            auto query  = packed_heads(ctx, linear->forward_rows(ctx, input, 0, head_dim * heads), 0);
+            return position_projected_heads(ctx, query, pe, offset, "q_norm");
+        }
+
         ggml_tensor* attend(GGMLRunnerContext* ctx,
                             const std::vector<ggml_tensor*>& qkv,
                             ggml_tensor* pe = nullptr) {
@@ -458,7 +499,7 @@ namespace MiniMaxH3 {
                                               static_cast<int>(qkv[0]->ne[1]),
                                               nullptr,
                                               true,
-                                              ctx->flash_attn_enabled,
+                                              ctx->attn_type,
                                               1.f / 128.f);
             return out;
         }
@@ -609,7 +650,10 @@ namespace MiniMaxH3 {
                              ggml_tensor* x,
                              ggml_tensor* t_emb,
                              const std::vector<TokenModulationSpan>& segments,
-                             ggml_tensor* pe) {
+                             ggml_tensor* pe,
+                             ggml_tensor* token_indices,
+                             int64_t tile_rows,
+                             const std::string& block_name) {
             auto norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
             auto norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
             auto attn  = std::dynamic_pointer_cast<Attention>(blocks["attn"]);
@@ -627,9 +671,49 @@ namespace MiniMaxH3 {
             auto modulate = [&](ggml_tensor* value, const std::vector<ggml_tensor*>& row, int shift, int scale) {
                 return ggml_ext_modulate(ctx, value, row[shift], row[scale]);
             };
-            auto qkv      = attn->project_qkv(ctx, inputs, [&](ggml_tensor* input, size_t i) {
+            auto prepare_input = [&](ggml_tensor* input, size_t i) {
                 return modulate(norm1->forward(ctx, input), rows[i], 0, 1);
-            });
+            };
+            if (token_indices != nullptr) {
+                GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1);
+                // Keeps H3 K/V activations inside FP16 range in the shared K/V buffers.
+                constexpr float tiled_kv_scale = 1.f / 128.f;
+                auto residual                  = x;
+                ggml_ext_flash_attention_tiled(
+                    ctx, inputs, token_indices, attn->head_dim, attn->heads, tile_rows, tiled_kv_scale,
+                    [&](const GGMLAttentionTile& tile) {
+                        auto input = prepare_input(tile.input, tile.input_index);
+                        return attn->project_kv(ctx, input, pe, tile.sequence_offset);
+                    },
+                    [&](const GGMLAttentionTile& tile) {
+                        auto input = prepare_input(tile.input, tile.input_index);
+                        return attn->project_query(ctx, input, pe, tile.sequence_offset);
+                    },
+                    [&](const GGMLAttentionTile& tile, ggml_tensor* attended) {
+                        auto projected = attn->project_output(ctx, attended);
+                        auto updated   = ggml_add(ctx->ggml_ctx, tile.input, ggml_mul(ctx->ggml_ctx, projected, rows[tile.input_index][2]));
+                        // Writing x in place relies on single-backend execution in graph order:
+                        // K/V are complete, and this tile consumes the last use of these input rows.
+                        residual = ggml_set_rows(ctx->ggml_ctx, residual, updated, tile.indices);
+                        return residual;
+                    });
+                // Keep K/V construction and query tiles together while the input residual is updated in place.
+                const auto attention_group = block_name + ".attn";
+                sd::ggml_graph_cut::mark_graph_cut(mods, attention_group, "mods");
+                sd::ggml_graph_cut::mark_graph_cut(residual, attention_group, "residual");
+
+                std::vector<ggml_tensor*> tiles;
+                for (size_t i = 0; i < segments.size(); ++i) {
+                    const auto& segment = segments[i];
+                    ggml_ext_for_each_token_tile(ctx, residual, segment.start, segment.end, tile_rows, false, [&](ggml_tensor* input, int64_t, int64_t) {
+                        auto h = modulate(norm2->forward(ctx, input), rows[i], 3, 4);
+                        tiles.push_back(ggml_add(ctx->ggml_ctx, input, ggml_mul(ctx->ggml_ctx, mlp->forward(ctx, h), rows[i][5])));
+                        ctx->expand_graph(tiles.back());
+                    });
+                }
+                return ggml_ext_vec_concat(ctx, tiles, 1);
+            }
+            auto qkv      = attn->project_qkv(ctx, inputs, prepare_input);
             auto attended = attn->attend(ctx, qkv, pe);
             std::vector<ggml_tensor*> projections;
             for (const auto& segment : segments) {
@@ -838,6 +922,7 @@ namespace MiniMaxH3 {
             auto pe = ggml_concat(ctx->ggml_ctx, c, ns, 0);
             pe      = ggml_concat(ctx->ggml_ctx, pe, s, 0);
             pe      = ggml_concat(ctx->ggml_ctx, pe, c, 0);
+            sd::ggml_graph_cut::mark_graph_cut(pe, "minimax_h3.prelude", "rope");
             return ggml_reshape_4d(ctx->ggml_ctx, pe, 2, 2, angles->ne[0], angles->ne[1]);
         }
 
@@ -855,6 +940,8 @@ namespace MiniMaxH3 {
                                                       ggml_tensor* curve_fractions,
                                                       const std::vector<TokenModulationSpan>& segments,
                                                       const std::vector<SequenceSegment>& sequence_segments,
+                                                      ggml_tensor* token_indices,
+                                                      int64_t tile_rows,
                                                       const TokenModulationSpan& video_segment,
                                                       const TokenModulationSpan& audio_segment,
                                                       float sigma,
@@ -947,6 +1034,8 @@ namespace MiniMaxH3 {
                 }
             }
             GGML_ASSERT(h != nullptr);
+            // Keep input packing out of the first transformer block's workspace.
+            sd::ggml_graph_cut::mark_graph_cut(h, "minimax_h3.prelude", "hidden_states");
 
             auto t_emb = time_embedding(ctx,
                                         timestep_features,
@@ -954,13 +1043,14 @@ namespace MiniMaxH3 {
                                         curve_indices,
                                         curve_upper_indices,
                                         curve_fractions);
-            auto pe    = build_rope(ctx, position_ids);
+            sd::ggml_graph_cut::mark_graph_cut(t_emb, "minimax_h3.prelude", "t_emb");
+            auto pe = build_rope(ctx, position_ids);
             for (int64_t i = 0; i < config.num_layers; ++i) {
-                auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
-                h          = block->forward(ctx, h, t_emb, segments, pe);
-                sd::ggml_graph_cut::mark_graph_cut(h,
-                                                   "minimax_h3.blocks." + std::to_string(i),
-                                                   "hidden_states");
+                const auto name = "blocks." + std::to_string(i);
+                auto block      = std::dynamic_pointer_cast<TransformerBlock>(blocks[name]);
+                const auto cut  = "minimax_h3." + name;
+                h               = block->forward(ctx, h, t_emb, segments, pe, token_indices, tile_rows, cut);
+                sd::ggml_graph_cut::mark_graph_cut(h, cut, "hidden_states");
             }
 
             auto final_layer = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
@@ -1098,7 +1188,6 @@ namespace MiniMaxH3 {
                 }
                 cursor += video_span(t);
             }
-            return cursor;
         };
         auto append_audio_positions = [&](int64_t length,
                                           float cursor,
@@ -1112,7 +1201,19 @@ namespace MiniMaxH3 {
             }
         };
 
-        float cursor = static_cast<float>(text_len);
+        float cursor       = static_cast<float>(text_len);
+        auto reference_end = [&](const MiniMaxH3ReferenceBlock& block, float start) {
+            float end = block.kind == MiniMaxH3ReferenceKind::IMAGE ? start + 1.f : start;
+            if (block.video_index >= 0 && block.kind != MiniMaxH3ReferenceKind::IMAGE) {
+                for (int64_t t = 0; t < condition_videos[block.video_index].shape()[2]; ++t) {
+                    end += video_span(t);
+                }
+            }
+            if (block.audio_index >= 0) {
+                end = std::max(end, start + static_cast<float>(condition_audios[block.audio_index].shape()[0]));
+            }
+            return end;
+        };
         if (reference_blocks.empty()) {
             float video_duration = 0.f;
             for (int64_t t = 0; t < latent_t; ++t) {
@@ -1140,60 +1241,63 @@ namespace MiniMaxH3 {
                 layout.segments.push_back({row, row + count, condition_time_row * 3});
                 row += count;
             }
-        } else {
-            for (const auto& block : reference_blocks) {
-                const sd::Tensor<float>* ref_video = nullptr;
-                const sd::Tensor<float>* ref_audio = nullptr;
-                if (block.video_index >= 0) {
-                    GGML_ASSERT(block.video_index < static_cast<int32_t>(condition_videos.size()));
-                    ref_video = &condition_videos[static_cast<size_t>(block.video_index)];
-                }
-                if (block.audio_index >= 0) {
-                    GGML_ASSERT(block.audio_index < static_cast<int32_t>(condition_audios.size()));
-                    ref_audio = &condition_audios[static_cast<size_t>(block.audio_index)];
-                }
+        }
+        float target_start = cursor;
+        for (const auto& block : reference_blocks) {
+            GGML_ASSERT(block.video_index < static_cast<int32_t>(condition_videos.size()));
+            GGML_ASSERT(block.audio_index < static_cast<int32_t>(condition_audios.size()));
+            if (block.frame_index < 0) {
+                target_start = reference_end(block, target_start);
+            }
+        }
+        for (const auto& block : reference_blocks) {
+            const sd::Tensor<float>* ref_video = nullptr;
+            const sd::Tensor<float>* ref_audio = nullptr;
+            if (block.video_index >= 0) {
+                ref_video = &condition_videos[static_cast<size_t>(block.video_index)];
+            }
+            if (block.audio_index >= 0) {
+                ref_audio = &condition_audios[static_cast<size_t>(block.audio_index)];
+            }
 
-                float block_end = cursor;
-                if (block.kind == MiniMaxH3ReferenceKind::AUDIO ||
-                    block.kind == MiniMaxH3ReferenceKind::VIDEO_AUDIO) {
-                    GGML_ASSERT(ref_audio != nullptr);
-                    float w_low  = w_axis.front();
-                    float w_high = w_axis.back();
-                    if (ref_video != nullptr) {
-                        auto axes = condition_spatial_axes(*ref_video);
-                        w_low     = axes.second.front();
-                        w_high    = axes.second.back();
-                    }
-                    int64_t count = ref_audio->shape()[0] * 2;
-                    append_audio_positions(ref_audio->shape()[0], cursor, w_low, w_high);
-                    layout.sequence_segments.push_back({row,
-                                                        row + count,
-                                                        SequenceKind::CONDITION_AUDIO,
-                                                        block.audio_index});
-                    layout.segments.push_back({row,
-                                               row + count,
-                                               audio_condition_time_row * 3 + 2});
-                    row += count;
-                    block_end = std::max(block_end, cursor + static_cast<float>(ref_audio->shape()[0]));
+            float start = block.frame_index < 0 ? cursor : target_start + FRAME_RESCALE * block.frame_index;
+            if (block.kind == MiniMaxH3ReferenceKind::AUDIO ||
+                block.kind == MiniMaxH3ReferenceKind::VIDEO_AUDIO) {
+                GGML_ASSERT(ref_audio != nullptr);
+                float w_low  = w_axis.front();
+                float w_high = w_axis.back();
+                if (ref_video != nullptr) {
+                    auto axes = condition_spatial_axes(*ref_video);
+                    w_low     = axes.second.front();
+                    w_high    = axes.second.back();
                 }
+                int64_t count = ref_audio->shape()[0] * 2;
+                append_audio_positions(ref_audio->shape()[0], start, w_low, w_high);
+                layout.sequence_segments.push_back({row,
+                                                    row + count,
+                                                    SequenceKind::CONDITION_AUDIO,
+                                                    block.audio_index});
+                layout.segments.push_back({row,
+                                           row + count,
+                                           audio_condition_time_row * 3 + 2});
+                row += count;
+            }
 
-                if (block.kind != MiniMaxH3ReferenceKind::AUDIO) {
-                    GGML_ASSERT(ref_video != nullptr);
-                    auto axes       = condition_spatial_axes(*ref_video);
-                    int64_t count   = ref_video->shape()[2] *
-                                      static_cast<int64_t>(axes.first.size() * axes.second.size());
-                    float video_end = append_video_positions(*ref_video, cursor);
-                    layout.sequence_segments.push_back({row,
-                                                        row + count,
-                                                        SequenceKind::CONDITION_VIDEO,
-                                                        block.video_index});
-                    layout.segments.push_back({row, row + count, condition_time_row * 3});
-                    row += count;
-                    block_end = block.kind == MiniMaxH3ReferenceKind::IMAGE
-                                    ? std::max(block_end, cursor + 1.f)
-                                    : std::max(block_end, video_end);
-                }
-                cursor = block_end;
+            if (block.kind != MiniMaxH3ReferenceKind::AUDIO) {
+                GGML_ASSERT(ref_video != nullptr);
+                auto axes     = condition_spatial_axes(*ref_video);
+                int64_t count = ref_video->shape()[2] *
+                                static_cast<int64_t>(axes.first.size() * axes.second.size());
+                append_video_positions(*ref_video, start);
+                layout.sequence_segments.push_back({row,
+                                                    row + count,
+                                                    SequenceKind::CONDITION_VIDEO,
+                                                    block.video_index});
+                layout.segments.push_back({row, row + count, condition_time_row * 3});
+                row += count;
+            }
+            if (block.frame_index < 0) {
+                cursor = reference_end(block, cursor);
             }
         }
 
@@ -1239,6 +1343,7 @@ namespace MiniMaxH3 {
         sd::Tensor<int32_t> curve_index_input_cache;
         sd::Tensor<int32_t> curve_upper_index_input_cache;
         sd::Tensor<float> curve_fraction_input_cache;
+        sd::Tensor<int32_t> token_index_input_cache;
 
         MiniMaxH3Runner(ggml_backend_t backend,
                         const String2TensorStorage& tensors,
@@ -1298,17 +1403,16 @@ namespace MiniMaxH3 {
         }
 
         ggml_cgraph* build_graph(const sd::Tensor<float>& packed,
-                                 const sd::Tensor<float>& timestep,
                                  const sd::Tensor<float>& context_tensor,
                                  const std::vector<sd::Tensor<float>>& condition_videos,
                                  const std::vector<sd::Tensor<float>>& condition_audios,
-                                 const sd::Tensor<int32_t>& text_tags,
-                                 const sd::Tensor<int32_t>& keyframe_indices,
-                                 const std::vector<MiniMaxH3ReferenceBlock>& reference_blocks,
+                                 const PackedSequenceLayout& layout,
                                  int audio_length,
-                                 float video_shift,
-                                 float audio_shift,
-                                 float video_sigma_next) {
+                                 float sigma_v,
+                                 float sigma_a,
+                                 float audio_scale,
+                                 float video_sigma_next,
+                                 int64_t tile_rows) {
             GGML_ASSERT(packed.dim() == 4 || packed.dim() == 5);
             GGML_ASSERT(audio_length > 0 || config.audio_latent_channels == 0);
             GGML_ASSERT(!context_tensor.empty());
@@ -1344,40 +1448,10 @@ namespace MiniMaxH3 {
                 audio_condition_inputs.push_back(make_input(condition));
             }
 
-            float sigma_v     = std::clamp(timestep[0] / 1000.f, 1e-6f, 1.f);
-            float sigma_a     = time_shift_sigma(sigma_v, video_shift, audio_shift);
-            float audio_scale = video_shift / audio_shift;
-            float t_v         = 1.f - sigma_v;
-            float t_a         = 1.f - sigma_a;
-            float r_v         = t_v;
-            float r_a         = t_a;
-            if (config.two_time) {
-                if (std::isfinite(video_sigma_next)) {
-                    float next = std::clamp(video_sigma_next, 0.f, 1.f);
-                    r_v        = 1.f - next;
-                    r_a        = 1.f - time_shift_sigma(next, video_shift, audio_shift);
-                } else {
-                    LOG_WARN("two-time checkpoint without a step endpoint; using r = t");
-                }
-            }
             // The sampler carries c_a = (sigma_v / sigma_a) * x_a so the packed
             // latent follows one sigma schedule. Restore x_a for the H3 network.
             auto audio_ctx = get_context();
             auto audio     = audio_carrier == nullptr ? nullptr : ggml_ext_scale(&audio_ctx, audio_carrier, sigma_a / sigma_v);
-            auto layout    = build_layout(context_tensor.shape()[1],
-                                          packed.shape()[2],
-                                          packed.shape()[1],
-                                          packed.shape()[0],
-                                          audio_length,
-                                          condition_videos,
-                                          condition_audios,
-                                          keyframe_indices,
-                                          reference_blocks,
-                                          text_tags,
-                                          t_v,
-                                          t_a,
-                                          r_v,
-                                          r_a);
 
             position_input_cache = sd::Tensor<float>(
                 {3, static_cast<int64_t>(layout.positions.size() / 3)},
@@ -1434,7 +1508,25 @@ namespace MiniMaxH3 {
                 }
             }
 
-            auto graph      = new_graph_custom(H3_GRAPH_SIZE);
+            ggml_tensor* token_indices = nullptr;
+            size_t graph_size          = H3_GRAPH_SIZE;
+            if (tile_rows != 0) {
+                int64_t tiles = 0;
+                for (const auto& segment : layout.segments) {
+                    tiles += (segment.end - segment.start + tile_rows - 1) / tile_rows;
+                }
+                graph_size += static_cast<size_t>(tiles * H3_TILE_GRAPH_NODES * config.num_layers);
+                const int64_t tokens = static_cast<int64_t>(layout.positions.size() / 3);
+                if (token_index_input_cache.empty() || token_index_input_cache.numel() != tokens) {
+                    std::vector<int32_t> indices(tokens);
+                    for (int64_t i = 0; i < tokens; ++i) {
+                        indices[i] = static_cast<int32_t>(i);
+                    }
+                    token_index_input_cache = sd::Tensor<int32_t>({tokens}, std::move(indices));
+                }
+                token_indices = make_input(token_index_input_cache);
+            }
+            auto graph      = new_graph_custom(graph_size);
             auto runner_ctx = get_context(graph);
             auto output     = model.forward(&runner_ctx,
                                             video,
@@ -1450,6 +1542,8 @@ namespace MiniMaxH3 {
                                             curve_fractions,
                                             layout.segments,
                                             layout.sequence_segments,
+                                            token_indices,
+                                            tile_rows,
                                             layout.video_segment,
                                             layout.audio_segment,
                                             sigma_v,
@@ -1481,23 +1575,103 @@ namespace MiniMaxH3 {
                                                ? empty_reference_blocks
                                                : *extra->reference_blocks;
             const sd::Tensor<int32_t> empty_int;
-            auto get_graph = [&]() {
-                return build_graph(*params.x,
-                                   *params.timesteps,
-                                   *params.context,
-                                   conditions,
-                                   audio_conditions,
-                                   extra->text_token_tags == nullptr ? empty_int : *extra->text_token_tags,
-                                   extra->keyframe_indices == nullptr ? empty_int : *extra->keyframe_indices,
-                                   reference_blocks,
-                                   extra->audio_length,
-                                   extra->video_sigma_shift,
-                                   extra->audio_sigma_shift,
-                                   extra->video_sigma_next);
+            float sigma_v     = std::clamp((*params.timesteps)[0] / 1000.f, 1e-6f, 1.f);
+            float sigma_a     = time_shift_sigma(sigma_v, extra->video_sigma_shift, extra->audio_sigma_shift);
+            float audio_scale = extra->video_sigma_shift / extra->audio_sigma_shift;
+            float t_v         = 1.f - sigma_v;
+            float t_a         = 1.f - sigma_a;
+            float r_v         = t_v;
+            float r_a         = t_a;
+            if (config.two_time) {
+                if (std::isfinite(extra->video_sigma_next)) {
+                    float next = std::clamp(extra->video_sigma_next, 0.f, 1.f);
+                    r_v        = 1.f - next;
+                    r_a        = 1.f - time_shift_sigma(next, extra->video_sigma_shift, extra->audio_sigma_shift);
+                } else {
+                    LOG_WARN("two-time checkpoint without a step endpoint; using r = t");
+                }
+            }
+            auto layout = build_layout(params.context->shape()[1],
+                                       params.x->shape()[2],
+                                       params.x->shape()[1],
+                                       params.x->shape()[0],
+                                       extra->audio_length,
+                                       conditions,
+                                       audio_conditions,
+                                       extra->keyframe_indices == nullptr ? empty_int : *extra->keyframe_indices,
+                                       reference_blocks,
+                                       extra->text_token_tags == nullptr ? empty_int : *extra->text_token_tags,
+                                       t_v,
+                                       t_a,
+                                       r_v,
+                                       r_a);
+
+            auto get_graph = [&](int64_t tile_rows) {
+                return build_graph(*params.x, *params.context, conditions, audio_conditions, layout,
+                                   extra->audio_length, sigma_v, sigma_a, audio_scale, extra->video_sigma_next, tile_rows);
             };
-            return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph,
-                                                                       n_threads,
-                                                                       false),
+            const auto whole_graph = [&] {
+                return restore_trailing_singleton_dims(GGMLRunner::compute([&] { return get_graph(0); }, n_threads, false),
+                                                       params.x->dim());
+            };
+            if (!can_segment_graph() || attn_type != SDAttentionType::FLASH) {
+                return whole_graph();
+            }
+
+            // Bound the tiled graph metadata as well as the device workspace. Each span can
+            // contribute a partial tile independently, and all layers are built before execution.
+            const int64_t max_tiles  = H3_TILE_GRAPH_BUDGET / (H3_TILE_GRAPH_NODES * config.num_layers);
+            const int64_t full_tiles = max_tiles - static_cast<int64_t>(layout.segments.size());
+            if (full_tiles <= 0) {
+                return whole_graph();
+            }
+            const int64_t tokens             = static_cast<int64_t>(layout.positions.size() / 3);
+            constexpr int64_t tile_alignment = 256;
+            const int64_t min_rows           = ((tokens - 1) / (full_tiles * tile_alignment) + 1) * tile_alignment;
+            const int64_t max_rows           = std::max<int64_t>(4096, min_rows);
+            if (tokens <= min_rows) {
+                return whole_graph();
+            }
+
+            // Span boundaries come from the input sequence layout. Only modulation row indices vary with timestep.
+            std::vector<int64_t> shape_key{tokens};
+            for (const auto& segment : layout.segments) {
+                shape_key.insert(shape_key.end(), {segment.start, segment.end});
+            }
+            auto supports_tile = [&](int64_t rows) {
+                std::vector<int64_t> lengths;
+                lengths.reserve(layout.segments.size() + 1);
+                for (const auto& segment : layout.segments) {
+                    const int64_t span = segment.end - segment.start;
+                    if (span >= rows) {
+                        lengths.push_back(rows);
+                    }
+                    if (span % rows != 0) {
+                        lengths.push_back(span % rows);
+                    }
+                }
+                std::sort(lengths.begin(), lengths.end());
+                lengths.erase(std::unique(lengths.begin(), lengths.end()), lengths.end());
+                // build_graph unpacks one video and one audio stream into a single sequence.
+                constexpr int64_t batch = 1;
+                if (!ggml_ext_supports_tiled_flash_attention(runtime_backend, config.attention_head_dim,
+                                                             config.num_attention_heads, tokens, batch, lengths)) {
+                    return false;
+                }
+                const std::unique_ptr<ggml_context, decltype(&ggml_free)> probe(
+                    ggml_init({(1 + 3 * lengths.size()) * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+                if (!probe) {
+                    return false;
+                }
+                auto c        = probe.get();
+                auto residual = ggml_new_tensor_3d(c, GGML_TYPE_F32, config.hidden_size, tokens, batch);
+                return std::all_of(lengths.begin(), lengths.end(), [&](int64_t length) {
+                    auto update  = ggml_new_tensor_3d(c, GGML_TYPE_F32, config.hidden_size, length, batch);
+                    auto indices = ggml_new_tensor_1d(c, GGML_TYPE_I32, length);
+                    return ggml_backend_supports_op(runtime_backend, ggml_set_rows(c, residual, update, indices));
+                });
+            };
+            return restore_trailing_singleton_dims(compute_with_token_tiles(get_graph, supports_tile, shape_key, max_rows, min_rows, n_threads),
                                                    params.x->dim());
         }
     };

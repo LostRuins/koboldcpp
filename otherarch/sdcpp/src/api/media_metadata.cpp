@@ -4,8 +4,6 @@
 #include <limits>
 #include <stdexcept>
 
-#include "api/api.h"
-
 namespace sd::metadata {
     static std::string xml_text(const std::string& info) {
         std::string escaped;
@@ -45,6 +43,7 @@ namespace sd::metadata {
     }
 
     static bool jpeg_comment(std::vector<uint8_t>& comments, const std::string& label, const std::string& value) {
+        constexpr size_t jpeg_comment_max_bytes = 65533;
         if (value.empty())
             return true;
         const size_t size = label.size() + 1 + value.size() + 1;
@@ -60,7 +59,7 @@ namespace sd::metadata {
         return true;
     }
 
-    bool jpeg_metadata(std::vector<uint8_t>& comments, const std::string& source, const std::string& parameters) {
+    static bool jpeg_metadata(std::vector<uint8_t>& comments, const std::string& source, const std::string& parameters) {
         return source.empty() || (jpeg_comment(comments, "parameters", parameters) && jpeg_comment(comments, "dgl", source));
     }
 
@@ -101,7 +100,7 @@ namespace sd::metadata {
         return true;
     }
 
-    bool png_metadata(std::vector<uint8_t>& chunks, const std::string& source, const std::string& parameters) {
+    static bool png_metadata(std::vector<uint8_t>& chunks, const std::string& source, const std::string& parameters) {
         return source.empty() || (png_text(chunks, "dgl", source) && png_text(chunks, "parameters", parameters));
     }
 
@@ -137,37 +136,4 @@ namespace sd::metadata {
             bytes.push_back(0);
         return bytes;
     }
-}
-
-static thread_local std::vector<uint8_t> metadata_chunk_bytes;
-
-sd_status_t sd_get_metadata_chunk(const char* source, sd_metadata_format_t format, const void** data_out, size_t* size_out) {
-    if (data_out)
-        *data_out = nullptr;
-    if (size_out)
-        *size_out = 0;
-    return sd::api::call([&] {
-        if (!source || !data_out || !size_out)
-            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "source, data_out and size_out are required");
-        auto& bytes = metadata_chunk_bytes;
-        bytes.clear();
-        if (format == SD_METADATA_AVI) {
-            bytes = sd::metadata::avi_info(source);
-        } else {
-            if (format != SD_METADATA_PNG && format != SD_METADATA_JPEG && format != SD_METADATA_XMP)
-                return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "unknown metadata format");
-            const auto info       = sd::api::generation_metadata(source);
-            const auto parameters = info.value("infotext", "");
-            if (format == SD_METADATA_XMP) {
-                const auto text = sd::metadata::generation_xmp(source, parameters);
-                bytes.assign(text.begin(), text.end());
-            } else if (!(format == SD_METADATA_PNG ? sd::metadata::png_metadata(bytes, source, parameters)
-                                                   : sd::metadata::jpeg_metadata(bytes, source, parameters))) {
-                return sd::api::error(SD_STATUS_OUT_OF_RANGE, nullptr, "generation metadata exceeds container capacity");
-            }
-        }
-        *data_out = bytes.empty() ? nullptr : bytes.data();
-        *size_out = bytes.size();
-        return SD_STATUS_OK;
-    });
 }

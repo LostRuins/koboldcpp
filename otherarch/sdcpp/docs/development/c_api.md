@@ -19,8 +19,8 @@ See the [C API guide](../guides/c_api.md) for keys, value types and ownership ru
 | `src/api/templates/` | Complete DGL execution flows and a few shared helpers. |
 | `src/api/program_result.cpp` | Adaptation of DGL tensors and dictionaries to C results. |
 | `src/api/generation_metadata.cpp` | Image parameter and WebUI infotext extraction through the metadata C API. |
-| `src/api/image_metadata.cpp` | Container metadata reading and text/JSON reports through `sd_read_metadata()`. |
-| `src/api/media_metadata.cpp`, `metadata.h` | Shared metadata encoding and C access to PNG/JPEG/XMP/AVI chunks. |
+| `src/api/image_metadata.cpp` | Container metadata reading and text/JSON reports through `media::read_metadata`. |
+| `src/api/media_metadata.cpp`, `metadata.h` | Shared PNG/JPEG/XMP/AVI metadata encoding. |
 | `src/core/option_types.h/.cpp` | Internal mode enums, name lookup and parsing. |
 
 Options are validated and converted at the API boundary. The translator renders
@@ -58,13 +58,16 @@ copying tensor payloads. DGL outputs are adapted at the result boundary.
 Internal producers with an `sd::Tensor<T>` can
 move it directly into a handle. Video results keep per-frame tensors and assemble
 a contiguous video tensor only when requested. Cached assembly is synchronized.
-Preview tensors are independent snapshots and may be retained by callbacks.
+Generation shares the DGL context's progress registration and keeps one progress
+dispatcher across the DGL programs in a batch. Preview tensors in a sampling
+event are independent snapshots and may be retained by the callback.
 Results retain the exact compiled DGL source. WebUI conversion and media metadata
 embedding are separate from inference and never rebuild the execution program.
 `src/api/generation_metadata.cpp` parses the source once to produce image
 parameters and WebUI infotext together. Examples obtain this JSON through
 `sd_get_generation_metadata()` without compiling or calling the DGL parser.
-Container reading and metadata chunk generation also use the public C API.
+The CLI reads containers through the DGL media built-in. The library's encoders
+write container metadata.
 Examples have no private `src` include path and retain generated DGL source
 without legacy JSON conversion or LoRA path rewriting.
 The translator uses an explicit `llm_path` as the text encoder's main `path`, falling back to
