@@ -134,23 +134,6 @@ std::vector<sd::Image> sd::api::video_frames(const sd_tensor_t& tensor) {
     return result;
 }
 
-void sd::api::preview_images(const std::function<void(int, int, const sd_tensor_t* const*, bool, void*)>& callback, int step, int count, const sd::Image* images, bool noisy, void* data) {
-    std::vector<TensorRef> tensors;
-    std::vector<const sd_tensor_t*> views;
-    tensors.reserve(count);
-    views.reserve(count);
-    for (int i = 0; i < count; ++i) {
-        const auto& image     = images[i];
-        const int64_t shape[] = {image.channel, image.width, image.height};
-        auto* tensor          = sd_tensor_create(SD_TENSOR_U8, 3, shape, image.data, size_t(image.channel) * image.width * image.height);
-        if (!tensor)
-            throw std::bad_alloc();
-        tensors.push_back(TensorRef::adopt(tensor));
-        views.push_back(tensors.back().get());
-    }
-    callback(step, count, views.data(), noisy, data);
-}
-
 sd_tensor_t* sd_tensor_create(sd_tensor_type_t type, size_t rank, const int64_t* shape, const void* data, size_t data_size) {
     sd_tensor_t* result = nullptr;
     sd::api::call([&] {
@@ -163,6 +146,30 @@ sd_tensor_t* sd_tensor_create(sd_tensor_type_t type, size_t rank, const int64_t*
         if (data_size != bytes || (bytes && !data))
             return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "tensor data size does not match type and shape");
         result = new sd_tensor_t(type, std::move(dimensions), data, data_size);
+        return SD_STATUS_OK;
+    });
+    return result;
+}
+
+sd_tensor_t* sd_tensor_create_from_chunks(sd_tensor_type_t type, size_t rank, const int64_t* shape, const void* const* chunks, size_t chunk_count, size_t chunk_bytes) {
+    sd_tensor_t* result = nullptr;
+    sd::api::call([&] {
+        if (rank > 8 || (rank && !shape) || !chunks || !chunk_count || !chunk_bytes)
+            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "invalid tensor shape or chunks");
+        std::vector<int64_t> dimensions;
+        if (rank)
+            dimensions.assign(shape, shape + rank);
+        const auto bytes = sd::api::tensor_byte_size(type, dimensions);
+        if (bytes % chunk_bytes || bytes / chunk_bytes != chunk_count)
+            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "chunk sizes do not match the tensor shape");
+        for (size_t i = 0; i < chunk_count; ++i)
+            if (!chunks[i])
+                return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "tensor chunk data is required");
+        auto tensor       = std::make_unique<sd_tensor_t>(type, std::move(dimensions));
+        auto* destination = static_cast<uint8_t*>(tensor->mutable_data());
+        for (size_t i = 0; i < chunk_count; ++i)
+            std::memcpy(destination + i * chunk_bytes, chunks[i], chunk_bytes);
+        result = tensor.release();
         return SD_STATUS_OK;
     });
     return result;

@@ -1,6 +1,7 @@
 #include "executor.h"
 #include "context.h"
 
+#include <chrono>
 #include <stdexcept>
 
 #include "core/util.h"
@@ -10,6 +11,16 @@
 #include "run_plan.h"
 
 namespace sd::dgl {
+
+    using Clock = std::chrono::steady_clock;
+
+    static void log_duration(const char* name, Clock::time_point start) {
+        const auto elapsed      = Clock::now() - start;
+        const bool show_seconds = elapsed >= std::chrono::seconds(1);
+        const double duration   = show_seconds ? std::chrono::duration<double>(elapsed).count()
+                                               : std::chrono::duration<double, std::milli>(elapsed).count();
+        LOG_INFO("%s completed in %.2f %s", name, duration, show_seconds ? "s" : "ms");
+    }
 
     class Executor {
         struct Frame {
@@ -226,8 +237,9 @@ namespace sd::dgl {
                 if (operation.resource())
                     failure = SD_STATUS_LOAD_FAILED;
                 state_.events.check_cancelled();
-                Value value = operation.resource() ? (state_.plan ? state_.plan->load_resource(*bound.operation, args) : state_.context.load(*bound.operation, args, true))
-                                                   : operation.execute(args, state_);
+                const auto start = operation.log_duration ? Clock::now() : Clock::time_point{};
+                Value value      = operation.resource() ? (state_.plan ? state_.plan->load_resource(expr.get(), *bound.operation, args) : state_.context.load(*bound.operation, args, true))
+                                                        : operation.execute(args, state_);
                 if (operation.resource()) {
                     if (state_.plan)
                         state_.plan->resource_loaded(expr.get(), value);
@@ -239,6 +251,8 @@ namespace sd::dgl {
                                        : args.at(operation.output.same_type_as).type();
                 if (!accepts(output_type, value.type()))
                     throw std::runtime_error("built-in function '" + expr->name + "' returned the wrong type");
+                if (operation.log_duration)
+                    log_duration(bound.operation->first.c_str(), start);
                 return value;
             } catch (const std::bad_alloc&) {
                 throw;
@@ -281,7 +295,7 @@ namespace sd::dgl {
         }
     };
 
-    Value run(const Graph& graph, RunState& state, Values inputs) {
+    static Value run_impl(const Graph& graph, RunState& state, Values inputs) {
         state.metadata = state.context.embed_metadata ? graph.source : "";
         state.context.prune_expired_resources();
         sd::ParallelScope tensor_scope(state.context.tensor_executor());
@@ -295,6 +309,15 @@ namespace sd::dgl {
             state.plan = nullptr;
             throw;
         }
+    }
+
+    Value run(const Graph& graph, RunState& state, Values inputs) {
+        if (!state.context.log_execution_time)
+            return run_impl(graph, state, std::move(inputs));
+        const auto start = Clock::now();
+        auto result      = run_impl(graph, state, std::move(inputs));
+        log_duration("DGL execution", start);
+        return result;
     }
 
 }  // namespace sd::dgl

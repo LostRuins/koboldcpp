@@ -41,7 +41,7 @@ These DGL examples use `.npy` embeddings.
 
 For DGL, read the file with `tensor::load` and pass it as
 `photomaker::encode_images(id_embedding=...)` alongside the images in the same order.
-See the [PhotoMaker v2 example](../dgl/photo_maker/photomaker-v2-sdxl.dgl).
+See the [PhotoMaker v2 example](../../dgl-templates/photo_maker/photomaker-v2-sdxl.dgl).
 
 ## Usage
 
@@ -55,24 +55,24 @@ inside its `output/` directory. See the [Web UI guide](../../examples/server/REA
 
 | Example | Description |
 | --- | --- |
-| [PhotoMaker v1](../dgl/photo_maker/photomaker-v1-sdxl.dgl) | Generate from reference identity images with SDXL. |
-| [PhotoMaker v2](../dgl/photo_maker/photomaker-v2-sdxl.dgl) | Use reference images and prepared `.npy` identity embeddings. |
+| [PhotoMaker v1](../../dgl-templates/photo_maker/photomaker-v1-sdxl.dgl) | Generate from reference identity images with SDXL. |
+| [PhotoMaker v2](../../dgl-templates/photo_maker/photomaker-v2-sdxl.dgl) | Use reference images and prepared `.npy` identity embeddings. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\photo_maker\photomaker-v1-sdxl.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\photo_maker\photomaker-v1-sdxl.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/photo_maker/photomaker-v1-sdxl.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/photo_maker/photomaker-v1-sdxl.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

@@ -70,8 +70,7 @@ small learned matrix that replaces the 32B encoder:
 ```
 
 The `mmh3-4b-*` matrices expect a Qwen3-VL-4B encoder and the `mmh3-8b-*`
-matrices a Qwen3-VL-8B encoder; match the two. Only the linear matrices are
-supported, not the `-mlp` residual variants. ClipProj is a community proof of
+matrices a Qwen3-VL-8B encoder; match the two. ClipProj is a community proof of
 concept: outputs are close to, not identical to, the 32B encoder. See the
 [model card](https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3) for
 measurements and limitations.
@@ -129,33 +128,64 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to audio/video](../dgl/minimax_h3/minimax-h3-text-to-av.dgl) | Generate video and its soundtrack together. |
-| [First/last-frame conditioning](../dgl/minimax_h3/minimax-h3-first-last-frame.dgl) | Guide the video with endpoint images. |
-| [Reference to audio/video](../dgl/minimax_h3/minimax-h3-reference-to-av.dgl) | Use image, video and audio references. |
-| [Interpolated latent hires](../dgl/minimax_h3/minimax-h3-latent-hires.dgl) | Resize the draft latent, then run a second sampling pass. |
-| [Learned latent hires](../dgl/minimax_h3/minimax-h3-learned-hires.dgl) | Use a learned latent upscaler between sampling passes. |
+| [Text to audio/video](../../dgl-templates/minimax_h3/minimax-h3-text-to-av.dgl) | Generate video and its soundtrack together. |
+| [pi-H3 text to audio/video](../../dgl-templates/minimax_h3/pi-h3-text-to-av.dgl) | Generate video and its soundtrack in four Euler steps with the native H3 VAEs. |
+| [First/last-frame conditioning](../../dgl-templates/minimax_h3/minimax-h3-first-last-frame.dgl) | Guide the video with endpoint images. |
+| [Reference to audio/video](../../dgl-templates/minimax_h3/minimax-h3-reference-to-av.dgl) | Use image, video and audio references. |
+| [Reference with frame-indexed guides](../../dgl-templates/minimax_h3/minimax-h3-reference-guides.dgl) | Combine a reference with first/last-frame guides and audio anchored at a frame. |
+| [Interpolated latent hires](../../dgl-templates/minimax_h3/minimax-h3-latent-hires.dgl) | Resize the draft latent, then run a second sampling pass. |
+| [Learned latent hires](../../dgl-templates/minimax_h3/minimax-h3-learned-hires.dgl) | Use a learned latent upscaler between sampling passes. |
+| [Audio/video continuation](../../dgl-templates/minimax_h3/minimax-h3-av-continuation.dgl) | Generate and join two clips with shared audio and video context. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\minimax_h3\minimax-h3-text-to-av.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\minimax_h3\minimax-h3-text-to-av.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/minimax_h3/minimax-h3-text-to-av.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/minimax_h3/minimax-h3-text-to-av.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
 to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
+
+#### pi-H3 four-step generation
+
+Use a pruned MiniMax-H3 FL2VA transformer such as `minimax_h3_fl2va_pruned-Q4_K_M.gguf`.
+Save the [four-step pi-H3 adapter](https://huggingface.co/Lakonik/pi-H3/tree/main/pi_h3_4step_adapter)
+as `pi_h3_4step_adapter.safetensors` under `models/loras/minimax/` or set
+`adapter_path` in the script. Keep the MiniMax-H3 text encoder and both VAEs.
+The script applies the adapter's full-weight replacements and its LoRA at
+strength `1.0`. It uses the four-step pi-H3 schedule with video shift `12`,
+audio shift `3`, maximum raw sigma `0.96`, and final step size scale `0.6`.
+The adapter with `dwd` in its name requires a separate decoder head.
+
+#### Audio/video continuation
+
+The continuation example saves the finished video as
+`output/minimax-h3-av-continuation_NNNNN.avi` at 24 fps, numbered after the
+previous run. It also writes part A, part B with its overlap removed, and part
+A's latent to files named `output/minimax-h3-av-continuation-part-a_NNNNN.avi`,
+`-part-b_NNNNN.avi` and `-part-a_NNNNN.npy`. Each output file has its own
+number sequence, so files from one run can have different numbers, for example
+after a failed run. Use the paths the script returns to find one run's files.
+
+Set `overlap_frames` to the maximum overlap you want. The script rounds down
+to a supported overlap and leaves at least half of B for new content. Set it
+to zero to generate two independent clips and join them.
+
+The video and audio VAEs use the default device. Set `vae_backend` to a device
+reported by `sd-cli --list-devices` to run both decoders on that device.
 
 #### Latent upscaling
 
@@ -185,7 +215,7 @@ CLI examples use the [shared path and shell conventions](README.md#example-conve
   --vae ..\models\vae\minimax_h3_video_vae_fp16.safetensors `
   --audio-vae ..\models\vae\minimax_h3_audio_vae_fp32.safetensors `
   --llm ..\models\text_encoders\qwen3vl_32b_minimax_h3-Q4_K_M.gguf `
-  -p "A cute American Shorthair silver tabby kitten surfs on a tropical ocean wave, riding a white surfboard with the clear text 'sd.cpp' on it. Cinematic tracking shot, realistic water, bright sunlight, smooth motion, and consistent character appearance. Add upbeat tropical surf-rock background music with cheerful drums and guitar, synchronized with the kitten`鈥檚 energetic surfing." `
+  -p "A cute American Shorthair silver tabby kitten surfs on a tropical ocean wave, riding a white surfboard with the clear text 'sd.cpp' on it. Cinematic tracking shot, realistic water, bright sunlight, smooth motion, and consistent character appearance. Add upbeat tropical surf-rock background music with cheerful drums and guitar, synchronized with the kitten's energetic surfing." `
   --cfg-scale 1.0 `
   -W 864 `
   -H 480 `
@@ -205,7 +235,7 @@ CLI examples use the [shared path and shell conventions](README.md#example-conve
   --vae ../models/vae/minimax_h3_video_vae_fp16.safetensors \
   --audio-vae ../models/vae/minimax_h3_audio_vae_fp32.safetensors \
   --llm ../models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
-  -p "A cute American Shorthair silver tabby kitten surfs on a tropical ocean wave, riding a white surfboard with the clear text 'sd.cpp' on it. Cinematic tracking shot, realistic water, bright sunlight, smooth motion, and consistent character appearance. Add upbeat tropical surf-rock background music with cheerful drums and guitar, synchronized with the kitten鈥檚 energetic surfing." \
+  -p "A cute American Shorthair silver tabby kitten surfs on a tropical ocean wave, riding a white surfboard with the clear text 'sd.cpp' on it. Cinematic tracking shot, realistic water, bright sunlight, smooth motion, and consistent character appearance. Add upbeat tropical surf-rock background music with cheerful drums and guitar, synchronized with the kitten's energetic surfing." \
   --cfg-scale 1.0 \
   -W 864 \
   -H 480 \
@@ -283,7 +313,7 @@ video soundtracks, and standalone audio references:
   --vae ..\models\vae\minimax_h3_video_vae_fp16.safetensors `
   --audio-vae ..\models\vae\minimax_h3_audio_vae_fp32.safetensors `
   --llm ..\models\text_encoders\qwen3vl_32b_minimax_h3-Q4_K_M.gguf `
-  -p "Use the cat from <Picture 1> as the main character. Keep the cat`鈥檚 appearance, fur color, facial features, and identity consistent with the reference image. Create a 2-second cinematic video: start with an extreme close-up shot of the cat`鈥檚 face, focusing on its cute expression and detailed fur texture. The camera slowly rotates around the cat`鈥檚 head, creating a dynamic reveal. Then smoothly pull back and zoom out to reveal the full scene: the cat is standing confidently on a surfboard, riding ocean waves. Water splashes around the board, sea breeze gently moves the cat`鈥檚 fur, and the cat maintains a cute and fearless expression while surfing. Smooth camera movement, cinematic orbit shot, seamless zoom-out transition, low-angle wide shot, realistic ocean environment, golden sunlight, dynamic waves, high-quality realistic style, natural motion, no distortion, keep the cat`鈥檚 identity unchanged." `
+  -p "Use the cat from <Picture 1> as the main character. Keep the cat's appearance, fur color, facial features, and identity consistent with the reference image. Create a 2-second cinematic video: start with an extreme close-up shot of the cat's face, focusing on its cute expression and detailed fur texture. The camera slowly rotates around the cat's head, creating a dynamic reveal. Then smoothly pull back and zoom out to reveal the full scene: the cat is standing confidently on a surfboard, riding ocean waves. Water splashes around the board, sea breeze gently moves the cat's fur, and the cat maintains a cute and fearless expression while surfing. Smooth camera movement, cinematic orbit shot, seamless zoom-out transition, low-angle wide shot, realistic ocean environment, golden sunlight, dynamic waves, high-quality realistic style, natural motion, no distortion, keep the cat's identity unchanged." `
   -r ..\inputs\ernie_image\turbo_example.png `
   --cfg-scale 1.0 `
   -W 864 `
@@ -304,7 +334,7 @@ video soundtracks, and standalone audio references:
   --vae ../models/vae/minimax_h3_video_vae_fp16.safetensors \
   --audio-vae ../models/vae/minimax_h3_audio_vae_fp32.safetensors \
   --llm ../models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
-  -p "Use the cat from <Picture 1> as the main character. Keep the cat鈥檚 appearance, fur color, facial features, and identity consistent with the reference image. Create a 2-second cinematic video: start with an extreme close-up shot of the cat鈥檚 face, focusing on its cute expression and detailed fur texture. The camera slowly rotates around the cat鈥檚 head, creating a dynamic reveal. Then smoothly pull back and zoom out to reveal the full scene: the cat is standing confidently on a surfboard, riding ocean waves. Water splashes around the board, sea breeze gently moves the cat鈥檚 fur, and the cat maintains a cute and fearless expression while surfing. Smooth camera movement, cinematic orbit shot, seamless zoom-out transition, low-angle wide shot, realistic ocean environment, golden sunlight, dynamic waves, high-quality realistic style, natural motion, no distortion, keep the cat鈥檚 identity unchanged." \
+  -p "Use the cat from <Picture 1> as the main character. Keep the cat's appearance, fur color, facial features, and identity consistent with the reference image. Create a 2-second cinematic video: start with an extreme close-up shot of the cat's face, focusing on its cute expression and detailed fur texture. The camera slowly rotates around the cat's head, creating a dynamic reveal. Then smoothly pull back and zoom out to reveal the full scene: the cat is standing confidently on a surfboard, riding ocean waves. Water splashes around the board, sea breeze gently moves the cat's fur, and the cat maintains a cute and fearless expression while surfing. Smooth camera movement, cinematic orbit shot, seamless zoom-out transition, low-angle wide shot, realistic ocean environment, golden sunlight, dynamic waves, high-quality realistic style, natural motion, no distortion, keep the cat's identity unchanged." \
   -r ../inputs/ernie_image/turbo_example.png \
   --cfg-scale 1.0 \
   -W 864 \
@@ -333,7 +363,9 @@ Reference inputs are presented to Qwen3-VL in image, video, then audio order.
 Videos are sampled at 2 fps for the Qwen presentation while their full 24 fps
 latents condition the diffusion transformer. Paired video and audio references
 share the same timeline. Ref2VA cannot be combined with `--init-img` or
-`--end-img` in one request.
+`--end-img` in one request. To combine references with guides anchored at
+output frames, use the
+[frame-indexed guide DGL program](../../dgl-templates/minimax_h3/minimax-h3-reference-guides.dgl).
 
 Reference images preserve their aspect ratio and are downscaled only when
 their pixel area exceeds the generation canvas. Each axis is then snapped to
@@ -344,6 +376,20 @@ the nearest 32-pixel multiple, with a minimum of 32. An axis may grow by up to
 The C API exposes the same inputs through `ref_images`, `ref_videos`, and
 the `ref_audios` video-option key. Each `sd_video_t` supplies its own
 frame rate and optional soundtrack; non-24-fps inputs are resampled internally.
+
+#### Sol-Attn
+
+Add `--attn-type diffusion=sol` to use Sol-Attn for the MiniMax H3 video diffusion
+transformer. In DGL, pass `attn_type = "sol"` to `load_dit`. The CUDA build needs
+patched GGML, CUDA Toolkit 12 or newer, and a compiled target matching an NVIDIA
+GPU with compute capability 8.0 or newer.
+
+Sol-Attn approximates part of the attention over video tokens with block
+summaries. Selected blocks, including the packed conditioning prefix, use
+token-level INT8 attention. Output can differ from FlashAttention with the
+same seed. Unsupported layers and devices use FlashAttention when available.
+With segmented execution, the model can retry with tiled FlashAttention if the
+Sol-Attn graph exceeds the device memory budget.
 
 #### Sol-H3-VAE decoding
 

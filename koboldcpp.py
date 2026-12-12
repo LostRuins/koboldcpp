@@ -1140,10 +1140,8 @@ def init_library():
     handle.sd_get_info.restype = sd_info_outputs
     handle.sd_abort_generation.argtypes = []
     handle.sd_abort_generation.restype = None
-    handle.sd_get_ongoing_generation_info.argtypes = []
+    handle.sd_get_ongoing_generation_info.argtypes = [ctypes.c_int]
     handle.sd_get_ongoing_generation_info.restype = sd_info_outputs
-    handle.sd_request_ongoing_generation_preview.argtypes = []
-    handle.sd_request_ongoing_generation_preview.restype = None
     handle.whisper_load_model.argtypes = [whisper_load_model_inputs]
     handle.whisper_load_model.restype = ctypes.c_bool
     handle.whisper_generate.argtypes = [whisper_generation_inputs]
@@ -3486,21 +3484,10 @@ def sd_generate(genparams):
 
     payload = sd_build_gen_payload(genparams)
 
-    # developer knobs for measuring preview decoding strategies
-    # preview_on_demand=True is the old behavior, which switches the preview
-    # callback on and off in the middle of the generation.
-    # With it off, the callback config stays fixed and the other two flags pick
-    # where the work happens:
-    #   resize+encode on callback: clamp and base64 in step_callback; the
-    #                              consumer only copies gendata.preview
-    #   resize on callback       : clamp in step_callback; base64 in the consumer
-    #   neither                  : copy raw frames in step_callback; clamp and
-    #                              base64 in the consumer
-    # (encode_on_callback implies resize_on_callback: encoding needs the
-    # clamped frames)
-    payload['preview_on_demand'] = False
-    payload['preview_resize_on_callback'] = True
-    payload['preview_encode_on_callback'] = True
+    # preview_enabled turns on previews for this generation (the preview
+    # options are copied into the run at its start, so sd.cpp does not allow
+    # changing it during a generation)
+    payload['preview_enabled'] = True
 
     inputs = sd_generation_inputs()
     inputs.params_json = json.dumps(payload).encode("UTF-8")
@@ -3520,8 +3507,8 @@ def sd_generate(genparams):
     info["job_timestamp"] = job_timestamp
     return {"animated": animated, "data":data_main, "data_extra":data_extra, "final_frame":final_frame, "info": info}
 
-def sd_get_ongoing_generation_info():
-    info = handle.sd_get_ongoing_generation_info()
+def sd_get_ongoing_generation_info(preview):
+    info = handle.sd_get_ongoing_generation_info(1 if preview else 0)
     if info.status == 0:
         try:
             return json.loads(info.data)
@@ -3536,8 +3523,7 @@ def sdcpp_get_job(job_id):
         current = copy.deepcopy(sdcpp_current_job) if sdcpp_current_job else None
         last = copy.deepcopy(sdcpp_last_job) if sdcpp_last_job else None
     if current and current['id'] == job_id:
-        handle.sd_request_ongoing_generation_preview()
-        info = sd_get_ongoing_generation_info()
+        info = sd_get_ongoing_generation_info(True)
         step, steps = info.get('step', 0), info.get('steps', 0)
         elapsed = int(info.get('elapsed_time', 0) * 1000)
         current['progress'] = {
@@ -3652,9 +3638,7 @@ def build_a1111_progress_response(
     }
 
 def a1111_progress_response(preview=False):
-    if preview:
-        handle.sd_request_ongoing_generation_preview()
-    status = sd_get_ongoing_generation_info()
+    status = sd_get_ongoing_generation_info(preview)
     result = build_a1111_progress_response(
         status.get('status', 0),
         status.get('step', 0),

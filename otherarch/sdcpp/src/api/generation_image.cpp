@@ -27,6 +27,10 @@ namespace sd::api {
             const double scale = version == VERSION_P_H3_IMAGE ? std::min(1.0, std::sqrt(double(target_width) * target_height / (double(width) * height))) : double(std::clamp(std::min(width, height), 1024, 2048)) / std::min(width, height);
             width              = std::max(32, int(std::nearbyint(width * scale / 32)) * 32);
             height             = std::max(32, int(std::nearbyint(height * scale / 32)) * 32);
+        } else if (version == VERSION_IDEOGRAM4_6) {
+            const double scale = std::min(1.0, std::sqrt(double(4096 * 4096) / (double(width) * height)));
+            width              = std::max(32, int(width * scale) / 32 * 32);
+            height             = std::max(32, int(height * scale) / 32 * 32);
         } else if (version == VERSION_MOSS_IMAGE) {
             const double scale = std::min(1.0, 1024.0 / std::max(width, height));
             width              = std::max(factor, int(std::round(width * scale / factor)) * factor);
@@ -50,7 +54,9 @@ namespace sd::api {
         const auto scale         = std::max(double(width) / sd_tensor_dim(tensor, 1), double(height) / sd_tensor_dim(tensor, 2));
         const auto resize_width  = int(std::ceil(sd_tensor_dim(tensor, 1) * scale));
         const auto resize_height = int(std::ceil(sd_tensor_dim(tensor, 2) * scale));
-        request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"width", width}, {"height", height}, {"center_crop", version == VERSION_FIBO2}, {"resize_width", resize_width}, {"resize_height", resize_height}, {"crop_x", (resize_width - width) / 2}, {"crop_y", (resize_height - height) / 2}, {"mode", literal(sd_version_is_minimax_h3_image(version) ? "lanczos" : "bilinear")}, {"encode", encode}, {"augment", version == VERSION_MINIMAX_H3_IMAGE}, {"latent", "reference_latent_" + std::to_string(index)}});
+        const auto mode          = version == VERSION_IDEOGRAM4_6 ? "bicubic" : sd_version_is_minimax_h3_image(version) ? "lanczos"
+                                                                                                                        : "bilinear";
+        request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"width", width}, {"height", height}, {"center_crop", version == VERSION_FIBO2}, {"resize_width", resize_width}, {"resize_height", resize_height}, {"crop_x", (resize_width - width) / 2}, {"crop_y", (resize_height - height) / 2}, {"mode", literal(mode)}, {"encode", encode}, {"augment", version == VERSION_MINIMAX_H3_IMAGE}, {"latent", "reference_latent_" + std::to_string(index)}});
         return pixels;
     }
 
@@ -187,10 +193,17 @@ namespace sd::api {
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "sample.guidance.img_cfg is not supported by this model with these inputs");
         if (version != VERSION_QWEN_IMAGE_LAYERED && request.options && scalar_values(request.options).contains("qwen_image_layers"))
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "qwen_image_layers requires Qwen Image Layered");
-        const bool image_guidance = (inpaint || sd_version_is_control(version) || (sd_version_is_unet_edit(version) && refs) || reference_guidance) && std::isfinite(image_scale) && image_scale != 1.f;
-        request.flags             = {
-            {"has_init", bool(request.image.init_image.data)}, {"has_mask", mask}, {"mask_stage", mask || inpaint}, {"references", refs}, {"unet_edit", sd_version_is_unet_edit(version)}, {"inpaint_model", inpaint}, {"flux_fill", version == VERSION_FLUX_FILL}, {"flex", version == VERSION_FLEX_2}, {"control_image", control}, {"native_control", native_control}, {"controlnet", control && !native_control}, {"z_control", control && sd_version_is_z_image(version)}, {"image_guidance", image_guidance}, {"minit2i", sd_version_is_minit2i(version)}, {"ming", version == VERSION_MING_IMAGE}, {"ideogram", sd_version_is_ideogram4(version)}, {"separate_negative_model", false}, {"sdxl_zero", sd_version_is_sdxl(version) && text(request.image.negative_prompt).empty() && prediction != EDM_V_PRED}, {"layered", version == VERSION_QWEN_IMAGE_LAYERED}, {"ph3", version == VERSION_P_H3_IMAGE}, {"h3_reference_noise", version == VERSION_MINIMAX_H3_IMAGE && refs}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
-        request.fields["predictor_core"]          = request.fields["predictor_options"];
+        const bool image_guidance  = (inpaint || sd_version_is_control(version) || (sd_version_is_unet_edit(version) && refs) || reference_guidance) && std::isfinite(image_scale) && image_scale != 1.f;
+        const bool ideogram_uncond = version == VERSION_IDEOGRAM4;
+        request.flags              = {
+            {"has_init", bool(request.image.init_image.data)}, {"has_mask", mask}, {"mask_stage", mask || inpaint}, {"references", refs}, {"unet_edit", sd_version_is_unet_edit(version)}, {"inpaint_model", inpaint}, {"flux_fill", version == VERSION_FLUX_FILL}, {"flex", version == VERSION_FLEX_2}, {"control_image", control}, {"native_control", native_control}, {"controlnet", control && !native_control}, {"z_control", control && sd_version_is_z_image(version)}, {"image_guidance", image_guidance}, {"minit2i", sd_version_is_minit2i(version)}, {"ming", version == VERSION_MING_IMAGE}, {"ideogram_uncond", ideogram_uncond}, {"separate_negative_model", false}, {"sdxl_zero", sd_version_is_sdxl(version) && text(request.image.negative_prompt).empty() && prediction != EDM_V_PRED}, {"layered", version == VERSION_QWEN_IMAGE_LAYERED}, {"ph3", version == VERSION_P_H3_IMAGE}, {"h3_reference_noise", version == VERSION_MINIMAX_H3_IMAGE && refs}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
+        request.fields["predictor_core"]  = request.fields["predictor_options"];
+        const bool ideogram4_6_edit       = version == VERSION_IDEOGRAM4_6 && refs;
+        request.flags["ideogram4_6_edit"] = ideogram4_6_edit;
+        if (ideogram4_6_edit) {
+            request.values["edit_prompt"]          = "<|im_start|>user\n" + text(request.image.prompt) + "<|im_end|>\n";
+            request.values["negative_edit_prompt"] = "<|im_start|>user\n" + text(request.image.negative_prompt) + "<|im_end|>\n";
+        }
         request.flags["raw_reference"]            = version == VERSION_SD1_PIX2PIX;
         request.flags["reference_image_guidance"] = reference_guidance && image_guidance;
         request.flags["hidream_o1"]               = version == VERSION_HIDREAM_O1;
@@ -215,7 +228,7 @@ namespace sd::api {
             request.fields["predictor_options"] += options;
             request.fields["negative_predictor_options"] += options;
         }
-        if (sd_version_is_ideogram4(version) && !text(settings.uncond_diffusion_model_path).empty()) {
+        if (ideogram_uncond && !text(settings.uncond_diffusion_model_path).empty()) {
             request.flags["separate_negative_model"] = true;
             request.values["negative_model_path"]    = settings.uncond_diffusion_model_path;
             request.fields["negative_model"]         = "negative_model";

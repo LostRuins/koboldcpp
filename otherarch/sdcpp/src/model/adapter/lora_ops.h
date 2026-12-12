@@ -8,7 +8,7 @@ struct LoraInt8Weight {
     int convrot_group;
 };
 
-ggml_tensor* build_lora_int8_merge(ggml_context* ctx, ggml_tensor* weight, const LoraInt8Weight& layout, ggml_tensor* diff);
+ggml_tensor* build_lora_int8_merge(ggml_context* ctx, ggml_tensor* weight, const LoraInt8Weight& layout, ggml_tensor* diff, const std::string& weight_name, uint32_t adapter_index);
 ggml_tensor* append_lora_int8_writeback(ggml_context* ctx, ggml_cgraph* graph, ggml_backend_t backend, ggml_tensor* weight, const LoraInt8Weight& layout, ggml_tensor* packed);
 bool check_lora_int8_merge(const ggml_tensor* weight, const ggml_tensor* status);
 bool commit_lora_int8_merge(ggml_tensor* weight, const LoraInt8Weight& layout, ggml_tensor* packed);
@@ -30,7 +30,7 @@ ggml_tensor* ggml_ext_merge_lora(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* lora_mid = nullptr);
 
 ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
-                                   ggml_tensor* h,    // Input: [q, batch] or [W, H, q, batch]
+                                   ggml_tensor* h,    // Input: [q, ...] or [W, H, q, batch]
                                    ggml_tensor* w1,   // Outer C (Full rank)
                                    ggml_tensor* w1a,  // Outer A (Low rank part 1)
                                    ggml_tensor* w1b,  // Outer B (Low rank part 2)

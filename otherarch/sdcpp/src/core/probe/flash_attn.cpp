@@ -36,6 +36,12 @@ static bool is_vulkan_nvidia_rtx(ggml_backend_t backend) {
     return nvidia && rtx;
 }
 
+static bool is_metal(ggml_backend_t backend) {
+    auto device = ggml_backend_get_device(backend);
+    auto reg    = device != nullptr ? ggml_backend_dev_backend_reg(device) : nullptr;
+    return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "MTL") == 0;
+}
+
 static void build_flash_attention_probe(BackendProbeGraph& graph, ggml_backend_t backend, int length, int head_size, bool flash) {
     constexpr int heads = 4;
     auto q              = ggml_new_tensor_3d(graph.ctx, GGML_TYPE_F32, head_size * heads, length, 1);
@@ -46,7 +52,8 @@ static void build_flash_attention_probe(BackendProbeGraph& graph, ggml_backend_t
     runner_ctx.ggml_ctx = graph.ctx;
     runner_ctx.backend  = backend;
     bool used_flash     = false;
-    auto output         = ggml_ext_attention_ext(&runner_ctx, q, k, v, heads, nullptr, false, flash, 1.f, &used_flash);
+    auto output         = ggml_ext_attention_ext(&runner_ctx, q, k, v, heads, nullptr, false,
+                                                 flash ? SDAttentionType::FLASH : SDAttentionType::DEFAULT, 1.f, &used_flash);
     graph.output        = flash && !used_flash ? nullptr : output;
 }
 
@@ -80,6 +87,13 @@ bool sd_probe_flash_attention(ggml_backend_t backend, int n_threads) {
         }
         if (is_vulkan_nvidia_rtx(backend)) {
             LOG_INFO("flash attention auto: %s -> on (Vulkan NVIDIA RTX)", name);
+            return true;
+        }
+        // On Apple GPUs the timed shapes below are far smaller than image token counts and land within run-to-run
+        // noise of the 5% margin, so the result flips between loads; at real sizes flash attention is faster and
+        // keeps the attention matrices out of memory.
+        if (is_metal(backend)) {
+            LOG_INFO("flash attention auto: %s -> on (Metal)", name);
             return true;
         }
         std::vector<BackendProbeCase> cases;

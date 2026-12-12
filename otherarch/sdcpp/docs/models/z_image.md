@@ -36,25 +36,25 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Turbo: text to image](../dgl/z_image/z-image-turbo-txt2img.dgl) | Distilled generation. |
-| [Base: text to image](../dgl/z_image/z-image-base-txt2img.dgl) | Base checkpoint. |
-| [Turbo with ControlNet](../dgl/z_image/z-image-turbo-controlnet.dgl) | Load and apply control weights separately. |
+| [Turbo: text to image](../../dgl-templates/z_image/z-image-turbo-txt2img.dgl) | Distilled generation. |
+| [Base: text to image](../../dgl-templates/z_image/z-image-base-txt2img.dgl) | Base checkpoint. |
+| [Turbo with ControlNet](../../dgl-templates/z_image/z-image-turbo-controlnet.dgl) | Load and apply control weights separately. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\z_image\z-image-turbo-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\z_image\z-image-turbo-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/z_image/z-image-turbo-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/z_image/z-image-turbo-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -64,7 +64,7 @@ and the server's file-access rules.
 
 #### ControlNet
 
-The [Z-Image ControlNet script](../dgl/z_image/z-image-turbo-controlnet.dgl)
+The [Z-Image ControlNet script](../../dgl-templates/z_image/z-image-turbo-controlnet.dgl)
 loads the diffusion and control weights as separate models. Set the four
 checkpoint paths and the prepared control image path in the script. The script
 encodes the image with the FLUX VAE in posterior mode, converts it to diffusion

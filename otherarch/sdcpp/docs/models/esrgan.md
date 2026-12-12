@@ -18,24 +18,24 @@ CLI upscaling remains available with `-M upscale --upscale-model FILE -i INPUT`.
 
 | Example | Description |
 | --- | --- |
-| [Generate and upscale](../dgl/esrgan/sd1-5-txt2img-esrgan.dgl) | SD 1.5 generation followed by RealESRGAN. |
-| [Upscale an image](../dgl/esrgan/realesrgan-x4plus-anime-6b-upscale.dgl) | Run RealESRGAN on an existing image. |
+| [Generate and upscale](../../dgl-templates/esrgan/sd1-5-txt2img-esrgan.dgl) | SD 1.5 generation followed by RealESRGAN. |
+| [Upscale an image](../../dgl-templates/esrgan/realesrgan-x4plus-anime-6b-upscale.dgl) | Run RealESRGAN on an existing image. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\esrgan\sd1-5-txt2img-esrgan.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\esrgan\sd1-5-txt2img-esrgan.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/esrgan/sd1-5-txt2img-esrgan.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/esrgan/sd1-5-txt2img-esrgan.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

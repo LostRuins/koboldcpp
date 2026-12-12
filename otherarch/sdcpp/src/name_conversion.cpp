@@ -1,5 +1,6 @@
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -758,6 +759,8 @@ static std::string convert_diffusers_dit_to_original_flux3(std::string name) {
         {".attn.to_k.", ".k_proj."},
         {".attn.to_v.", ".v_proj."},
         {".attn.to_out.0.", ".attn_out."},
+        {".norm.query_norm.weight", ".norm.query_norm.scale"},
+        {".norm.key_norm.weight", ".norm.key_norm.scale"},
         {".ff.linear_in.", ".mlp_in."},
         {".ff.linear_out.", ".mlp_out."},
     };
@@ -950,6 +953,9 @@ std::string convert_diffusers_dit_to_original_krea2(std::string name) {
         {"txt_in.norm.", "txtmlp.0."},
         {"last.norm.weight", "last.norm.scale"},
         {"last.modulation.weight", "last.modulation.lin"},
+        // LoRA suffix conversion adds .weight, but Krea2 registers these parameters directly.
+        {".scale.weight.", ".scale."},
+        {".lin.weight.", ".lin."},
     };
 
     replace_with_prefix_map(name, prefix_map);
@@ -1114,6 +1120,10 @@ std::string convert_diffusers_dit_to_original_minimax_h3(std::string name) {
     static const std::vector<std::pair<std::string, std::string>> prefix_map = {
         {"transformer_blocks.", "blocks."},
         {"token_refiner.refiner_blocks.", "token_refiner.blocks."},
+        {"norm_out.norm.", "final_layer.norm."},
+        {"norm_out.linear.", "final_layer.adaln_proj.linear."},
+        {"proj_out.", "final_layer.video_out."},
+        {"audio_proj_out.", "final_layer.audio_out."},
     };
     static const std::vector<std::pair<std::string, std::string>> name_map = {
         {".attn.to_q.weight", ".attn.qkv_proj.weight"},
@@ -1125,6 +1135,31 @@ std::string convert_diffusers_dit_to_original_minimax_h3(std::string name) {
     };
     replace_with_prefix_map(name, prefix_map);
     replace_with_name_map(name, name_map);
+    return name;
+}
+
+static std::string convert_diffusers_to_original_wan(std::string name) {
+    static const std::vector<std::pair<std::string, std::string>> mappings = {
+        {"condition_embedder.time_embedder.linear_1.", "time_embedding.0."},
+        {"condition_embedder.time_embedder.linear_2.", "time_embedding.2."},
+        {"condition_embedder.time_proj.", "time_projection.1."},
+        {"condition_embedder.text_embedder.linear_1.", "text_embedding.0."},
+        {"condition_embedder.text_embedder.linear_2.", "text_embedding.2."},
+        {"proj_out.", "head.head."},
+        {".norm2.", ".norm3."},
+        {".attn1.", ".self_attn."},
+        {".attn2.", ".cross_attn."},
+        {".to_q.", ".q."},
+        {".to_k.", ".k."},
+        {".to_v.", ".v."},
+        {".to_out.0.", ".o."},
+        {".ffn.net.0.proj.", ".ffn.0."},
+        {".ffn.net.2.", ".ffn.2."},
+        {".scale_shift_table", ".modulation"},
+    };
+    if (name == "scale_shift_table")
+        return "head.modulation";
+    replace_with_name_map(name, mappings);
     return name;
 }
 
@@ -1157,6 +1192,8 @@ std::string convert_diffusion_model_name(std::string name, std::string prefix, S
         name = convert_diffusers_dit_to_original_krea2(name);
     } else if (sd_version_is_pixart(version)) {
         name = convert_diffusers_dit_to_original_pixart(name);
+    } else if (sd_version_is_wan(version)) {
+        name = convert_diffusers_to_original_wan(name);
     } else if (sd_version_is_minimax_h3(version)) {
         name = convert_diffusers_dit_to_original_minimax_h3(name);
     }
@@ -1493,6 +1530,12 @@ std::string convert_sep_to_dot(std::string name, SDVersion version) {
         protected_tokens.push_back("text_fusion");
         protected_tokens.push_back("layerwise_blocks");
         protected_tokens.push_back("refiner_blocks");
+    }
+    if (sd_version_is_flux3(version)) {
+        for (const char* token : {"content_mode_blocks", "txt_mode_blocks", "image_cond",
+                                  "attn_out", "mlp_in", "mlp_out"}) {
+            protected_tokens.push_back(token);
+        }
     }
 
     // record the positions of underscores that should NOT be replaced
@@ -1908,6 +1951,15 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
                 {"ssm_a", "linear_attn.A"},
             };
             replace_with_name_map(name, qwen35_name_map);
+        }
+    }
+
+    if (version == VERSION_IDEOGRAM4_6) {
+        static const std::set<std::string> blocks{
+            "input_proj", "ref_latent_proj", "llm_cond_norm", "llm_cond_proj", "t_embedding", "adaln_proj",
+            "embed_image_indicator", "reference_latent_indicator", "layers", "final_layer"};
+        if (blocks.count(name.substr(0, name.find('.')))) {
+            name = "model.diffusion_model." + name;
         }
     }
 

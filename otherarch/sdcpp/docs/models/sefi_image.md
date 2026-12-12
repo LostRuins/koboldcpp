@@ -53,26 +53,26 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [1B Turbo](../dgl/sefi_image/sefi-1b-turbo-txt2img.dgl) | Distilled generation; see variant defaults for 2B. |
-| [1B Base](../dgl/sefi_image/sefi-1b-base-txt2img.dgl) | Base generation; see variant defaults for 2B. |
-| [5B Turbo](../dgl/sefi_image/sefi-5b-turbo-txt2img.dgl) | Run with `--max-vram 8` for the streaming example. |
-| [5B RL](../dgl/sefi_image/sefi-image-5b-rl.dgl) | Use the dual-stream sampler. |
+| [1B Turbo](../../dgl-templates/sefi_image/sefi-1b-turbo-txt2img.dgl) | Distilled generation; see variant defaults for 2B. |
+| [1B Base](../../dgl-templates/sefi_image/sefi-1b-base-txt2img.dgl) | Base generation; see variant defaults for 2B. |
+| [5B Turbo](../../dgl-templates/sefi_image/sefi-5b-turbo-txt2img.dgl) | Run with `--max-vram 8` for the streaming example. |
+| [5B RL](../../dgl-templates/sefi_image/sefi-image-5b-rl.dgl) | Use the dual-stream sampler. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\sefi_image\sefi-1b-turbo-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sefi_image\sefi-1b-turbo-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/sefi_image/sefi-1b-turbo-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/sefi_image/sefi-1b-turbo-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -80,7 +80,7 @@ to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
 
-The [SeFi example](../dgl/sefi_image/sefi-image-5b-rl.dgl) passes the two sigma tensors
+The [SeFi example](../../dgl-templates/sefi_image/sefi-image-5b-rl.dgl) passes the two sigma tensors
 from `sefi::make_sigmas` to `sefi::sample`. Both tensors must be rank-one F32,
 nonnegative, nonincreasing and equal in length. Repeated values describe a
 paused stream while the other stream advances. The sampler uses Euler.

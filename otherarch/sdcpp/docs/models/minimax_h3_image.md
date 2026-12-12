@@ -31,8 +31,7 @@ small encoder with `--llm` and the matching matrix with
 `--embeddings-connectors`. It needs much less memory (about 4.5 GB with a 4B
 INT8 encoder, versus 18 GB for the 32B encoder in Q4_K_M). The `mmh3-4b-*`
 matrices expect a Qwen3-VL-4B encoder and the `mmh3-8b-*` matrices a
-Qwen3-VL-8B encoder; match the two. Only the linear matrices are supported,
-not the `-mlp` residual variants. Reference-image editing needs the encoder's
+Qwen3-VL-8B encoder; match the two. Reference-image editing needs the encoder's
 vision tower in the text encoder or in `--llm_vision`. ClipProj is a community
 proof of concept: outputs are close to, not identical to, the 32B encoder. See
 the [model card](https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3) for
@@ -74,24 +73,24 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/minimax_h3_image/minimax-h3-image-txt2img.dgl) | MiniMax-H3-Image generation. |
-| [Image editing](../dgl/minimax_h3_image/minimax-h3-image-edit.dgl) | Edit a reference image. |
+| [Text to image](../../dgl-templates/minimax_h3_image/minimax-h3-image-txt2img.dgl) | MiniMax-H3-Image generation. |
+| [Image editing](../../dgl-templates/minimax_h3_image/minimax-h3-image-edit.dgl) | Edit a reference image. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\minimax_h3_image\minimax-h3-image-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\minimax_h3_image\minimax-h3-image-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/minimax_h3_image/minimax-h3-image-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/minimax_h3_image/minimax-h3-image-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

@@ -6,9 +6,10 @@ Anima generates images from text using a Qwen3 text encoder and a compatible Qwe
 
 | Component | Weights and downloads | CLI option | Requirement |
 | --- | --- | --- | --- |
-| Anima | [Safetensors](https://huggingface.co/circlestone-labs/Anima/tree/main/split_files/diffusion_models)<br>[GGUF](https://huggingface.co/Bedovyy/Anima-GGUF/tree/main)<br>gguf Anima2: [GGUF](https://huggingface.co/JusteLeo/Anima2-GGUF/tree/main) | `--diffusion-model` | Required |
-| vae | [Safetensors](https://huggingface.co/circlestone-labs/Anima/tree/main/split_files/vae) | `--vae` | Use matching VAE |
+| Anima | [Safetensors](https://huggingface.co/circlestone-labs/Anima/tree/main/split_files/diffusion_models)<br>[GGUF](https://huggingface.co/Bedovyy/Anima-GGUF/tree/main)<br>Anima2: [GGUF](https://huggingface.co/JusteLeo/Anima2-GGUF/tree/main) | `--diffusion-model` | Required |
+| VAE | [Safetensors](https://huggingface.co/circlestone-labs/Anima/tree/main/split_files/vae) | `--vae` | Use matching VAE |
 | Qwen3-0.6B-Base | [Safetensors](https://huggingface.co/circlestone-labs/Anima/tree/main/split_files/text_encoders)<br>[GGUF](https://huggingface.co/mradermacher/Qwen3-0.6B-Base-GGUF/tree/main) | `--llm` | Use matching text encoder |
+| TAEHV for Wan 2.1 | [taew2_1.safetensors](https://github.com/madebyollin/taehv/blob/main/safetensors/taew2_1.safetensors) | `--taesd` / `--tae` | Optional, faster decoding instead of `--vae`, with slightly softer fine detail |
 
 ## Usage
 
@@ -36,29 +37,34 @@ selecting the recipe does not load the LoRA automatically.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/anima/anima-preview-txt2img.dgl) | Anima Preview. |
+| [Text to image](../../dgl-templates/anima/anima-preview-txt2img.dgl) | Anima Preview. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\anima\anima-preview-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\anima\anima-preview-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/anima/anima-preview-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/anima/anima-preview-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
 to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
+
+### Anima Turbo
+
+Anima Turbo is a distilled variant in the same diffusion model folder. Use it
+with `--cfg-scale 1`, 8 to 12 steps, and the `euler` sampler.
 
 ### Legacy CLI
 

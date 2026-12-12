@@ -44,7 +44,7 @@ namespace sd::dgl::models {
         runner_ = std::make_shared<MotionRunner>(runtime_.backend_for(), weights, config, model_weights);
         runner_->set_scale_overrides(runtime_.params.linear_scale,
                                      runtime_.params.attn_scale);
-        runner_->set_sage_attention_enabled(runtime_.params.sage_attn);
+        runner_->set_attention_type(runtime_.attention_type_for());
         return runtime_.register_runner_params(runtime_.component, runner_);
     }
 

@@ -65,7 +65,11 @@ cleanup:
 `sd_ctx_create()` retains the model configuration. The first generation call
 loads the components it needs and reports any loading errors through its return
 status. Weight residency follows `eager_load` and the memory budgets. Capability
-queries can probe the model family and reuse the detected type.
+queries can probe the model family and reuse the detected type. Components stay
+loaded between generation calls. With `run_once`, read when the context is
+created, each component is released after its last use in a generation run
+instead, and every run, including each image of a batch, loads the components
+again.
 
 Use `sd_ctx_set_model_options()` on an idle context to replace its model
 configuration. It copies the options and resets model detection. Later
@@ -76,21 +80,29 @@ preserves the current configuration. Model setters return `SD_STATUS_BUSY`
 while model probing is in progress, including from file-access callbacks.
 The execution settings and component cache continue to serve generation and the
 DGL context borrowed through `sd_ctx_get_dgl_ctx()`. The borrowed pointer stays
-valid until `sd_ctx_free()`. Run scripts and generation calls one at a time. Set
-file-access callbacks for generated programs and scripts through
-`sd_ctx_set_file_access_callback()` and `sd_dgl_ctx_set_file_access_callback()`
-respectively.
+valid until `sd_ctx_free()`. Run scripts and generation calls one at a time.
 
-Use `sd_dgl_ctx_release_staging()` to release idle GPU staging copies backed by
-RAM weights. Use `sd_dgl_ctx_unload_models()` to release cached model components
-and reload them on demand. Both clear idle buffer caches on supported backends
-and return `SD_STATUS_BUSY` while the context is running a script or generation.
+Register a file access callback once with `sd_ctx_set_file_access_callback()`
+or `sd_dgl_ctx_set_file_access_callback()` on the borrowed context. Both setters
+return `sd_status_t` and update the same policy for generation, model probing
+and DGL scripts. Passing a null callback clears the registration. Both setters
+return `SD_STATUS_BUSY` during generation, DGL execution or model probing.
+Use a separately created DGL context when a script needs an independent policy.
+
+Use `sd_dgl_ctx_unload_models()` to release cached model components and reload
+them on demand. It clears idle buffer caches on supported backends and returns
+`SD_STATUS_BUSY` while the context is running a script or generation.
 
 Use `sd_generate_video()` with options from `sd_vid_gen_opt_create()` to generate video. Its result
 exposes frames through the same image accessors, optional audio through
 `sd_result_get_audio()`, and effective frame rate through `sd_result_get_fps()`.
 `sd_result_get_kind()` distinguishes image batches from videos. Video generation
 metadata is sequence-wide and is returned for every valid frame index.
+`sd_ctx_get_video_frame_count(ctx, model_options, frames)` returns the frame count
+a request of `frames` produces; Wan, for example, aligns 6 to 9. With `model_options`
+NULL it uses the context's model, otherwise it inspects those model options without
+changing the context. It returns 0 on error or when the count does not fit in an
+`int`. Use it to size `control_frames` or the `max_frames` of `sd_video_decode()`.
 
 All option names are aliases of the same opaque `sd_opt_t` type and share
 all `sd_opt_set_*()`, `sd_opt_unset()` and `sd_opt_free()` functions. The constructor
@@ -167,18 +179,65 @@ The bundled CLI and server retain these modes as strings and pass them directly
 to setters. Enum parsers, enum name helpers, parameter configuration layouts and
 name tables are internal and are not exported by the shared library.
 
-Preview registration also uses strings:
+## Logging
+
+Register a process-wide log callback with
+`sd_set_log_callback(callback, user_data, use_output_thread)`. Pass `false` to
+receive logs synchronously on their emitting threads, which can call the
+callback concurrently. Pass `true` to queue logs on the library's output
+thread. Normally, replacing or clearing a callback drains its queued logs and
+waits for its active invocations before returning. The caller can then release
+the previous `user_data`.
+
+Replacing or clearing a callback from inside a log callback or on the output
+thread discards pending deliveries to the previous callback and returns without
+waiting for its active invocations. Keep its `user_data` valid until those
+invocations finish.
+
+## Progress and previews
+
+Register a progress callback on an idle generation, DGL, or upscaler context.
+All three use the same event and options. A DGL context borrowed from
+`sd_ctx_get_dgl_ctx()` shares the registration with its owning context.
 
 ```c
-sd_status_t status = sd_set_preview_callback(callback, "proj", 5,
-                                             true, false, user_data);
-/* Disable registration when the context is idle. */
-sd_set_preview_callback(NULL, "none", 1, false, false, NULL);
+const sd_progress_options_t options = {
+    .console_progress = true,
+    .preview = { .mode = "proj", .interval = 5, .denoised = true },
+};
+sd_status_t status = sd_ctx_set_progress_callback(ctx, callback, user_data, &options);
+/* For a DGL context, call sd_dgl_ctx_set_progress_callback with the same options. */
+/* Clear registration when idle. */
+sd_ctx_set_progress_callback(ctx, NULL, NULL, NULL);
 ```
 
-Preview modes are `none`, `proj`, `tae` and `vae`. A null or unknown mode returns
-`SD_STATUS_INVALID_ARGUMENT` and preserves the previous registration. See the
-public header for interval, noisy/denoised and callback lifetime semantics.
+After `sd_upscaler_create()`, call
+`sd_upscaler_set_progress_callback(upscaler, callback, user_data, NULL)` to
+receive upscaling progress events and suppress the built-in tile progress bars.
+
+With a callback registered, set `console_progress` to keep the library's
+progress bars visible. A null options pointer subscribes to progress with
+previews and console output disabled. Passing a null callback clears the
+registration, ignores the options, and restores console progress.
+
+The event's `stage` is a string. On `sampling`, cast `stage_data` to
+`const sd_sampling_progress_t*` for the sampling pass, step time and optional
+frames. On counted `loading` events, it points to `sd_loading_progress_t` with
+bytes processed and elapsed seconds. Other stages can be displayed using the
+common fields. A `total` of zero means the total is unknown.
+
+Sampling emits one event at the start of each pass and one per completed
+logical step. A step can carry both denoised and noisy frames. A positive
+preview interval selects every Nth step, a negative interval selects one
+step by its absolute value, and zero selects the last step of the first
+pass. Pass numbers start at one for each request and continue across the
+images of a batch. Preview modes are `none`, `proj`, `tae` and `vae`. A null
+preview mode disables previews. An unknown mode preserves the previous
+registration and returns `SD_STATUS_INVALID_ARGUMENT`.
+
+Events run synchronously on the executing thread. Callbacks must not throw.
+Data is borrowed for the duration of the callback. Use `sd_tensor_retain()`
+to keep an individual frame.
 
 ## Tensor data
 
@@ -221,6 +280,16 @@ upscaler `frames`. Use `sd_opt_set_audios()` and `sd_opt_set_videos()` for lists
 whose items also carry sample-rate/FPS metadata. These setters retain all nested
 tensors. Freeing the caller's tensor handles or descriptor arrays does not
 invalidate configured options.
+
+`sd_video_decode(data, size, fps, max_frames, &frames, &samples, &sample_rate)`
+decodes a video held in memory as DGL `video::load` reads a file: AVI (RGB or
+MJPEG), animated WebP and independent-frame VP8 WebM are built in, and other
+formats use the [FFmpeg fallback](../dgl.md#ffmpeg-fallback) when it is available. `fps` 0 keeps the source rate, and
+fails when the input has no fixed rate, such as an animated WebP with uneven frame
+durations; `fps` is at most 1000000. `max_frames` 0 keeps every frame. The frames come back as one 4D tensor ready for
+`control_frames`. When `samples` is not NULL and the input has a soundtrack,
+it comes back as an F32 sample tensor with its rate in `sample_rate`. Free both
+with `sd_tensor_free()`.
 
 `sd_result_get_image()` returns a U8 image/frame tensor. `sd_result_get_audio()`
 returns sample-rate metadata and a F32 sample tensor. `sd_result_get_video()`
@@ -344,7 +413,9 @@ Prediction modes are `auto`, `eps`, `v`, `edm_v`, `flow`, `flux_flow`,
 `sefi_flow`, `minit2i_flow`, `sensenova_u1_flow`, `flux3_flow`, `h3_av_flow`,
 `ming_image_flow`. Weight types use the names returned by `sd_type_name()`,
 plus `auto`. VAE formats are `auto`, `flux`, `sd3`,
-`flux2`, `wan`. LoRA apply modes are `auto`, `immediately`, `at_runtime`.
+`flux2`, `wan`. LoRA apply modes are `auto`, `merge`, and `forward`.
+The deprecated names `immediately` (use `merge`) and `at_runtime` (use
+`forward`) are still accepted and will be removed in a future release.
 Cache modes are `disabled`, `easycache`, `ucache`, `dbcache`, `taylorseer`,
 `cache_dit`, `spectrum`. Control types are `none`, `openpose`, `depth`, `scribble`, `canny`, `normal`,
 `segment`, `tile`, `repaint`, with the existing aliases such as `hed` and `lineart`.
@@ -364,6 +435,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | Key | Setter type | Operation |
 | --- | --- | --- |
 | `attn_scale` | `float` | context |
+| `attn_type` | `string` | context |
 | `audio_encoder_path` | `string` | context |
 | `audio_vae_path` | `string` | context |
 | `auto_fit` | `bool` | context |
@@ -427,6 +499,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `image` | `tensor` | upscale |
 | `init_image` | `tensor` | image, video |
 | `linear_scale` | `float` | context |
+| `linear_type` | `string` | context, upscaler. `auto` (default), `i8`, `raw`, or module assignments such as `dit=i8,te=raw` |
 | `llm_path` | `string` | context |
 | `llm_vision_path` | `string` | context |
 | `lora_apply_mode` | `string` | context |
@@ -457,6 +530,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `ref_videos` | `videos` | video |
 | `rng_type` | `string` | context |
 | `rpc_servers` | `string` | context |
+| `run_once` | `bool` | context |
 | `sage_attn` | `bool` | context |
 | `sample.args` | `string` | image, video |
 | `sample.eta` | `float` | image, video |
@@ -502,6 +576,19 @@ their initialization/formatting helpers, `new_sd_ctx()`, `free_sd_ctx()`,
 `generate_image()`, `generate_video()` and public result containers/destructors
 have been removed. Applications and bindings must migrate and rebuild; no
 compatibility layer is provided.
+
+`sd_dgl_ctx_set_file_access_callback()` now returns `sd_status_t`. Success is
+`SD_STATUS_OK` (`0`). Replace boolean checks with an explicit status check.
+
+```c
+if (sd_dgl_ctx_set_file_access_callback(ctx, callback, userdata) != SD_STATUS_OK) {
+    /* Handle registration failure. */
+}
+```
+
+Register or clear the policy through either handle when the DGL context is
+borrowed from `sd_ctx_get_dgl_ctx()`. To keep separate policies, create a
+standalone DGL context for scripts.
 
 Create context/image/video options with the corresponding constructor, populate
 them through the shared typed setters, and use `sd_ctx_create()`,

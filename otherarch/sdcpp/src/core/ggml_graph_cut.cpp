@@ -13,14 +13,11 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
-#include "ggml-alloc.h"
 #include "ggml-backend.h"
 
 #include "core/ggml_compat.h"
 
 namespace sd::ggml_graph_cut {
-
-    static constexpr double MAX_VRAM_BYTES_PER_GIB = 1024.0 * 1024.0 * 1024.0;
 
     static std::string graph_cut_tensor_display_name(const ggml_tensor* tensor) {
         if (tensor == nullptr) {
@@ -68,219 +65,12 @@ namespace sd::ggml_graph_cut {
         return -1;
     }
 
-    static std::string lower_ascii_copy(std::string value) {
-        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
-        return value;
-    }
-
-    static std::string normalize_backend_budget_key(const std::string& value) {
-        return lower_ascii_copy(trim(value));
-    }
-
-    static bool is_default_max_vram_key(const std::string& key) {
-        std::string normalized = normalize_backend_budget_key(key);
-        return normalized == "all" || normalized == "default" || normalized == "*";
-    }
-
-    static bool parse_max_vram_budget_value(const std::string& text, float* value, std::string* error) {
-        float parsed = 0.f;
-        if (!parse_strict_float(text, parsed) || !std::isfinite(parsed)) {
-            if (error != nullptr) {
-                *error = "invalid --max-vram value '" + text + "'";
-            }
-            return false;
-        }
-        *value = parsed;
-        return true;
-    }
-
-    static std::vector<std::string> backend_budget_keys(ggml_backend_t backend) {
-        std::vector<std::string> keys;
-        if (backend == nullptr) {
-            return keys;
-        }
-
-        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-        if (dev != nullptr) {
-            keys.push_back(normalize_backend_budget_key(ggml_backend_dev_name(dev)));
-        }
-        const char* backend_name = ggml_backend_name(backend);
-        if (backend_name != nullptr) {
-            keys.push_back(normalize_backend_budget_key(backend_name));
-        }
-        return keys;
-    }
-
-    void MaxVramAssignment::reset(float fallback_gib) {
-        default_gib = fallback_gib;
-        backend_gib.clear();
-        resolved_backend_bytes.clear();
-    }
-
-    bool MaxVramAssignment::parse(const std::string& raw_spec, std::string* error) {
-        const std::string in = trim(raw_spec);
-        if (in.empty()) {
-            return true;
-        }
-
-        for (const std::string& raw_part : split_string(in, ',')) {
-            const std::string part = trim(raw_part);
-            if (part.empty()) {
-                continue;
-            }
-
-            const size_t eq = part.find('=');
-            if (eq == std::string::npos) {
-                float value = 0.f;
-                if (!parse_max_vram_budget_value(part, &value, error)) {
-                    return false;
-                }
-                default_gib = value;
-                continue;
-            }
-
-            const std::string key        = trim(part.substr(0, eq));
-            const std::string value_text = trim(part.substr(eq + 1));
-            if (key.empty() || value_text.empty()) {
-                if (error != nullptr) {
-                    *error = "invalid --max-vram assignment '" + part + "'";
-                }
-                return false;
-            }
-
-            float value = 0.f;
-            if (!parse_max_vram_budget_value(value_text, &value, error)) {
-                return false;
-            }
-
-            if (is_default_max_vram_key(key)) {
-                default_gib = value;
-                continue;
-            }
-
-            const std::string backend_key = trim(key);
-            if (backend_key.empty()) {
-                if (error != nullptr) {
-                    *error = "invalid --max-vram backend key in '" + part + "'";
-                }
-                return false;
-            }
-            backend_gib[backend_key] = value;
-        }
-        resolved_backend_bytes.clear();
-        return true;
-    }
-
-    bool MaxVramAssignment::canonicalize_backend_keys(std::string* error) {
-        if (backend_gib.empty()) {
-            return true;
-        }
-
-        std::unordered_map<std::string, float> normalized;
-        for (const auto& kv : backend_gib) {
-            std::string resolved = sd_backend_resolve_name(kv.first);
-            if (resolved.empty()) {
-                if (error != nullptr) {
-                    *error = "unknown --max-vram backend '" + kv.first + "'";
-                }
-                return false;
-            }
-            normalized[normalize_backend_budget_key(resolved)] = kv.second;
-        }
-        backend_gib = std::move(normalized);
-        resolved_backend_bytes.clear();
-        return true;
-    }
-
-    size_t MaxVramAssignment::bytes_for_backend(ggml_backend_t backend) {
-        std::vector<std::string> keys = backend_budget_keys(backend);
-        const std::string cache_key   = keys.empty() ? std::string("<none>") : keys.front();
-        auto cached                   = resolved_backend_bytes.find(cache_key);
-        if (cached != resolved_backend_bytes.end()) {
-            return cached->second;
-        }
-
-        float budget_gib = default_gib;
-        if (!backend_gib.empty()) {
-            for (const std::string& key : keys) {
-                auto backend_it = backend_gib.find(key);
-                if (backend_it != backend_gib.end()) {
-                    budget_gib = backend_it->second;
-                    break;
-                }
-            }
-        }
-
-        const float resolved_gib          = resolve_max_vram_gib(budget_gib, backend);
-        const size_t bytes                = max_vram_gib_to_bytes(resolved_gib);
-        resolved_backend_bytes[cache_key] = bytes;
-        return bytes;
-    }
-
-    size_t max_vram_gib_to_bytes(float max_vram) {
-        if (max_vram <= 0.f) {
-            return 0;
-        }
-        return static_cast<size_t>(static_cast<double>(max_vram) * MAX_VRAM_BYTES_PER_GIB);
-    }
-
-    static float max_vram_bytes_to_gib(size_t max_vram_bytes) {
-        return static_cast<float>(static_cast<double>(max_vram_bytes) / MAX_VRAM_BYTES_PER_GIB);
-    }
-
-    static size_t resolve_auto_max_vram_bytes(float spare_vram, ggml_backend_t backend) {
-        if (backend == nullptr) {
-            LOG_WARN("--max-vram < 0 requested, but no backend is available; disabling graph splitting");
-            return 0;
-        }
-
-        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-        if (dev == nullptr) {
-            LOG_WARN("--max-vram < 0 requested, but no backend device is available; disabling graph splitting");
-            return 0;
-        }
-        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            LOG_WARN("--max-vram < 0 requested, but the main backend is CPU; disabling graph splitting");
-            return 0;
-        }
-
-        size_t free_vram  = 0;
-        size_t total_vram = 0;
-        ggml_backend_dev_memory(dev, &free_vram, &total_vram);
-        size_t spare_bytes = static_cast<size_t>(MAX_VRAM_BYTES_PER_GIB * spare_vram);
-
-        if (free_vram <= spare_bytes) {
-            LOG_WARN("--max-vram < 0 requested, but free VRAM is %.2f GiB; reserving %.2f GiB leaves no graph budget",
-                     free_vram / MAX_VRAM_BYTES_PER_GIB, spare_vram);
-            return 0;
-        }
-
-        const size_t max_vram_bytes = free_vram - spare_bytes;
-        LOG_INFO("--max-vram < 0 auto-detected %.2f GiB free VRAM (%.2f GiB total), reserving %.2f GiB; using %.2f GiB",
-                 free_vram / MAX_VRAM_BYTES_PER_GIB,
-                 total_vram / MAX_VRAM_BYTES_PER_GIB,
-                 spare_vram,
-                 max_vram_bytes / MAX_VRAM_BYTES_PER_GIB);
-        return max_vram_bytes;
-    }
-
-    float resolve_max_vram_gib(float max_vram, ggml_backend_t backend) {
-        if (max_vram >= 0.f) {
-            return max_vram;
-        }
-        return max_vram_bytes_to_gib(resolve_auto_max_vram_bytes(-max_vram, backend));
-    }
-
     static void build_segment(ggml_cgraph* gf,
                               Plan& plan,
                               Segment& segment,
                               const std::unordered_map<const ggml_tensor*, int>& producer_index,
                               std::unordered_set<int>& available_cut_output_node_indices,
-                              ggml_backend_t backend,
-                              const std::unordered_set<const ggml_tensor*>& params_tensor_set,
-                              const char* log_desc) {
+                              const std::unordered_set<const ggml_tensor*>& params_tensor_set) {
         std::set<int> internal_nodes;
         std::unordered_set<const ggml_tensor*> input_seen;
         std::vector<Segment::InputRef> input_refs;
@@ -349,8 +139,7 @@ namespace sd::ggml_graph_cut {
                       }
                       return a.display_name < b.display_name;
                   });
-        segment.input_refs          = input_refs;
-        segment.compute_buffer_size = measure_segment_compute_buffer(backend, gf, segment, log_desc);
+        segment.input_refs = input_refs;
 
         for (int output_node_index : segment.output_node_indices) {
             available_cut_output_node_indices.insert(output_node_index);
@@ -757,129 +546,9 @@ namespace sd::ggml_graph_cut {
         return segment_graph;
     }
 
-    size_t measure_segment_compute_buffer(ggml_backend_t backend,
-                                          ggml_cgraph* gf,
-                                          const Segment& segment,
-                                          const char* log_desc) {
-        GGML_ASSERT(backend != nullptr);
-        GGML_ASSERT(gf != nullptr);
-        if (segment.internal_node_indices.empty()) {
-            return 0;
-        }
-
-        struct TensorRuntimeBinding {
-            ggml_backend_buffer_t buffer = nullptr;
-            void* data                   = nullptr;
-            void* extra                  = nullptr;
-        };
-        std::unordered_map<ggml_tensor*, TensorRuntimeBinding> saved_bindings;
-        auto mark_measurement_external = [&](ggml_tensor* tensor) {
-            if (tensor == nullptr) {
-                return;
-            }
-            auto save_tensor = [&](ggml_tensor* t) {
-                if (t == nullptr || saved_bindings.find(t) != saved_bindings.end()) {
-                    return;
-                }
-                saved_bindings[t] = {t->buffer, t->data, t->extra};
-                // During real execution params and previous-cut inputs already
-                // have backend/cache buffers, so gallocr must not reserve them.
-                t->data = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
-            };
-            save_tensor(tensor);
-            save_tensor(tensor->view_src);
-        };
-        for (const auto& input : segment.input_refs) {
-            if (input.type != Segment::INPUT_PARAM &&
-                input.type != Segment::INPUT_PREVIOUS_CUT) {
-                continue;
-            }
-            mark_measurement_external(input_tensor(gf, input));
-        }
-
-        std::unordered_map<ggml_tensor*, int32_t> saved_output_flags;
-        for (int output_node_index : segment.output_node_indices) {
-            ggml_tensor* output = ggml_graph_node(gf, output_node_index);
-            if (output != nullptr && saved_output_flags.find(output) == saved_output_flags.end()) {
-                saved_output_flags[output] = output->flags;
-            }
-            if (output != nullptr && output->view_src != nullptr &&
-                saved_output_flags.find(output->view_src) == saved_output_flags.end()) {
-                saved_output_flags[output->view_src] = output->view_src->flags;
-            }
-        }
-
-        ggml_context* graph_ctx    = nullptr;
-        ggml_cgraph* segment_graph = build_segment_graph(gf, segment, &graph_ctx);
-        ggml_gallocr_t allocr      = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-
-        size_t sizes[1] = {0};
-        ggml_gallocr_reserve_n_size(
-            allocr,
-            segment_graph,
-            nullptr,
-            nullptr,
-            sizes);
-        size_t buffer_size = sizes[0];
-
-        ggml_gallocr_free(allocr);
-        ggml_free(graph_ctx);
-        for (const auto& kv : saved_output_flags) {
-            kv.first->flags = kv.second;
-        }
-        for (const auto& kv : saved_bindings) {
-            kv.first->buffer = kv.second.buffer;
-            kv.first->data   = kv.second.data;
-            kv.first->extra  = kv.second.extra;
-        }
-        return buffer_size;
-    }
-
-    static size_t measure_graph_compute_buffer(
-        ggml_backend_t backend,
-        ggml_cgraph* gf,
-        const std::unordered_set<const ggml_tensor*>& params_tensor_set) {
-        struct TensorRuntimeBinding {
-            ggml_backend_buffer_t buffer = nullptr;
-            void* data                   = nullptr;
-            void* extra                  = nullptr;
-        };
-        std::unordered_map<ggml_tensor*, TensorRuntimeBinding> saved_bindings;
-        auto mark_external = [&](ggml_tensor* tensor) {
-            if (tensor == nullptr || saved_bindings.find(tensor) != saved_bindings.end()) {
-                return;
-            }
-            saved_bindings[tensor] = {tensor->buffer, tensor->data, tensor->extra};
-            tensor->data           = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
-        };
-        for (int i = 0; i < leaf_count(gf); ++i) {
-            ggml_tensor* leaf = leaf_tensor(gf, i);
-            if (!is_params_tensor(params_tensor_set, leaf)) {
-                continue;
-            }
-            mark_external(leaf);
-            mark_external(leaf->view_src);
-        }
-
-        ggml_gallocr_t allocr = ggml_gallocr_new(
-            ggml_backend_get_default_buffer_type(backend));
-        size_t sizes[1] = {0};
-        ggml_gallocr_reserve_n_size(allocr, gf, nullptr, nullptr, sizes);
-        ggml_gallocr_free(allocr);
-
-        for (const auto& kv : saved_bindings) {
-            kv.first->buffer = kv.second.buffer;
-            kv.first->data   = kv.second.data;
-            kv.first->extra  = kv.second.extra;
-        }
-        return sizes[0];
-    }
-
-    Plan build_plan(ggml_backend_t backend,
-                    ggml_cgraph* gf,
+    Plan build_plan(ggml_cgraph* gf,
                     const std::unordered_set<const ggml_tensor*>& params_tensor_set,
                     const char* log_desc) {
-        GGML_ASSERT(backend != nullptr);
         GGML_ASSERT(gf != nullptr);
         Plan plan;
         plan.available    = true;
@@ -891,8 +560,6 @@ namespace sd::ggml_graph_cut {
         for (int i = 0; i < ggml_graph_n_leafs(gf); ++i) {
             plan.leaf_names.emplace_back(ggml_graph_leaf(gf, i)->name);
         }
-        plan.compute_buffer_size =
-            measure_graph_compute_buffer(backend, gf, params_tensor_set);
 
         std::unordered_map<const ggml_tensor*, int> producer_index;
         producer_index.reserve(static_cast<size_t>(n_nodes));
@@ -944,9 +611,7 @@ namespace sd::ggml_graph_cut {
                           segment,
                           producer_index,
                           available_cut_output_node_indices,
-                          backend,
-                          params_tensor_set,
-                          log_desc);
+                          params_tensor_set);
         }
 
         int final_output_index = graph_node_index_by_name(gf, "ggml_runner_final_result_tensor");
@@ -976,9 +641,7 @@ namespace sd::ggml_graph_cut {
                           final_segment,
                           producer_index,
                           available_cut_output_node_indices,
-                          backend,
-                          params_tensor_set,
-                          log_desc);
+                          params_tensor_set);
         }
 
         std::unordered_set<std::string> future_cut_names;
@@ -1005,12 +668,10 @@ namespace sd::ggml_graph_cut {
         return plan;
     }
 
-    const Plan& resolve_plan(ggml_backend_t backend,
-                             ggml_cgraph* gf,
+    const Plan& resolve_plan(ggml_cgraph* gf,
                              PlanCache* cache,
                              const std::unordered_set<const ggml_tensor*>& params_tensor_set,
                              const char* log_desc) {
-        GGML_ASSERT(backend != nullptr);
         GGML_ASSERT(gf != nullptr);
         GGML_ASSERT(cache != nullptr);
 
@@ -1024,7 +685,7 @@ namespace sd::ggml_graph_cut {
         }
 
         int64_t t_plan_begin = ggml_time_ms();
-        plans.push_front(build_plan(backend, gf, params_tensor_set, log_desc));
+        plans.push_front(build_plan(gf, params_tensor_set, log_desc));
         if (plans.size() > PlanCache::MAX_PLANS) {
             plans.pop_back();
         }

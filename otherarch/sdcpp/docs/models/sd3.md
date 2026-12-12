@@ -34,23 +34,23 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/sd3/sd3-5-large-txt2img.dgl) | Stable Diffusion 3.5 Large. |
+| [Text to image](../../dgl-templates/sd3/sd3-5-large-txt2img.dgl) | Stable Diffusion 3.5 Large. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\sd3\sd3-5-large-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd3\sd3-5-large-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/sd3/sd3-5-large-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/sd3/sd3-5-large-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

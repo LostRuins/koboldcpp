@@ -7,7 +7,7 @@ Applications can generate a complete script from request settings.
 
 - **Getting started** · [Build and run](#build-and-run) · [Model examples](dgl/README.md)
 - **Writing scripts** · [Language syntax](#dgl-syntax) · [Tensor operations and indexing](#tensor-functions) · [Built-in catalog](dgl-builtins.md)
-- **Generation** · [Models and sampling](#independent-generation-components) · [Media I/O](#image-and-video-files) · [Regions and masks](#regions-and-masks) · [Worked examples](#advanced-component-programs)
+- **Generation** · [Models and sampling](#independent-generation-components) · [Media I/O](#media-input-and-output) · [Regions and masks](#regions-and-masks) · [Worked examples](#advanced-component-programs)
 - **Embedding DGL** · [C API](#c-api) · [Architecture](development/dgl.md)
 
 ## Build and run
@@ -32,11 +32,13 @@ fn main() {
 ./build-dgl/bin/sd-cli -M dgl --script tensor-example.dgl --tensor result tensor.npy
 ```
 
-For generation, edit the model path, prompt and seed in the [SD 1.5 example](dgl/sd/sd1-5-txt2img.dgl).
+For generation, edit the model path, prompt and seed in the [SD 1.5 example](../dgl-templates/sd/sd1-5-txt2img.dgl).
+Run from the repository root so the template can use `models/` and `output/`.
 
 ```sh
-./build-dgl/bin/sd-cli -M dgl --script docs/dgl/sd/sd1-5-txt2img.dgl --check
-./build-dgl/bin/sd-cli -M dgl --script docs/dgl/sd/sd1-5-txt2img.dgl --tensor latent latent.npy
+mkdir -p output
+./build-dgl/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --check
+./build-dgl/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl
 ```
 
 To repeat a run, execute the same `.dgl` file again with the same input files.
@@ -46,8 +48,10 @@ loading weights. It does not check model-specific tensor compatibility.
 
 `--tensor NAME FILE.npy` exports a named output, and can be repeated. The result
 summary and tensor names appear in the verbose log (`-v`). `image::save(..., pixels)`
-writes PNG files during execution. Rerunning the script writes to the same paths.
-Paths are relative to the process working directory.
+writes PNG files during execution. Rerunning the script writes to the same
+paths unless they are [numbered](#numbered-output-paths). Paths are relative to
+the process working directory. When `main` returns a dict, DGL mode logs its
+string fields, such as the saved paths of the built-in templates.
 
 DGL mode uses the CLI's log levels and prints logs to stderr. The default level
 is `info` (`[I]`). Use `-v` or `--verbose` for verbose (`[V]`) logs, and
@@ -90,11 +94,11 @@ fn main() {
   are errors. Argument expressions are evaluated left to right as written at the
   call site. A `return` statement, when present, must be last. A function may
   finish without a return value, or use bare `return;` to finish explicitly.
-- Call functions such as `image::save(...)` directly as statements. Saving
-  functions return `void`; using them in assignments, arguments, containers
-  or returned expressions is a compile-time error.
+- Call functions such as `image::save(...)` directly as statements, or bind
+  their result. Saving functions return the path they wrote; see
+  [numbered output paths](#numbered-output-paths).
 - Strings use JSON escaping. Comments start with `#` or `//`, on their own line
-  or after code. Only `# version: ...` is reserved for the file's version header.
+  or after code. Use `# version: ...` to declare the script version.
   Semicolons are optional. Lists use `[a, b]`. A dictionary (`dict`) groups
   named values using `{name = value, ...}`. Access a field with `dict_value.name`.
   A prompt condition contains the fields supplied by its encoder. Reading an
@@ -235,6 +239,18 @@ depends on a new capability or fix. Each complete C API entry template declares
 its own minimum, which also covers the helpers it includes. The rendered header
 is part of the source retained in `generation_info` and embedded in generation
 metadata when enabled.
+
+### Model sources
+
+A `# model-source:` comment in the script header records a model file's local
+`path` and download `url`. Use one comment per file. Write both values as
+double-quoted strings with DGL escapes and separate fields with commas. The
+optional `sha256` field is an unquoted 64-digit hexadecimal SHA-256 digest.
+
+Declarations with a digest can be used for automatic downloads. See the
+[SD 1.5 example](../dgl-templates/sd/sd1-5-txt2img.dgl),
+[CLI usage](../examples/cli/README.md#automatic-dgl-model-downloads), and
+[server setup](../examples/server/README.md#dgl-model-downloads).
 
 ### Built-in functions
 
@@ -530,7 +546,7 @@ Use `load_unet` for UNet architectures such as SD 1.x, SD 2.x and SDXL,
 and `load_dit` for diffusion transformers. The names resolve to the same loader.
 `load_text_encoder` loads the text encoder and `load_vae` loads the VAE.
 A single checkpoint can supply all three components, as in
-[SD 1.5 text-to-image](dgl/sd/sd1-5-txt2img.dgl).
+[SD 1.5 text-to-image](../dgl-templates/sd/sd1-5-txt2img.dgl).
 For standalone weights whose tensor names are shared across model families,
 set `family` to a lowercase [model family ID](dgl-builtins.md#model-family-ids)
 such as `"sd1"`, `"flux"` or `"qwen_image_2_1"`. With `family = "auto"`,
@@ -540,14 +556,25 @@ a separate file. `path` selects the main text encoder weights; use `clip_l_path`
 `clip_g_path` and `t5_path` when those components are in separate files.
 
 Component loaders accept `backend`, `params_backend`,
-`wtype`, `tensor_type_rules`, `split_mode`, `flash_attn_mode`, `conv_direct_mode`
-plus `sage_attn`. Pass one setting per loader parameter.
-Use `"auto"`, `"on"` or `"off"` for `flash_attn_mode` and `conv_direct_mode`.
+`wtype`, `tensor_type_rules`, `split_mode`, `attn_type` and `conv_direct_mode`.
+Pass one setting per loader parameter. `attn_type` accepts `"auto"`, `"flash"`,
+`"sage"`, `"int8"` (alias `"i8"`), `"sol"`, `"spark"`, or `"off"`. `"sage"` and `"int8"`
+select CUDA quantized attention in DiT and AnimateDiff models. `"sol"` selects
+[Sol-Attn](guides/backend.md#attention-type---attn-type) for compatible diffusion
+layers. `"spark"` selects [Spark-Attn](guides/performance.md#spark-attn).
+Both fall back to flash attention elsewhere. Other
+component loaders use their fallback attention mode. `conv_direct_mode` accepts
+`"auto"`, `"on"` or `"off"`. The former `flash_attn_mode` (`"auto"`, `"on"`, `"off"`)
+and `sage_attn` parameters remain as aliases; they are used when `attn_type` is
+`"auto"`, and each one that conflicts with a non-auto `attn_type` is an error;
+`flash_attn_mode = "on"` agrees with `"sage"`, `"int8"`, `"sol"`, and `"spark"`. Alongside
+these settings, `flash_attn_mode` selects attention for non-diffusion components.
 These options apply only to the model returned by that loader. For example:
 
 ```dgl
-unet = load_unet("sdxl.safetensors", flash_attn_mode = "on", conv_direct_mode = "off")
-vae = load_vae("sdxl.safetensors", flash_attn_mode = "off", conv_direct_mode = "on", conv_scale = 0.03125)
+unet = load_unet("sdxl.safetensors", attn_type = "flash", conv_direct_mode = "off")
+vae = load_vae("sdxl.safetensors", attn_type = "off", conv_direct_mode = "on", conv_scale = 0.03125)
+dit = load_dit("krea2.safetensors", attn_type = "int8")
 ```
 
 To place two components separately, set `backend = "cpu"` on the text encoder
@@ -590,7 +617,7 @@ second adapter for refinement.
 base = load_unet("sd15.safetensors")
 style = load_lora("style.safetensors")
 detail = load_lora("detail.safetensors")
-draft = apply_lora(base, style, weight = 0.8, mode = "immediately")
+draft = apply_lora(base, style, weight = 0.8, mode = "merge")
 refine = apply_lora(draft, detail, weight = 0.4)
 ```
 
@@ -598,17 +625,20 @@ The optional `mode` applies to the entire returned combination. Omitting it
 inherits the input model's mode. The same adapter handle can be used on any
 weighted model when the adapter contains matching parameters for that model.
 
-`at_runtime` applies adapters in the forward graph. `immediately` builds and
+`forward` applies adapters in the forward graph. `merge` builds and
 caches merged buffers for the affected parameters on first use. Compatible
 combinations share the original parameter buffers and the adapter tensors
 across both modes. Changing mode or strength can reuse the original weights
 while they remain resident. Persistent contexts retain idle buffers subject
 to RAM and VRAM pressure. Run-once contexts can release shared buffers after
 their last use.
-In both persistent and run-once contexts, `auto` selects `immediately` for
+In both persistent and run-once contexts, `auto` selects `merge` for
 unquantized and [INT8 tensorwise weights](guides/int8_convrot.md) on the compute
-backend without row splitting. It selects `at_runtime` for other quantized
-formats, offloaded weights, or row-split weights.
+backend or in CPU RAM. It selects `forward` for row splitting, disk offload,
+weights stored on a different GPU, or other quantized formats.
+
+The deprecated names `immediately` (use `merge`) and `at_runtime` (use
+`forward`) are still accepted and will be removed in a future release.
 
 ### Prompt encoding
 
@@ -770,9 +800,9 @@ consumed by `predictor`, including model-specific token and reference metadata.
 ### Predictors and guidance
 
 `predictor` binds a condition to a diffusion network, with optional `concat` and `ref_latents` inputs. The
-[Qwen Image 2.1 editing program](dgl/qwen_image_2.1/qwen-image-2-1-edit.dgl) passes the
+[Qwen Image 2.1 editing program](../dgl-templates/qwen_image_2.1/qwen-image-2-1-edit.dgl) passes the
 reference pixels to the text encoder and their VAE latent to the predictor.
-[Text-to-image](dgl/qwen_image_2.1/qwen-image-2-1-txt2img.dgl) uses the same
+[Text-to-image](../dgl-templates/qwen_image_2.1/qwen-image-2-1-txt2img.dgl) uses the same
 components with text conditions.
 Reference images are prepared by the script. DGL does not select reference
 presets or apply a reference resize policy based on the model family.
@@ -800,7 +830,7 @@ the supplied `transform_args`. The step contains `sigma`, the model's
 `timestep`, and `input_scale`, `skip_scale`, and `output_scale`. Return a
 dictionary with the timestep or scale fields to override. `denoiser_scalings`
 returns the standard coefficients for a supplied sigma. The
-[NitroFusion example](dgl/sd/nitrosd-realism-nitrofusion.dgl) defines its timestep
+[NitroFusion example](../dgl-templates/sd/nitrosd-realism-nitrofusion.dgl) defines its timestep
 rounding and output scaling in this function.
 
 `cfg(pos, neg, scale=4.5, schedule=[7, 6, 5])` uses a scale per step and
@@ -918,11 +948,11 @@ low-noise end of the model's time mapping. A model with a discrete training
 grid can have a positive minimum sigma. Pass `latent` or `sequence_length`
 for time mappings that depend on the latent size.
 
-In the [Wan 2.2 image-to-video program](dgl/wan/wan2-2-i2v-a14b.dgl), bracket slices
+In the [Wan 2.2 image-to-video program](../dgl-templates/wan/wan2-2-i2v-a14b.dgl), bracket slices
 include the same boundary sigma in both sampling segments. The second Euler segment
 takes the first segment's noisy output. Its final latent, the handoff and the
 decoded pixel tensor can all be returned. The
-[Wan 2.1 text-to-video program](dgl/wan/wan2-1-t2v-1-3b.dgl) uses one predictor
+[Wan 2.1 text-to-video program](../dgl-templates/wan/wan2-1-t2v-1-3b.dgl) uses one predictor
 and the full schedule. `video::save` accepts a video dict containing decoded RGB
 frame tensors and `fps_num`/`fps_den`, and writes AVI.
 
@@ -992,14 +1022,14 @@ observer = preview(decoder = tae)
 latent = sample(start, sigmas, predict = guided, rng = rng, observer = observer)
 ```
 
-`preview()` needs no decoder for latent projection. The context's preview
-callback selects the mode, interval and noisy or denoised previews. A sampling
+`preview()` needs no decoder for latent projection. The context's progress
+options select the mode, interval and noisy or denoised previews. A sampling
 call without an observer uses a shared projection preview observer. Without a
 decoder, preview falls back to projection. An explicit observer is only needed
 to supply a decoder or custom preview settings. An observer can be reused
 across sampling calls; each call has its own observation state. The observer
 retains its decoder, and decoding resources are acquired only for a selected
-preview and released afterwards. Without an enabled preview callback, it
+preview and released afterwards. With previews disabled, it
 performs no preview decoding.
 
 ### Media dimensions
@@ -1083,21 +1113,50 @@ Use `vae_decode(..., dtype = "f32")` to postprocess normalized float pixels in
 `[width, height, channels, batch]` or `[width, height, time, channels, batch]`
 layout. The default `"u8"` returns packed pixels.
 
-## Image and video files
+## Media input and output
 
-Media I/O uses `image::load` / `image::save`, `video::load` / `video::save`
-and `audio::load` / `audio::save`. The former global names and the aliases
-`read_image`, `read_video`, `read_audio` and `save` have been removed.
-Model loading, inference and latent operations keep their current names.
-`image::to_f32` and `image::to_u8` convert pixel representations for both images
-and video frames; ordinary tensor dtype changes use `tensor::cast`.
+DGL, the CLI and the server share the library's media codecs. Use `load` for
+files and `decode` for a `bytes` value. Use `save` to write a file or `encode`
+to return encoded bytes. Each operation is under the `image`, `audio` or `video`
+namespace. The image pixel conversions also work on video frames. Use
+`tensor::cast` for ordinary tensor dtype changes.
 
 ### Image files
 
-`image::load(path)` decodes PNG, JPEG, BMP and other formats supported by
-stb_image into a U8 tensor shaped `[channels, width, height]`. Grayscale with
-alpha is decoded as RGBA. `image::save(path, pixels)` writes a U8 pixel tensor
-to PNG and returns no value. A write failure interrupts execution.
+`image::load(path)` and `image::decode(data)` return a U8 tensor shaped
+`[channels, width, height]`. They read PNG, JPEG, BMP and other formats
+supported by stb_image. Builds with `SD_WEBP=ON` also read WebP images.
+Grayscale with alpha is decoded as RGBA. Set `channels` to 1, 3 or 4 to
+request an output layout. `strict_channels=true` rejects a source with fewer
+channels than explicitly requested. `image::save(path, image)` selects PNG,
+JPEG or WebP from the filename extension.
+
+#### Numbered output paths
+
+`image::save`, `video::save`, `audio::save`, `tensor::save` and `media::save`
+return the path they wrote. A file name can contain one `%d` or `%0Nd`
+specifier, where `N` is 1 to 99. Each save then writes the next number after
+the largest matching file in that directory, starting at 0. Use `%%` for a
+literal percent sign when the name contains a specifier. Paths without a
+specifier are written unchanged.
+
+```dgl
+# version: 0.0.0
+var {
+    output_path = "output/crop_%05d.png"
+}
+
+fn main() {
+    pixels = image::load("input.png")
+    saved_path = image::save(output_path, pixels)
+    return {output_path = saved_path}
+}
+```
+
+The first run writes `output/crop_00000.png` and the next writes
+`output/crop_00001.png`. Return the saved path to let tools such as the server
+Web UI locate the file. DGL cannot rebind `output_path` to the result, so return
+it under the variable's name instead.
 
 ```dgl
 # version: 0.0.0
@@ -1143,44 +1202,44 @@ Both functions return tensors; they introduce no separate image value type.
 
 ### Encoded media and bytes
 
-`image::encode(image, format="png")` encodes a U8 pixel tensor in memory.
-`video::encode(video, audio?, format="webm")` encodes a complete video using
-the video dict's `fps_num` / `fps_den`. An optional audio dict is supported
-with `format="avi"`. Both return an ordinary `{data: bytes, mime_type: string}` dict.
-
-`bytes` is an immutable binary value, including embedded zero bytes. Assignments,
-arguments and return values share its buffer. It is distinct from strings and
-U8 tensors and is not converted to a flat tensor result.
+`image::encode`, `audio::encode` and `video::encode` return a dict with
+`data` (immutable bytes, including embedded zero bytes) and `mime_type`.
+The corresponding `decode` functions accept `data` directly. The
+`media::supported_formats()` result lists output formats for images, video and audio.
+The external formats in that list require the selected FFmpeg build to provide
+the requested encoder.
 
 ```dgl
-cover = image::encode(pixels)
-clip = video::encode(video)
-media::save("output/cover.png", cover)
-media::save("output/clip.webm", clip)
-return {cover = cover, clip = clip, latent = latent}
+clip = video::encode(video, audio=sound, format="mp4")
+media::save("output/clip.mp4", clip)
+return clip
 ```
 
-`media::save(path, media)` writes these exact bytes, with no re-encoding or
-metadata changes. It checks file-write permission and the extension against the
-MIME type. Omit the save calls for in-memory results only. The server's DGL
-editor displays returned media and ordinary tensor metadata in the job result.
+`media::save` writes the encoded bytes after checking the file-write policy
+and the extension against the MIME type. Image and video output embeds the
+current program when the context's `embed_metadata` option is enabled. Supply
+`metadata` explicitly when encoding output from another DGL run.
 
-| Encoding | MIME type | Requirements |
-| --- | --- | --- |
-| PNG | `image/png` | Built in |
-| VP8 WebM | `video/webm` | `SD_WEBM=ON`; uses independent VP8 frames |
-| MJPEG + PCM16 AVI | `video/x-msvideo` | `format="avi"`; offered as a download in the editor |
+See [generation metadata](guides/generation_metadata.md) for reading file
+metadata and WebUI infotext.
 
-Unavailable encoders fail explicitly. WebM encoding rejects nonempty audio;
-use `video::encode(video, audio=sound, format="avi")` for a PCM16 soundtrack.
-Audio is never silently dropped. See [build options](build.md#webp-and-webm-support).
-`video::load` still supports only PCM16 WebM audio: pass `audio=false` to read
-frames from files with unsupported audio codecs.
+### FFmpeg fallback
 
-Encoding embeds the current program when the context's `embed_metadata` option
-is enabled. `media::save` preserves that decision. The existing `image::save`
-and `video::save` functions remain available for direct file output; AVI file
-saving continues to stream its packets instead of buffering the entire file.
+Audio and video use the built-in codecs first. For unsupported media they
+try an external FFmpeg executable. Set `SD_FFMPEG_PATH` to a specific
+executable or leave it unset to search `PATH`. An unusable explicit path
+produces a configuration error. If no default executable is available, the
+original unsupported-format error is returned.
+
+FFmpeg reads local files directly when no file access callback is configured.
+Seekable MP4, MOV and M4A inputs supplied as bytes or through a file access
+callback use a file in a private temporary directory. The library removes it
+after the conversion, including on failure or cancellation. Other inputs and
+in-memory output use pipes. MP4 written to memory uses fragmented MP4. When
+file access permits a direct write, `video::save` stages the ordinary MP4 beside
+its destination and publishes it after FFmpeg succeeds.
+With a file access callback, the library checks the final path and writes the
+fragmented output itself.
 
 ### Reading video
 
@@ -1188,19 +1247,23 @@ Video frames use U8 tensors shaped `[3,width,height,frame_count]`, with
 interleaved RGB channels. Media I/O groups frames and timing in a normal video
 dict, and samples and sample rate in a normal audio dict. Computation operates
 on the tensors inside these dicts.
-`video::load` detects local files by their contents:
+`video::load` detects local files by their contents. `video::decode(data)`
+accepts bytes and uses the same frame-rate, frame-limit and audio options.
+Built-in input support includes the following.
 
 | Input | Supported data | Build option |
 | --- | --- | --- |
 | AVI | 24-bit RGB or MJPEG, PCM or IEEE float audio | Always available |
 | WebP | Static images or one cycle of animation; no audio | `SD_WEBP=ON` |
-| WebM | Independent VP8 keyframes and optional PCM16 audio, as written by this project's CLI | `SD_WEBM=ON` |
+| WebM | Independent VP8 keyframes, including legacy files with PCM16 audio | `SD_WEBM=ON` |
 
 WebP animation decoding handles partial frames, blending and disposal before
 returning full RGB canvases. Transparent pixels are composited onto black.
-WebM interframe VP8, VP9, laced packets and delayed audio are unsupported;
-unsupported audio reports an error suggesting `audio=false`. MP4 and segmented
-OpenDML AVI are unsupported. Paths support spaces and Unicode.
+The FFmpeg fallback can read formats such as H.264 MP4, VP9/Opus WebM and
+segmented OpenDML AVI. It normalizes video to a constant frame rate, using
+the rate requested by the script when present. Without FFmpeg, the built-in
+WebM path supports independent VP8 frames and the optional PCM16 track.
+Set `audio=false` to skip decoding the soundtrack.
 
 ```dgl
 # version: 0.0.0
@@ -1260,14 +1323,13 @@ applies when reading source video.
 
 ### Writing video
 
-`video::save(path, video, codec="auto", quality=90)` writes `.avi` only.
-The video dict requires `frames`, `fps_num` and `fps_den`. Both frame-rate
-integers must be in [1,1000000]; timing is explicit.
-Saving accepts already allocated frame tensors larger than the loading limit
-and encodes them one frame at a time. It sets the playback rate without
-resampling frames. Supply `audio` for a soundtrack. `trim_audio=true` truncates
-audio longer than the video duration;
-shorter audio is retained unchanged. The default is `false`.
+`video::save(path, video, codec="auto", quality=90)` selects AVI, WebM,
+animated WebP or MP4 from the path. `video::encode` takes the same options
+and selects the container with `format`. The video dict requires `frames`,
+`fps_num` and `fps_den`. Supply `audio` for formats that support a soundtrack.
+`trim_audio=true` truncates audio at the video duration and keeps shorter
+audio intact. The default is `false`.
+AVI file output streams frames directly to disk.
 
 ```dgl
 video = {frames = pixels, fps_num = 24, fps_den = 1}
@@ -1276,22 +1338,27 @@ processed = {frames = processed_frames, fps_num = input.video.fps_num, fps_den =
 video::save("upscaled.avi", processed, audio = input.audio)
 ```
 
-`codec="auto"` selects `mjpeg`; `quality` ranges from 1 to 90, with higher
-values preserving more detail. Use `codec="rgb"` for uncompressed, pixel-exact
-RGB output; it ignores `quality` and produces larger files. Both codecs support
-odd frame dimensions. Audio is saved as float32 by default;
-`audio_format="pcm16"` writes PCM16. AVI output is limited to less than 4 GiB.
-Saving has no return value and does not alter the supplied frames or audio.
-Return frame tensors, frame rate and audio explicitly when needed as graph
-results. Audio trimming applies only to the file. MJPEG decoding need not match
-the input pixels exactly.
+AVI defaults to MJPEG with `codec="auto"`. Set `codec="rgb"` for
+uncompressed RGB. Quality ranges from 1 to 100. AVI output supports odd
+dimensions and has a 4 GiB limit. For AVI, `audio_format` selects float32
+or PCM16. The built-in WebM encoder writes silent independent VP8 frames.
+WebM with audio uses FFmpeg and Opus. Select `codec="vp9"` to use the FFmpeg
+encoder for silent WebM as well.
+The FFmpeg MP4 encoder uses H.264/AAC and pads odd dimensions to even values.
+Animated WebP uses the built-in WebP encoder and supports video only.
+Frame boundaries are rounded to the nearest millisecond. Encoding fails if
+this leaves any frame with zero duration.
 
 ### Audio files
 
-`audio::load(path)` reads WAV with PCM8/16/24/32 or float32 samples.
-`audio::save(path, audio, format="f32")` writes WAV, with `pcm16` also available.
-`audio::load` and `audio_vae_decode` return a normal dict with `samples` (F32
-`[channels,samples]` tensor) and `sample_rate` (Hz). Construct the same dict to
+`audio::load(path)` and `audio::decode(data)` read PCM8/16/24/32 and
+float32/64 WAV, including WAVE_FORMAT_EXTENSIBLE PCM and float.
+With FFmpeg they also read formats such as MP3, FLAC and AAC.
+`audio::save(path, audio, format="f32")` writes WAV as float32 or `pcm16`.
+Select a `.flac`, `.mp3` or `.m4a` path to use FFmpeg. For an in-memory
+result, `audio::encode(audio, format="wav", pcm="f32")` supports the same
+containers. Decoding returns a dict with `samples` (F32 `[channels,samples]`)
+and `sample_rate` (Hz). Construct the same dict to
 save generated or processed samples. Rates range from 1,000 to 384,000 Hz,
 with 1..32 channels and a 256 MiB sample limit. Samples must be finite.
 
@@ -1401,7 +1468,7 @@ and its zero-based `index` among nonempty masks. Set `only_masked=false` to
 use the whole canvas. Choose prompts and seeds in the script. Use `index` to
 look up per-region values or to preserve seed offsets when selecting a subset.
 
-The [ADetailer program](dgl/adetailer/adetailer-existing-image.dgl) uses `fold` to crop and
+The [ADetailer program](../dgl-templates/adetailer/adetailer-existing-image.dgl) uses `fold` to crop and
 resize pixels from the latest canvas before inpainting each region. It
 defines sampler settings in DGL and uses `tensor::gaussian_blur` on the
 full-canvas mask for feathering. It resizes the decoded patch to the box,
@@ -1472,8 +1539,8 @@ fn main() {
 
 ### Conditioning, inpainting and adapters
 
-- [SD 1.5 ControlNet](dgl/sd/sd1-5-controlnet.dgl) and
-  [Z-Image ControlNet](dgl/z_image/z-image-turbo-controlnet.dgl) load control
+- [SD 1.5 ControlNet](../dgl-templates/sd/sd1-5-controlnet.dgl) and
+  [Z-Image ControlNet](../dgl-templates/z_image/z-image-turbo-controlnet.dgl) load control
   weights with `controlnet::load`. Use `controlnet::apply(condition, model, hint)`
   to attach a control to a condition before passing it to `predictor`. Apply
   it again on the returned condition to add another control. Set each binding's
@@ -1485,54 +1552,56 @@ fn main() {
   checkpoint. Supply RGB float pixels for SD 1.5 or a packed 33-channel
   diffusion latent for Z-Image. Z-Image runs control blocks on the DiT compute
   backend as part of its graph.
-- [Inpainting](dgl/sd/sd1-5-inpainting.dgl) separately encodes the original and
+- [Inpainting](../dgl-templates/sd/sd1-5-inpainting.dgl) separately encodes the original and
   masked pixels. Its `latent_mask` function resizes and broadcasts the mask.
   `tensor::max_pool2d` expands it for per-step blending. Pass the clean
   `base` and the `denoise_mask` to `sample`.
   Set `mask_input=true` for a program that anchors known pixels or keyframes at the
   input of each prediction as well.
-- [IP-Adapter](dgl/ip_adapter/ip-adapter-sd1-5.dgl) encodes the image with
+- [IP-Adapter](../dgl-templates/ip_adapter/ip-adapter-sd1-5.dgl) encodes the image with
   `encode_vision` and projects both the conditional and unconditional vision
   embeddings with `ip_adapter::project`. Attach each set of tokens with
   `ip_adapter::apply(condition, adapter, tokens)` before constructing its
   predictor. Each call adds an adapter with its own `strength` and optional
   `start_sigma` and `end_sigma` bounds.
   [Classic and Plus use different vision inputs](models/ip_adapter.md#dgl).
-- [PuLID](dgl/pulid/pulid-flux1-schnell.dgl) loads the attention weights with
-  `pulid::load` and the precomputed identity with `pulid::load_embedding`.
+- [PuLID](../dgl-templates/pulid/pulid-flux1-schnell.dgl) loads the attention weights with
+  `pulid::load` and the precomputed `.npy` identity with `tensor::load`.
+  See [PuLID embedding preparation](models/pulid.md#prepare-the-identity-embedding)
+  for converting existing `.pulidembd` files.
   `pulid::apply(condition, pulid, embedding)` binds an identity to one
   predictor branch. Set its `strength` and optional `start_sigma` and
   `end_sigma` bounds.
-- [PhotoMaker](dgl/photo_maker/photomaker-v1-sdxl.dgl) precomputes reusable identity
+- [PhotoMaker](../dgl-templates/photo_maker/photomaker-v1-sdxl.dgl) precomputes reusable identity
   tokens with `photomaker::encode_images`. `photomaker::encode_prompt` returns the
   plain condition, the prompt with identity slots, and a slot mask.
   `photomaker::apply` fuses the identity into that condition.
   `switch_predictor` selects when to use it.
-  [PhotoMaker v2](dgl/photo_maker/photomaker-v2-sdxl.dgl) also passes the
+  [PhotoMaker v2](../dgl-templates/photo_maker/photomaker-v2-sdxl.dgl) also passes the
   float32 face embeddings from `tensor::load` to `photomaker::encode_images`.
 - [Inline prompt images](guides/prompt_images.md#dgl) use
   `<image:path>` in `encode_prompt`. DGL reads the file during execution.
   `image_bindings` can also supply tensors produced earlier in the graph.
 
-- [ADetailer](dgl/adetailer/adetailer-existing-image.dgl) filters detections, rasterizes
+- [ADetailer](../dgl-templates/adetailer/adetailer-existing-image.dgl) filters detections, rasterizes
   boxes and uses tensor pooling and blur to transform the masks. Use
   `tensor::maximum` in a `fold` to merge selected masks before planning regions.
   A separate `fold` composites each result before cropping the next one.
 
 ### Model-specific sampling
 
-- [SeFi](dgl/sefi_image/sefi-image-5b-rl.dgl) uses `sefi::make_sigmas` for the texture and semantic
+- [SeFi](../dgl-templates/sefi_image/sefi-image-5b-rl.dgl) uses `sefi::make_sigmas` for the texture and semantic
   schedules as F32 tensors and passes both explicitly to `sefi::sample`.
   The SeFi solver uses Euler and accepts repeated sigma values in either
   schedule. It shares mask, finish, cache and callback handling with `sample`.
   Slice out texture channels `[16, 144)` before converting them for the VAE.
-- [AnimateDiff](dgl/animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl) loads a motion module with
+- [AnimateDiff](../dgl-templates/animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl) loads a motion module with
   `animatediff::load` and attaches it to a compatible SD 1.5 UNet with
   `animatediff::apply`. The frame count comes from the batch axis of the UNet
-  latent. [Wan I2V](dgl/wan/wan2-1-i2v-14b.dgl),
-  [VACE](dgl/wan/wan2-1-vace-1-3b-video2video.dgl) and [S2V](dgl/wan/wan2-2-s2v-14b.dgl)
+  latent. [Wan I2V](../dgl-templates/wan/wan2-1-i2v-14b.dgl),
+  [VACE](../dgl-templates/wan/wan2-1-vace-1-3b-video2video.dgl) and [S2V](../dgl-templates/wan/wan2-2-s2v-14b.dgl)
   show the vision, control and driving-audio ports respectively.
-- [LTX](dgl/ltx2/ltx-2-3-dev-txt2video.dgl) and [MiniMax-H3](dgl/minimax_h3/minimax-h3-text-to-av.dgl)
+- [LTX](../dgl-templates/ltx2/ltx-2-3-dev-txt2video.dgl) and [MiniMax-H3](../dgl-templates/minimax_h3/minimax-h3-text-to-av.dgl)
   build video and audio latents separately. Their `pack_av` and `unpack_audio`
   functions pack unbatched latents for joint prediction and recover the audio.
   Zero-padding the audio tail fills whole video channels. For a packed AV mask, broadcast
@@ -1562,6 +1631,13 @@ Each block has a `kind` of `image`, `video`, `audio` or `video_audio`.
 `image` and `video` require a `video` index into `ref_latents`; `audio` requires
 an `audio` index into `ref_audios`; `video_audio` requires both. Indices are
 zero-based nonnegative integers, and list order determines reference order.
+Set a block's optional `frame_index` to anchor it to a zero-based output frame.
+Blocks without this field precede the output timeline. Keep `frame_index`
+below the aligned output frame count; it is not validated. The
+[frame-indexed guide program](../dgl-templates/minimax_h3/minimax-h3-reference-guides.dgl)
+combines an image reference with first and last frame guides and an audio guide.
+It slices the audio latent, 5 latents per 3 output frames, to the duration
+left after its anchor frame.
 If `ref_latents` is empty, video indices refer to the condition's `ref_images`.
 The explicit argument overrides the condition field, including an empty list.
 Malformed blocks or out-of-range indices fail when constructing the predictor,
@@ -1594,7 +1670,7 @@ use `latent_frames = tensor::shape(base)[2]` to follow the generated video.
 - Image hires resizes the first-pass latent and chooses a second-pass sigma
   tail with tensor indexing. Keep the last `floor(steps * strength)` steps
   and the terminal sigma.
-  [Video Hires](dgl/ltx2/ltx-2-3-spatial-upscale.dgl) loads a separate
+  [Video Hires](../dgl-templates/ltx2/ltx-2-3-spatial-upscale.dgl) loads a separate
   `load_latent_upscaler` resource, runs `upscale_latent`, then repacks
   the audio and samples a second time. LTX upscalers take and return VAE
   latents, with the scale inferred from the weights. MiniMax H3 upscalers
@@ -1606,13 +1682,13 @@ use `latent_frames = tensor::shape(base)[2]` to follow the generated video.
   separate pixel-resize, VAE encode, DiT sampling and VAE decode workflow;
   it is not a `load_latent_upscaler` backend. The former `upscale_video_latent`
   name is removed without an alias.
-- [RelayVSR](dgl/relay_vsr/relayvsr-x2-video-upscale.dgl) selects keyframes with tensor
+- [RelayVSR](../dgl-templates/relay_vsr/relayvsr-x2-video-upscale.dgl) selects keyframes with tensor
   functions and assembles a predictor condition with the checkpoint's
   `crossattn` embedding and the low-resolution `lq_frames` tensor. A single
   Euler step produces exportable keyframe latents. `relayvsr::decode` reads
   those latents, the I64 keyframe indices, and the original U8 frames to
   reconstruct the video. Use a matching 2x or 4x DiT and Flash VAE.
-- [SeedVR2](dgl/seedvr2/seedvr2-3b-video-upscale.dgl) loads its DiT and VAE with
+- [SeedVR2](../dgl-templates/seedvr2/seedvr2-3b-video-upscale.dgl) loads its DiT and VAE with
   `load_dit` and `load_vae`. The example resizes and pads each pixel window
   with tensor functions, encodes it with `vae_encode`, and explicitly
   assembles the predictor's `crossattn` embedding and `concat` condition.
@@ -1647,7 +1723,6 @@ argument order, defaults and result fields are unchanged:
 | `encode_photomaker_prompt` | `photomaker::encode_prompt` |
 | `apply_photomaker` | `photomaker::apply` |
 | `load_pulid` | `pulid::load` |
-| `load_pulid_embedding` | `pulid::load_embedding` |
 | `apply_pulid` | `pulid::apply` |
 | `load_animatediff` | `animatediff::load` |
 | `apply_animatediff` | `animatediff::apply` |
@@ -1707,26 +1782,31 @@ sd_dgl_ctx_free(ctx);
 Keep the context alive until all calls using it return. Free it with
 `sd_dgl_ctx_free` when its cached components are no longer needed.
 
-### Host tensor inputs
+### Host tensor, string and byte inputs
 
-Standalone scripts can read tensors with `tensor::load(path)` or embed them
-with `tensor::literal`. A C host can pass source with named tensor parameters
-directly to `sd_dgl_run`. Supply exactly one binding per parameter. Compilation
-always permits these parameters; a missing binding reports a missing input.
-Unknown or duplicate names and null tensors are also rejected.
-Bindings share the existing immutable tensor handles. The same source can be
-run with different bindings on subsequent calls; each call compiles it anew.
-Use `sd_dgl_check(source, true)` when only validation is needed.
+Pass named bindings to `sd_dgl_run` with one `sd_dgl_input_t` per parameter
+of `fn main(...)`. The input kind determines the parameter's DGL type at
+compile time. Each tensor binding retains its tensor handle. A string binding
+copies a NUL-terminated string. On Windows, pass file paths as UTF-8. On POSIX
+systems, string bindings can carry native path bytes, including paths that
+cannot be written as UTF-8 source literals. Byte bindings copy the buffers
+into DGL-owned storage, including embedded zero bytes.
+A null byte pointer is valid for an empty buffer. Use `sd_dgl_check` for
+standalone scripts or scripts with tensor parameters. Use `sd_dgl_check_inputs`
+to validate source against the names and kinds in an input array before running
+the script. This check needs no context and does not copy input values.
 
 ```c
-/* ctx is an existing DGL context and pixels is an immutable tensor. */
-const char* source = "fn main(pixels) { return { image = pixels, label = \"input\" } }";
+/* bytes and length describe an encoded image read by the host. */
+const char* source = "fn main(upload) { return image::decode(upload) }";
+sd_dgl_input_t input = {0};
+input.name = "upload";
+input.kind = SD_DGL_INPUT_BYTES;
+input.value.bytes.data = bytes;
+input.value.bytes.size = length;
 sd_dgl_result_t* result = NULL;
-const sd_dgl_tensor_input_t input = {"pixels", pixels};
-sd_status_t status = sd_dgl_run(ctx, source, &input, 1, &result);
-if (status == SD_STATUS_OK) {
-    const sd_dgl_value_t* root = sd_dgl_result_root(result);
-    const sd_tensor_t* image = sd_dgl_value_tensor(sd_dgl_value_field(root, "image"));
+if (sd_dgl_run(ctx, source, &input, 1, &result) == SD_STATUS_OK) {
+    const sd_tensor_t* image = sd_dgl_value_tensor(sd_dgl_result_root(result));
     sd_tensor_save(image, "pixels-copy.npy");
 }
 sd_dgl_result_free(result);
@@ -1735,8 +1815,9 @@ sd_dgl_result_free(result);
 ### Context execution settings
 
 Set these options with `sd_dgl_ctx_set` while the context is idle or use the
-corresponding `sd-cli` and `sd-server` flags. All models in the context use the
-same settings.
+corresponding `sd-cli` and `sd-server` flags. The settings apply throughout the
+context. A `linear_type` context setting overrides the loader's `linear_type`
+argument for each selected module.
 
 | Context key | CLI and server flag | Default |
 | --- | --- | --- |
@@ -1744,10 +1825,12 @@ same settings.
 | `auto_fit` | `--auto-fit on\|off` | On |
 | `batched_cfg` | `--batched-cfg on\|off` | On |
 | `embed_metadata` | `--disable-image-metadata` to turn off | On |
+| `log_execution_time` | C API only | On |
 | `enable_mmap` | `--mmap` | Off |
 | `eager_load` | `--eager-load` | Off |
 | `disable_prefetch` | `--disable-prefetch` | Off |
 | `disable_segmented_compute` | `--disable-segmented-compute` | Off |
+| `linear_type` | `--linear-type` with `auto\|i8\|raw` or module assignments such as `dit=i8` | `auto` (currently equivalent to `raw`) |
 
 The context accepts a thread count from 1 to 4096 and boolean strings such as
 `"on"` and `"off"`. Changing threading, placement or weight-loading options
@@ -1786,8 +1869,10 @@ the capacity changes.
 
 ### File access and memory budgets
 
-Install a file access callback with `sd_dgl_ctx_set_file_access_callback` before
-running scripts in a context. The callback receives a UTF-8 path and an access
+Install a file access callback with `sd_dgl_ctx_set_file_access_callback` on an
+idle context. The setter returns `sd_status_t`. A DGL context borrowed from
+`sd_ctx_get_dgl_ctx()` shares its file access policy with generation and model
+probing. The callback receives a UTF-8 path and an access
 type for input reads, model reads or writes. Returning false ends the run with a
 file access error. Keep its user data valid throughout the run. Model reads
 include checkpoints, referenced shards and external tokenizers. Without a
@@ -1824,14 +1909,16 @@ are released after use.
 
 `max_ram` caps allocated host weight buffers across the context, including
 pinned host buffers used by CUDA. Set it in GiB with `sd_dgl_ctx_set`.
-A value of `0` disables the explicit cap and keeps the system memory pressure
-check, which subtracts 1 GiB from the available RAM reported by the OS.
-On Windows, this also accounts for the remaining commit capacity, including
-CUDA weight staging, prefetch, and compute buffer allocations under WDDM. Device
-allocations reserve commit capacity without charging their size to physical RAM. Graph
-metadata allocations request space from the same memory manager and can reclaim
-idle weights before creating a scheduler. Temporary graph memory does not count
-against the host weight limit.
+A value of `0` disables the explicit cap. The memory manager uses the OS memory
+estimate with 1 GiB of headroom to choose weight placement, skip prefetch, and
+reclaim idle allocations. On Windows the estimate includes the current process's
+remaining commit and the pending commit for CUDA buffers under WDDM. If required
+weight or workspace buffers still exceed the estimate after reclamation, the
+manager warns and tries the allocation within any configured limit. Scheduler
+metadata still needs enough reported host memory because GGML can abort on
+allocation failure there. Graph measurement can fall back to smaller segments
+when segmentation is available. Temporary graph memory does not count against
+the host weight limit.
 For CPU execution, automatic placement checks weight storage against this cap
 and separately checks weights plus workspace against available system memory.
 Lowering the cap trims idle weights immediately. Before a new allocation,
@@ -1849,13 +1936,14 @@ mappings for in-place LoRA merges use allocated buffers.
 #### Automatic weight placement
 
 Set `backend` and `params_backend` on loaders in the script. The context's
-`auto_fit` setting chooses placement when `params_backend` is empty; it is
-enabled by default and cannot be overridden by individual loaders.
+`auto_fit` setting can move components to another GPU when `params_backend`
+is empty; it is enabled by default and cannot be overridden by individual
+loaders.
 Each run prepares one weight-placement plan for the graph, including models
 already cached in the context. Compilation tracks actual model use separately
 from metadata queries and model captures. For example, `latent_shape` does not
 need VAE weights, while a VAE preview observer keeps the decoder in the sampling
-working set when VAE/TAE preview callbacks are enabled. Unrelated scalar
+working set when the progress options enable VAE/TAE previews. Unrelated scalar
 operations do not change the model-use phases.
 
 If a loader omits `backend`, the run compares available GPU budgets before
@@ -1863,17 +1951,15 @@ constructing runners and uses the selected device consistently for default
 loaders. Explicit backend choices and split layouts remain unchanged.
 
 Before computation, the runtime constructs missing runner metadata without
-loading all weights, then combines registered parameter sizes, phase working
-sets, reclaimable cached buffers, device capacity and the context budgets.
-Automatic placement prioritizes diffusion models (`load_dit` / `load_unet`)
-over other components. It reserves their device storage first when the stage
-working set fits with other components offloaded. Larger models are considered
-first within each priority group.
-Explicit parameter backends and split layouts remain constraints. Automatic
-parameter storage can move between the compute device, CPU and disk on later
-runs without reconstructing a compatible model. Under pressure, weights with
-no remaining use or the farthest next use are reclaimed first. Idle weights
-remain cached when there is no pressure.
+loading all weights, then compares registered parameter sizes with device
+capacity and the context budgets. Parameters stay on their compute device and
+move to RAM, then disk, under pressure, as described in
+[weight residency](guides/backend.md#weight-residency). When the main GPU and
+RAM cannot hold all weights, components other than diffusion models
+(`load_dit` / `load_unet`) move to another GPU that holds all of their weights,
+lowest priority first. Explicit backends and split layouts remain constraints.
+Under pressure, weights with no remaining use or the farthest next use are
+reclaimed first. Idle weights remain cached when there is no pressure.
 
 GGML sizes compute workspaces from the actual graphs built during execution.
 The first plan reserves conservative workspace headroom; actual workspace
@@ -1884,24 +1970,24 @@ allocation checks.
 
 ### Progress, preview and cancellation
 
-Register callbacks on an idle context with `sd_dgl_ctx_set_progress_callback`
-and `sd_dgl_ctx_set_preview_callback`. They run synchronously on the executing
-thread and receive events for that context's current run. A null callback
-clears the registration. The sampling pass counter starts at one on each
-run. Progress can report model loading in tensors, sampling in steps, video
-upscaling in frames, or a stage with no known total.
-Without a progress callback, the DGL execution layer displays sampling and
-weight-loading progress bars. Set `sd_dgl_ctx_set(ctx, "console_progress", "on")`
-on an idle context to display those bars alongside a progress callback.
+Register a callback on an idle context with `sd_dgl_ctx_set_progress_callback`.
+It uses the same event and options as the [generation C API](guides/c_api.md#progress-and-previews).
+It runs synchronously on the executing thread. A null callback clears the
+registration. Progress can report model loading in tensors, sampling in steps,
+tiling in tiles, video upscaling in frames, or a stage with no known total.
+Without a callback, DGL displays its built-in progress bars.
+Set `sd_progress_options_t.console_progress` to display the bars alongside a callback.
 
 The default observer handles previews. Preview mode `proj` uses latent projection. Modes `tae` and `vae`
 use the decoder supplied to `preview(decoder=...)`, falling back to projection. A positive interval
 previews each matching completed logical step. Intermediate model evaluations,
 such as Heun's first evaluation, do not produce duplicate previews or progress
 events. Zero previews the final step of the first sampling pass.
-A negative interval selects the step at its absolute value. The callback
-receives the pass number, total steps and borrowed frame tensors. Use
-`sd_tensor_retain` if a frame must outlive the callback.
+A negative interval selects the step at its absolute value. Each completed
+step emits one sampling event. Its `sd_sampling_progress_t` payload contains
+the pass number and any selected denoised and noisy frame tensors. Passes
+start at one on each run. Use `sd_tensor_retain` if a frame must outlive
+the callback.
 
 `sd_dgl_ctx_cancel` can be called from a callback or another thread. An
 idle context accepts the call without queuing a cancellation. The current

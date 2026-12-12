@@ -36,24 +36,24 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/qwen_image_2.1/qwen-image-2-1-txt2img.dgl) | Generate an image from a prompt. |
-| [Image editing](../dgl/qwen_image_2.1/qwen-image-2-1-edit.dgl) | Edit a reference image; inputs are aligned automatically. |
+| [Text to image](../../dgl-templates/qwen_image_2.1/qwen-image-2-1-txt2img.dgl) | Generate an image from a prompt. |
+| [Image editing](../../dgl-templates/qwen_image_2.1/qwen-image-2-1-edit.dgl) | Edit a reference image; inputs are aligned automatically. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\qwen_image_2.1\qwen-image-2-1-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\qwen_image_2.1\qwen-image-2-1-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/qwen_image_2.1/qwen-image-2-1-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/qwen_image_2.1/qwen-image-2-1-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -61,7 +61,7 @@ to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
 
-The [editing script](../dgl/qwen_image_2.1/qwen-image-2-1-edit.dgl) loads the reference
+The [editing script](../../dgl-templates/qwen_image_2.1/qwen-image-2-1-edit.dgl) loads the reference
 at its original size. `vae_encode` and `encode_prompt` each align their input
 to multiples of 32, as required by the mapping between vision image slots and
 reference latent tokens. The VAE still compresses by a factor of 16.

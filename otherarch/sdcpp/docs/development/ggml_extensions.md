@@ -109,15 +109,13 @@ and backend `graph_plan_*` interfaces do not dispatch these extensions.
 
 ## Backend services
 
-Packed ComfyUI INT4 linear layers use `sd.linear_w4_convrot.v1`, built by
-`ggml_ext_mul_mat_w4_convrot`. The operator consumes byte-packed I8 weights and the
-explicit output of `sd.quantize_i8_convrot.v1`; F32 callers get a quantization
-node during graph construction. Logical output dimensions are stored in the
-operator attributes, so backend copies of the packed activation do not need to
-retain the producer's op marker. W4A4 uses row scales; W4A8 additionally exposes
-the codebook, channel scales, and FP8 relative scales as tensor dependencies.
-CPU, CUDA/HIP/MUSA, and Vulkan register kernels through the same extension API
-as INT8. No ggml submodule changes are required.
+ComfyUI W4A4 linear layers use `sd.linear_w4_convrot.v1`. W4A8 uses the same
+`sd.linear_i8.v1` node as W8A8 with packed weights, a codebook, and FP8 relative
+scales. The backend decodes that projection's weights into scheduler workspace
+before running the shared INT8 GEMM with its channel scales. Both formats consume the explicit output of
+`sd.quantize_i8_convrot.v1`. Logical output dimensions are stored in the linear
+operator attributes so backend copies of the packed activation can be used
+directly.
 
 Services are discovered through `ggml_backend_reg_get_proc_address`:
 
@@ -286,7 +284,7 @@ backend paths have been removed. CPU, CUDA/HIP/MUSA, and Vulkan register kernels
 and fusion rules through the extension interfaces.
 
 For already quantized activations, `ggml_ext_mul_mat_i8_tensorwise` accepts ordinary
-I8 weight and activation tensors. Its optional final `input_scale` parameter is a
+I8 weight and activation tensors. Its optional `input_scale` parameter is a
 separate F32 tensor with one value per activation row. Weight scales have one
 value per output channel; weight scales and bias can be null. Existing calls
 omit `input_scale` and retain their original argument order. It computes `float(int32_dot(W, X)) * X_scale * W_scale + bias`, in that
@@ -394,6 +392,25 @@ or input addresses are safe for the pointwise kernel; partial overlap, broadcast
 gate overlap, and FP16 copy overlap use scheduler workspace. These registrations
 require no CUTLASS, compile for CUDA/HIP/MUSA, and support reusable CUDA Graph
 replay. Their former native fusion implementations have been removed from ggml.
+
+`src/core/cuda/lora.cu` registers CUDA fusion for the scale and residual add of
+a linear LoRA in `forward` mode. On SM 80 or newer, supported up projections can
+also fuse the matrix multiplication, omitting both full-width intermediates.
+With default precision, FP16 weights keep the native up projection. BF16
+weights use WMMA through rank 128 or a CUTLASS epilogue for larger ranks
+through 256. Both paths round the scale and add separately in FP32.
+
+For explicit `GGML_PREC_F32` accumulation, cuBLASLt reads the FP32 down
+projection and residual, and writes the result directly to the ADD output.
+It follows the backend cuBLAS handle's TF32 math mode. FP16 and BF16 up
+weights are expanded to FP32 in scheduler workspace. FP32 weights are used
+directly. The GEMM epilogue can round scaling and addition together. This
+path requires a single matrix with at least 512 rows and total scratch
+smaller than the up projection, including 4 MiB of cuBLASLt workspace.
+If cuBLASLt reports an unsupported operation, SGEMM accumulates into the
+output after copying the residual there when needed.
+Unsupported layouts or an explicit `GGML_CUDA_CUBLAS_COMPUTE_TYPE` keep the
+native GEMM. `GGML_CUDA_DISABLE_FUSION` disables both LoRA fusions.
 
 CUDA kernels can opt into device replay with `ggml_ext_register_kernel_ex` and
 `GGML_EXT_KERNEL_CAPTURE_SAFE`. The original registration function retains its
@@ -509,38 +526,73 @@ weight scales; unsupported custom nodes fall back to CPU.
 ## SageAttention
 
 The `ggml_ext_sage_attn` entry point is declared and implemented in sd.cpp's
-graph construction helpers. It constructs `sd.sage_attn.v1` with explicit Q/K/V inputs
-and scale/mode attributes. ggml has no Sage-specific opcode, allocation rule, or
+graph construction helpers. It constructs `sd.sage_attn.v3` with explicit Q/K/V
+inputs, scale/mode/V-scale attributes, and, in INT8 mode only, an optional
+additive F16 mask. ggml has no Sage-specific opcode, allocation rule, or
 backend dispatch branch.
 
-`src/core/cuda/sage_attention.cu` and its `sageattention/` device headers own the
-CUDA implementation. Quantization and temporary attention output use scheduler
+Q/K/V are F32 or F16 `[head_dim, tokens, heads, batch]` views with contiguous
+rows and arbitrary higher strides, so the model's token-major projections are
+passed without permute, cast, or copy. Head-dimension padding, the V scale, and
+the output crop happen inside the kernels; the output is F32
+`[head_dim, heads, tokens, batch]`. A mask comes with a block classification
+from `sd.sage_mask_class.v1`, which marks each 64-key block of each row group
+as skipped, unmasked, or partially masked. The F16 mask and its classification
+are cached per graph, so layers that share a mask classify it once.
+
+`src/core/cuda/sage_attention.cu` adapts the ggml node to the ggml-independent
+launchers in `src/core/cuda/sage_kernels.cuh`; the `sageattention/` device headers
+hold the attention kernels, including the INT8 P·V kernel in `attn_int8.cuh`. Quantization and temporary attention output use scheduler
 workspace, rather than an oversized output tensor. The implementation obtains
 the backend stream through the public GPU service and converts the final FP16
 output with a local CUDA kernel. It retains the SM80 compatibility path and the
-SageAttention2/2++ toolkit and architecture requirements. Capability checks use
+SageAttention2/2++ toolkit and architecture requirements; the INT8 mode needs
+SM75. Capability checks use
 the application's compiled CUDA target as well as the physical device.
 
 CPU, HIP, MUSA, and Vulkan do not implement this NVIDIA-specific kernel. Existing
-model-level capability checks retain flash/default attention for unsupported
+model-level capability checks use flash attention for unsupported
 layers; a custom Sage node itself does not silently change algorithms.
 
 ## Sol-Attn
 
 The `ggml_ext_sol_attn` entry point lives in the common sd.cpp graph construction
-files and constructs `sd.sol_attn.v1`. It accepts contiguous F32 Q/K/V tensors
-with shape `[128, tokens, heads, batch]`, a positive finite scale, and finite tau.
-The output remains F32 `[128, heads, tokens, batch]`. No current sd.cpp model or
-CLI path calls this entry point; the migration preserves its low-level behavior.
+files and constructs `sd.sol_attn.v1`. It accepts F32 Q/K/V tensors of identical
+shape `[128, tokens, heads, batch]` with contiguous rows and strided higher
+dimensions, a positive finite scale, and finite tau. The F32 output is
+`[128, heads, tokens, batch]`. The shared attention builder passes Q/K/V as
+views and falls back to flash attention when the layer or backend is unsupported.
+MiniMax H3 sets the exact key prefix to the start of the target video tokens.
+A key block intersecting this prefix always uses exact attention, including a
+partial block.
 
-`src/core/cuda/sol_attention.cu` owns packing, block summaries, threshold
-selection, and the BF16 tensor-core kernel. Temporary storage is separate
-scheduler workspace, so the output allocation contains only the output tensor.
-The kernel uses the public backend stream service and direct CUDA/PTX operations.
+`src/core/cuda/sol_attention.cu` computes the block summaries, threshold, and
+routing mask. Unselected blocks contribute BF16 summaries. Selected blocks use
+the shared INT8 attention preprocessing and CUDA kernel for token-level QK and
+PV. The INT8 kernel merges both branches by their softmax normalization weights.
+The kernels use the public backend stream service and scheduler workspace.
 Registration requires CUDA 12 or newer, an SM80-or-newer device, and an application
 kernel compiled for SM80 or newer. CPU, HIP, MUSA, and Vulkan do not advertise
 support. ggml no longer contains a Sol-Attn opcode, constructor, allocation rule,
 or backend kernel.
+
+## Spark-Attn
+
+`sd.spark_attn.v1` uses the same F32 views and output layout as Sol-Attn.
+The H3 transformer passes the target-video offset as the exact KV prefix.
+Blocks touching this prefix retain their order and use token-level attention.
+Wan and LTX-2 video self-attention pass zero because their text conditioning
+uses separate cross-attention. The default prefix of `-1` disables Spark-Attn
+even if the query and key lengths happen to match.
+
+The CUDA extension builds a per-head permutation from sampled Q projections of
+K and sorts balanced partitions into 64-token blocks. Quantization reads the
+input through that permutation and the output stores directly to its original
+rows. Top-K routing and weighted KV summaries feed the shared Sol/Sage kernels.
+The compressed branch uses a per-block log-mass bias and shares the routed
+INT8 branch's log-normalizer convention. Scheduler workspace holds the
+permutation, routing, and sort scratch. The kernel regenerates them from the
+current inputs for every execution, including CUDA Graph replay.
 
 ## Public graph access
 

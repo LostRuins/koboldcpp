@@ -1,4 +1,4 @@
-#include "conditioning/conditioner.hpp"
+#include "conditioning/llm_conditioner.h"
 #include "model/diffusion/flux.hpp"
 #include "model/integrations/flux.hpp"
 #include "model_build_context.h"
@@ -11,13 +11,12 @@ static bool build_flux2(const sd::model_builders::Context& ctx, const TokenizerC
     const auto& weight_manager     = ctx.weight_manager;
     bool is_chroma                 = false;
     if (ctx.build_conditioner) {
-        result.conditioner = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
-                                                           tensor_storage_map,
-                                                           version,
-                                                           "",
-                                                           false,
-                                                           weight_manager,
-                                                           tokenizers);
+        result.conditioner = sd::make_llm_conditioner(ctx.backends.runtime_backend(SDBackendModule::TE),
+                                                      tensor_storage_map,
+                                                      version,
+                                                      false,
+                                                      weight_manager,
+                                                      tokenizers);
     }
     if (ctx.build_diffusion) {
         result.diffusion = std::make_shared<Flux::FluxRunner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),

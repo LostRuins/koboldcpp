@@ -140,7 +140,7 @@ namespace Fibo2 {
                 h = ggml_cont(c, ggml_permute(c, h, 0, 2, 1, 3));
                 return ggml_reshape_3d(c, h, head_dim, h->ne[1], heads * h->ne[3]);
             };
-            auto y = ggml_ext_attention_ext(ctx, prepare(q), prepare(k), v, heads, nullptr, true, ctx->flash_attn_enabled);
+            auto y = ggml_ext_attention_ext(ctx, prepare(q), prepare(k), v, heads, nullptr, true, ctx->attn_type);
             return std::dynamic_pointer_cast<Linear>(blocks["to_out.0"])->forward(ctx, y);
         }
     };

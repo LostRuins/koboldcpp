@@ -1,6 +1,6 @@
 #include "dgl/models/control.h"
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
 #include "dgl/models/component_builders.h"
 #include "dgl/models/component_sources.h"
 #include "dgl/models/dit.h"

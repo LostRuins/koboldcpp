@@ -73,8 +73,8 @@ enum prediction_t {
 
 enum lora_apply_mode_t {
     LORA_APPLY_AUTO,
-    LORA_APPLY_IMMEDIATELY,
-    LORA_APPLY_AT_RUNTIME,
+    LORA_APPLY_MERGE,
+    LORA_APPLY_FORWARD,
     LORA_APPLY_MODE_COUNT,
 };
 

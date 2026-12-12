@@ -31,23 +31,23 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/qwen_image/qwen-image-txt2img.dgl) | Qwen Image generation. |
+| [Text to image](../../dgl-templates/qwen_image/qwen-image-txt2img.dgl) | Qwen Image generation. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\qwen_image\qwen-image-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\qwen_image\qwen-image-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/qwen_image/qwen-image-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/qwen_image/qwen-image-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

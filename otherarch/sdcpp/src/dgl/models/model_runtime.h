@@ -11,6 +11,7 @@
 #include "model_build_context.h"
 
 struct GGMLRunner;
+enum class SDAttentionType;
 enum class BackendProbeOperation;
 
 namespace sd::dgl::models {
@@ -24,9 +25,9 @@ namespace sd::dgl::models {
         std::string backend_spec_;
         std::string params_backend_spec_;
         std::string split_mode_;
-        bool ready_                  = false;
-        bool apply_lora_immediately_ = false;
-        uint64_t catalog_revision_   = 0;
+        bool ready_                = false;
+        bool merge_lora_weights_   = false;
+        uint64_t catalog_revision_ = 0;
 
         bool rebuild();
         void configure_weight_loading();
@@ -57,7 +58,7 @@ namespace sd::dgl::models {
         bool set_params_placement(const std::string& name);
 
         sd::model_builders::Context model_build_context();
-        bool flash_attention_for();
+        SDAttentionType attention_type_for();
         bool conv_direct_for(bool conv3d);
         void configure_runner(GGMLRunner& runner, bool conv_direct = false);
         bool ensure_backend_pair();

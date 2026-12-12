@@ -7,7 +7,7 @@
 #include <iterator>
 #include <limits>
 
-#include "core/ggml_graph_cut.h"
+#include "core/max_vram.h"
 #include "core/probe/backend_probe.h"
 #include "core/util.h"
 #include "dgl/model_value.h"
@@ -24,7 +24,6 @@ namespace sd::dgl {
         model_execution_.backend_probes       = std::make_shared<BackendProbeCache>();
         model_execution_.family_probes        = std::make_shared<models::FamilyProbeCache>();
         model_execution_.defer_initialization = true;
-        models->set_retain_weights(true);
         models->set_idle_resource_eviction([this] { return evict_idle_resource(); });
     }
 
@@ -124,6 +123,15 @@ namespace sd::dgl {
             if (!parse_strict_bool(value, enabled))
                 throw std::runtime_error("embed_metadata expects a boolean");
             embed_metadata = enabled;
+        } else if (key == "log_execution_time") {
+            if (!parse_strict_bool(value, log_execution_time))
+                throw std::runtime_error("log_execution_time expects a boolean");
+        } else if (key == "linear_type") {
+            SDBackendAssignment assignment;
+            std::string error;
+            if (!sd_parse_linear_type_assignment(value, &assignment, &error))
+                throw Error(SD_STATUS_INVALID_ARGUMENT, error);
+            linear_type_ = std::move(assignment);
         } else if (key == "auto_fit") {
             if (!parse_strict_bool(value, auto_fit_))
                 throw std::runtime_error("auto_fit expects a boolean");
@@ -132,11 +140,8 @@ namespace sd::dgl {
             if (!parse_strict_bool(value, enabled))
                 throw std::runtime_error("batched_cfg expects a boolean");
             batched_cfg = enabled;
-        } else if (key == "console_progress") {
-            if (!parse_strict_bool(value, callbacks.console_progress))
-                throw std::runtime_error("console_progress expects a boolean");
         } else if (key == "max_vram") {
-            ggml_graph_cut::MaxVramAssignment limit;
+            MaxVramAssignment limit;
             std::string error;
             if (!limit.parse(value, &error) || !limit.canonicalize_backend_keys(&error))
                 throw std::runtime_error(error);
@@ -202,9 +207,14 @@ namespace sd::dgl {
         const auto& [name, operation] = registration;
         const auto kind               = operation.output.type.kind;
         nlohmann::json key            = {{"operation", name}};
-        auto prepared                 = operation.prepare(args);
-        key["params"]                 = std::move(prepared.key);
-        auto revision                 = std::move(prepared.revision);
+        if (operation.backend_module) {
+            const auto mode = linear_type_.get(*operation.backend_module);
+            if (!mode.empty())
+                args.insert_or_assign("linear_type", Value::literal(mode));
+        }
+        auto prepared = operation.prepare(args);
+        key["params"] = std::move(prepared.key);
+        auto revision = std::move(prepared.revision);
         ResourceKey identity{key.dump(), {}};
         auto argument_revision = revision.dump();
         const auto last_use    = ++resource_epoch;

@@ -8,16 +8,22 @@
 #include "core/ggml_runner.h"
 #include "core/util.h"
 
-ggml_tensor* build_lora_int8_merge(ggml_context* ctx, ggml_tensor* weight, const LoraInt8Weight& layout, ggml_tensor* diff) {
+ggml_tensor* build_lora_int8_merge(ggml_context* ctx, ggml_tensor* weight, const LoraInt8Weight& layout, ggml_tensor* diff, const std::string& weight_name, uint32_t adapter_index) {
 #ifndef SD_USE_UPSTREAM_GGML
-    ggml_tensor* inputs[] = {weight, layout.scale, diff};
-    const int32_t group   = layout.convrot_group;
-    return ggml_ext_op_create(ctx, sd_ggml_i8_lora_merge_op(), inputs, 3, &group);
+    // A merge can be retried in smaller batches or on another device.
+    uint32_t seed = 2166136261u ^ adapter_index;
+    for (unsigned char c : weight_name)
+        seed = (seed ^ c) * 16777619u;
+    const SDI8LoRAMergeAttributes attr = {layout.convrot_group, seed};
+    ggml_tensor* inputs[]              = {weight, layout.scale, diff};
+    return ggml_ext_op_create(ctx, sd_ggml_i8_lora_merge_op(), inputs, 3, &attr);
 #else
     GGML_UNUSED(ctx);
     GGML_UNUSED(weight);
     GGML_UNUSED(layout);
     GGML_UNUSED(diff);
+    GGML_UNUSED(weight_name);
+    GGML_UNUSED(adapter_index);
     return nullptr;
 #endif
 }
@@ -196,7 +202,7 @@ ggml_tensor* ggml_ext_merge_lora(GGMLRunnerContext* runner_ctx,
 }
 
 ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
-                                   ggml_tensor* h,    // Input: [q, batch] or [W, H, q, batch]
+                                   ggml_tensor* h,    // Input: [q, ...] or [W, H, q, batch]
                                    ggml_tensor* w1,   // Outer C (Full rank)
                                    ggml_tensor* w1a,  // Outer A (Low rank part 1)
                                    ggml_tensor* w1b,  // Outer B (Low rank part 2)
@@ -224,9 +230,9 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
     ggml_tensor* hb;
 
     if (!is_conv) {
-        int batch          = (int)h->ne[1];
-        int merge_batch_uq = batch;
-        int merge_batch_vp = batch;
+        int64_t batch          = ggml_nrows(h);
+        int64_t merge_batch_uq = batch;
+        int64_t merge_batch_vp = batch;
 
         if (sd_backend_is(backend, "Vulkan")) {
             if (batch > 1) {
@@ -251,6 +257,9 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
             }
         }
 
+        if (!ggml_is_contiguous(h)) {
+            h = ggml_cont(ctx, h);
+        }
         ggml_tensor* h_split = ggml_reshape_3d(ctx, h, vq, uq * merge_batch_uq, batch / merge_batch_uq);
         if (w2 != nullptr) {
             hb = ggml_mul_mat(ctx, w2, h_split);
@@ -276,7 +285,7 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
         }
 
         ggml_tensor* hc  = ggml_transpose(ctx, hc_t);
-        ggml_tensor* out = ggml_reshape_2d(ctx, ggml_cont(ctx, hc), up * vp, batch);
+        ggml_tensor* out = ggml_reshape_4d(ctx, ggml_cont(ctx, hc), up * vp, h->ne[1], h->ne[2], h->ne[3]);
         return ggml_ext_scale(runner_ctx, out, scale);
     } else {
         int batch = (int)h->ne[3];
