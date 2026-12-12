@@ -2535,6 +2535,17 @@ static sd_ctx_t* create_sd_context(const LoadParams& lp, const std::set<std::str
         printf("KCPP SD: sd_ctx_create failed (status %d)%s%s\n",
             (int)status, (error ? ": " : ""), (error ? error : ""));
         ctx = nullptr;
+    } else {
+        // capabily query to validate the model
+        if (sd_ctx_supports_image_generation(ctx)) {
+            printf("\nKCPP SD: image model identified as \"%s\"\n", sd_get_model_version_name(ctx));
+        } else if (sd_ctx_supports_video_generation(ctx)) {
+            printf("\nKCPP SD: video model identified as \"%s\"\n", sd_get_model_version_name(ctx));
+        } else {
+            printf("\nKCPP SD: failed to query model capabilities\n");
+            sd_ctx_free(ctx);
+            ctx = nullptr;
+        }
     }
     sd_opt_free(opt); // the context retains its own configuration
     return ctx;
