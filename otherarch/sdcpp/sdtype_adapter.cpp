@@ -3521,16 +3521,20 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         }
     }
 
-    gp.shifted_timestep = sd_field_value_or(gp.shifted_timestep, 0);
-    if (gp.shifted_timestep < 0 || gp.shifted_timestep > 1000) {
-        // avoid degenerate cases
-        debugprintf("invalid shifted_timestep=%d: it should be between 1 and 1000", gp.shifted_timestep);
-        gp.shifted_timestep = 0;
-    } else if (gp.shifted_timestep != 0 && !info.is_sdxl) {
-        debugprintf("shifted_timestep is only supported on SDXL; disabling");
-        gp.shifted_timestep = 0;
+    if (sd_field_is_set(gp.shifted_timestep)) {
+        if (gp.shifted_timestep < 0 || gp.shifted_timestep > 1000) {
+            // avoid degenerate cases
+            debugprintf("invalid shifted_timestep=%d: it should be between 1 and 1000", gp.shifted_timestep);
+            sd_field_reset(gp.shifted_timestep);
+        } else if (!info.is_sdxl) {
+            debugprintf("shifted_timestep is only supported on SDXL; disabling");
+            sd_field_reset(gp.shifted_timestep);
+        } else if (gp.shifted_timestep == 0) {
+            // skip on non-DGL path
+            sd_field_reset(gp.shifted_timestep);
+        }
     }
-    gp.dgl_mode = gp.shifted_timestep > 0 ? DGL_SHIFTED_TIMESTEP : DGL_DISABLED;
+    gp.dgl_mode = sd_field_is_set(gp.shifted_timestep) ? DGL_SHIFTED_TIMESTEP : DGL_DISABLED;
     if (gp.dgl_mode == DGL_SHIFTED_TIMESTEP) {
         if (sample_method == sample_method_t::SAMPLE_METHOD_COUNT) {
             sample_method = EULER_A_SAMPLE_METHOD;
