@@ -1086,8 +1086,9 @@ namespace Rope {
                                              ggml_tensor* v,
                                              ggml_tensor* pe,
                                              ggml_tensor* mask,
-                                             float kv_scale        = 1.0f,
-                                             bool rope_interleaved = true) {
+                                             float kv_scale              = 1.0f,
+                                             bool rope_interleaved       = true,
+                                             int64_t sparse_exact_prefix = -1) {
         // q,k,v: [N, L, n_head, d_head]
         // pe: [L, d_head/2, 2, 2]
         // return: [N, L, n_head*d_head]
@@ -1096,8 +1097,7 @@ namespace Rope {
         q = apply_rope(ctx, q, pe, rope_interleaved);  // [N*n_head, L, d_head]
         k = apply_rope(ctx, k, pe, rope_interleaved);  // [N*n_head, L, d_head]
 
-        auto x = ggml_ext_attention_ext(ctx, q, k, v, n_head, mask, true, ctx->attn_type, kv_scale);  // [N, L, n_head*d_head]
-        return x;
+        return ggml_ext_attention_ext(ctx, q, k, v, n_head, mask, true, ctx->attn_type, kv_scale, nullptr, sparse_exact_prefix);
     }
 };  // namespace Rope
 
