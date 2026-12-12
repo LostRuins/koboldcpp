@@ -2011,9 +2011,10 @@ void sample_tail_free(llama_token_data_array * cur_p, float z, size_t min_keep) 
     for (size_t i = 0; i < second_derivatives.size(); ++i) {
         cum_sum += second_derivatives[i];
 
-        // Check if the running sum is greater than z or if we have kept at least min_keep tokens
-        if (cum_sum > z && i >= min_keep) {
-            last_idx = i;
+        // second_derivatives[i] belongs to token i + 1, so the token at the cutoff is kept (matches the
+        // reference implementation, which centres the distribution around the cutoff)
+        if (cum_sum > z && i + 1 >= min_keep) {
+            last_idx = i + 1;
             break;
         }
     }
