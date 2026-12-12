@@ -102,8 +102,9 @@ The packed runtime activation tensor contains the I8 activation rows and their f
 - CUDA, HIP, and MUSA share a tiled INT8 dot-product fallback. It handles devices without INT8 BLAS, projections whose output width is not divisible by four, and INT8 GEMMs that cuBLAS or hipBLAS explicitly reports as unsupported. It uses packed byte-dot instructions where available.
 - Vulkan supports unrotated rowwise, H64, and H256 activation quantization and packed-activation INT8 matrix multiplication with input widths divisible by 64. It requires integer dot product support and uses cooperative matrices when available. Unsupported configurations use the scheduler's CPU fallback.
 
-`--lora-apply-mode auto` selects `merge` for INT8 tensorwise models
-on the compute backend without row splitting. Use `--lora-apply-mode forward`
+`--lora-apply-mode auto` selects `merge` for INT8 tensorwise models on the
+compute backend or in CPU RAM (`--offload-to-cpu`) when row splitting is
+inactive. Use `--lora-apply-mode forward`
 to compute each adapter's correction from the original activation and add it to
 the INT8 linear output.
 

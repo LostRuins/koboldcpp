@@ -110,6 +110,8 @@ namespace sd::weights {
         void release_all();
         void check_residency() const { store_.check_residency(); }
 
+        // Snapshot only. The caller still needs prepare() to acquire leases.
+        bool weights_ready(const std::vector<ggml_tensor*>& tensors) const;
         // Loads, stages and merges the weights; on success the caller holds their leases.
         AllocStatus prepare(const std::vector<ggml_tensor*>& tensors);
         void release(const std::vector<ggml_tensor*>& tensors);
@@ -188,10 +190,10 @@ namespace sd::weights {
         // Merges the pending LoRA versions of a request's weights; reports whether device memory stopped it, and why.
         using MergeFn = std::function<bool(const std::vector<TensorState*>&, bool& capacity_failure, std::string& capacity_error)>;
 
-        PrefetchPlan plan_prefetch(const std::vector<ggml_tensor*>& tensors) const override;
+        PrefetchPlan plan_prefetch(const std::vector<ggml_tensor*>& tensors, bool files_only) const override;
         PrefetchPublication file_publication(const TensorState& state) const;
         bool admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states) override;
-        bool admit_device(const DeviceAdmission& device, PrefetchReclaim reclaim) override;
+        bool admit_device(const DeviceAdmission& device) override;
         bool still_current(const TensorState& state, const PrefetchExpectation& expected) const override;
         void protect_prefetched_states(std::unordered_set<TensorState*>& states) const;
 

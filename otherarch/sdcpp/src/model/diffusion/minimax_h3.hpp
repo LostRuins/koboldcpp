@@ -495,7 +495,8 @@ namespace MiniMaxH3 {
                 k = attention_layout(ctx->ggml_ctx, k);
             }
             const int64_t group_heads = v->ne[1];
-            const auto attn_type      = ctx->attn_type == SDAttentionType::SOL && exact_prefix < 0 ? SDAttentionType::FLASH : ctx->attn_type;
+            const bool sparse         = ctx->attn_type == SDAttentionType::SOL || ctx->attn_type == SDAttentionType::SPARK;
+            const auto attn_type      = sparse && exact_prefix < 0 ? SDAttentionType::FLASH : ctx->attn_type;
             auto out                  = ggml_ext_attention_ext(ctx,
                                                                q,
                                                                k,
@@ -506,7 +507,7 @@ namespace MiniMaxH3 {
                                                                attn_type,
                                                                1.f / 128.f,
                                                                nullptr,
-                                                               std::max<int64_t>(0, exact_prefix));
+                                                               exact_prefix);
             return out;
         }
 
@@ -1625,7 +1626,8 @@ namespace MiniMaxH3 {
                 return restore_trailing_singleton_dims(GGMLRunner::compute([&] { return get_graph(0); }, n_threads, false),
                                                        params.x->dim());
             };
-            if (!can_segment_graph() || (attn_type != SDAttentionType::FLASH && attn_type != SDAttentionType::SOL)) {
+            if (!can_segment_graph() || (attn_type != SDAttentionType::FLASH && attn_type != SDAttentionType::SOL &&
+                                         attn_type != SDAttentionType::SPARK)) {
                 return whole_graph();
             }
 
