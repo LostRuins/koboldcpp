@@ -29,9 +29,10 @@ namespace sd::dgl::models {
     lora_apply_mode_t resolve_lora_mode(lora_apply_mode_t mode, const ModelLoader& loader, SDBackendManager& backends, SDBackendModule module, bool row_split) {
         if (mode != LORA_APPLY_AUTO)
             return mode;
-        // Offloading can signal limited compute memory, so avoid merged copies in auto mode.
-        if (row_split || backends.params_backend_is_disk(module) ||
-            backends.params_backend(module) != backends.runtime_backend(module))
+        if (row_split || backends.params_backend_is_disk(module))
+            return LORA_APPLY_FORWARD;
+        const auto params = backends.params_backend(module);
+        if (params != backends.runtime_backend(module) && !sd_backend_is_cpu(params))
             return LORA_APPLY_FORWARD;
 
         const auto& tensors = loader.get_tensor_storage_map();
@@ -66,7 +67,7 @@ namespace sd::dgl::models {
 
     void LoraExecution::end() {
         for (const auto& model : models_) {
-            if (adapter_ && (!model->applied_lora_tensors.empty() || !model->skipped_incompatible_lora_tensors.empty())) {
+            if (!model->applied_lora_tensors.empty() || !model->skipped_incompatible_lora_tensors.empty()) {
                 model->stat(true, sd_backend_module_name(module_));
                 model->applied_lora_tensors.clear();
                 model->skipped_incompatible_lora_tensors.clear();

@@ -48,112 +48,87 @@ namespace sd::weights {
     }
 
     void WeightPrefetcher::schedule(uintptr_t session, size_t current,
-                                const std::vector<std::vector<ggml_tensor*>>& segments,
-                                const DeviceMemoryRequest& memory,
-                                const std::vector<size_t>& segment_workspace_bytes,
-                                size_t workspace_bytes) {
+                                    const std::vector<std::vector<ggml_tensor*>>& segments,
+                                    const DeviceMemoryRequest& memory) {
         if (current + 1 >= segments.size())
             return;
         current_[session] = current;
 
-        const auto nearest = std::find_if(segments.begin() + current + 1, segments.end(),
-                                          [](const auto& params) { return !params.empty(); });
-        if (nearest == segments.end())
-            return;
-        const auto nearest_index = static_cast<size_t>(nearest - segments.begin());
-        const auto existing = jobs_.find({session, nearest_index});
-        if (existing != jobs_.end() && existing->second->promote_host(store_, policy_) && existing->second->empty())
-            jobs_.erase(existing);
         std::unordered_set<ggml_tensor*> seen(segments[current].begin(), segments[current].end());
-        bool allow_uploads = true;
-        size_t peak_workspace = workspace_bytes;
+        bool next = true;
         for (size_t segment = current + 1; segment < segments.size(); ++segment) {
-            if (!segment_workspace_bytes.empty())
-                peak_workspace = std::max(peak_workspace, segment_workspace_bytes[segment]);
+            if (segments[segment].empty())
+                continue;
             std::vector<ggml_tensor*> tensors;
             for (auto* tensor : segments[segment]) {
                 if (seen.insert(tensor).second)
                     tensors.push_back(tensor);
             }
-            const Segment key{session, segment};
-            if (!tensors.empty() && jobs_.count(key) == 0 &&
-                schedule_segment(key, memory, tensors, nearest_index, segments, allow_uploads,
-                                 peak_workspace - workspace_bytes) == Admission::DeviceFull)
-                allow_uploads = false;
+            if (!tensors.empty())
+                schedule_segment({session, segment}, memory, tensors, segments, next);
+            // Even a fully resident segment provides a compute window for the following upload.
+            next = false;
         }
     }
 
-    WeightPrefetcher::Admission WeightPrefetcher::schedule_segment(
+    void WeightPrefetcher::schedule_segment(
         Segment key, const DeviceMemoryRequest& memory, const std::vector<ggml_tensor*>& tensors,
-        size_t nearest, const std::vector<std::vector<ggml_tensor*>>& segments,
-        bool allow_uploads, size_t workspace_growth) {
+        const std::vector<std::vector<ggml_tensor*>>& segments, bool next) {
+        auto existing = jobs_.find(key);
+        if (existing != jobs_.end()) {
+            if (!next || existing->second->has_uploads())
+                return;
+            if (existing->second->promote_host(store_, policy_) && existing->second->empty()) {
+                jobs_.erase(existing);
+                existing = jobs_.end();
+            }
+        }
         const auto end = jobs_.upper_bound({key.first, SIZE_MAX});
-        const bool allow_files = std::none_of(jobs_.upper_bound(key), end, [](const auto& entry) {
-            return entry.second->has_file();
-        });
-        auto plan = policy_.plan_prefetch(tensors);
-        for (auto& entry : plan.entries)
-            entry.early_upload &= allow_uploads;
-        plan.entries.erase(std::remove_if(plan.entries.begin(), plan.entries.end(), [&](const auto& entry) {
-            return entry.source == PrefetchSource::File ? !allow_files : !allow_uploads;
-        }), plan.entries.end());
+        const bool allow_files = existing == jobs_.end() &&
+                                 std::none_of(jobs_.upper_bound(key), end, [](const auto& entry) {
+                                     return entry.second->has_file();
+                                 });
+        if (!next && !allow_files)
+            return;
+        auto plan = policy_.plan_prefetch(tensors, !next);
+        if (plan.entries.empty() && existing == jobs_.end())
+            return;
 
-        PrefetchBuffer buffer{plan.reusable_type, plan.reusable_bytes};
-        auto request = memory;
-        request.quiet = true;
-        const bool lookahead = key.second != nearest;
-        // Keep room for workspace growth before the lookahead weights are used.
-        if (lookahead)
-            request.pending_allocation_bytes += std::min(workspace_growth, SIZE_MAX - request.pending_allocation_bytes);
-        auto reserve = [&](const std::vector<ggml_tensor*>& uploads, PrefetchBuffer* reuse) {
-            request.prefetch_buffer = reuse;
-            if (!lookahead) {
-                const auto order = eviction_order(segments);
-                const DeviceAdmission device{request, uploads, segments[nearest], order};
-                return policy_.admit_device(device, PrefetchReclaim::Weights);
-            }
-            auto required = segments[nearest];
-            required.insert(required.end(), uploads.begin(), uploads.end());
-            const std::vector<ggml_tensor*> protected_params;
-            const std::vector<std::vector<ggml_tensor*>> order;
-            const DeviceAdmission device{request, required, protected_params, order};
-            return policy_.admit_device(device, PrefetchReclaim::IdleBuffers);
-        };
-
-        std::vector<ggml_tensor*> resident, uploads;
-        for (const auto& entry : plan.entries) {
-            if (entry.source == PrefetchSource::Resident)
-                resident.push_back(entry.state->tensor);
-            else if (entry.early_upload)
-                uploads.push_back(entry.state->tensor);
+        // Keep this batch out of the reclaim candidates while admitting its upload.
+        auto job = existing == jobs_.end() ? std::make_unique<PrefetchJob>() : std::move(jobs_.extract(existing).mapped());
+        PrefetchResources resources{reservations_, transfers_, file_transfers_, reader_};
+        if (allow_files) {
+            job->read_ahead(policy_, resources, plan);
+            if (job->has_file())
+                LOG_DEBUG("scheduled weight file read-ahead for segment %zu", key.second + 1);
         }
-        if (!uploads.empty()) {
+        if (next) {
+            std::vector<ggml_tensor*> resident;
+            for (const auto& entry : plan.entries) {
+                if (entry.source == PrefetchSource::Resident)
+                    resident.push_back(entry.state->tensor);
+            }
+            auto uploads = job->file_uploads(policy_);
+            const bool has_file_upload = !uploads.empty();
             uploads.insert(uploads.end(), resident.begin(), resident.end());
-            if (!reserve(uploads, nullptr)) {
-                for (auto& entry : plan.entries)
-                    entry.early_upload = false;
-                uploads.clear();
+            if (!uploads.empty()) {
+                PrefetchBuffer buffer{plan.reusable_type, plan.reusable_bytes};
+                auto request = memory;
+                request.quiet = true;
+                const auto order = eviction_order(segments);
+                auto reserve = [&](const std::vector<ggml_tensor*>& params, bool reuse) {
+                    request.prefetch_buffer = reuse && buffer.type ? &buffer : nullptr;
+                    return policy_.admit_device({request, params, segments[key.second], order});
+                };
+                const bool admitted = reserve(uploads, !has_file_upload);
+                if (admitted || (has_file_upload && !resident.empty() && reserve(resident, true)))
+                    job->prepare_uploads(policy_, resources, plan, buffer, admitted && has_file_upload);
             }
         }
-        const bool device_full = uploads.empty() && !resident.empty() && !reserve(resident, buffer.type ? &buffer : nullptr);
-        if (device_full) {
-            plan.entries.erase(std::remove_if(plan.entries.begin(), plan.entries.end(), [](const auto& entry) {
-                return entry.source == PrefetchSource::Resident;
-            }), plan.entries.end());
-        }
-        if (!plan.entries.empty()) {
-            for (auto& entry : plan.entries) {
-                if (entry.early_upload)
-                    entry.early_upload = policy_.still_current(*entry.state, {PrefetchSource::File, entry.publication});
-            }
-            auto job = std::make_unique<PrefetchJob>();
-            job->prepare(policy_, {reservations_, transfers_, file_transfers_, reader_}, plan, buffer);
-            if (!job->empty()) {
-                jobs_.emplace(key, std::move(job));
-                LOG_DEBUG("scheduled weight prefetch for segment %zu", key.second + 1);
-            }
-        }
-        return device_full ? Admission::DeviceFull : Admission::Continue;
+        if (job->has_uploads())
+            LOG_DEBUG("scheduled weight upload for segment %zu", key.second + 1);
+        if (!job->empty())
+            jobs_.emplace(key, std::move(job));
     }
 
     void WeightPrefetcher::submit(uintptr_t session, UploadPhase phase) {

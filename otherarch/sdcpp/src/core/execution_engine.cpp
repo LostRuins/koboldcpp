@@ -285,8 +285,7 @@ namespace sd {
 
     const GraphExecution::GraphCutPlan& GraphExecution::resolve_graph_cut_plan(ggml_cgraph* gf) {
         GGML_ASSERT(gf != nullptr);
-        return sd::ggml_graph_cut::resolve_plan(session_.backend_,
-                                                gf,
+        return sd::ggml_graph_cut::resolve_plan(gf,
                                                 &session_.plan_cache_,
                                                 params_tensor_set_,
                                                 task_.description.c_str());
@@ -582,9 +581,8 @@ namespace sd {
         ggml_graph_cut::Plan monolithic_plan;
         if (!segmented) {
             monolithic_plan.segments.emplace_back();
-            auto& segment               = monolithic_plan.segments.back();
-            segment.group_name          = "graph";
-            segment.compute_buffer_size = cached_plan.compute_buffer_size;
+            auto& segment      = monolithic_plan.segments.back();
+            segment.group_name = "graph";
             segment.internal_node_indices.reserve(ggml_graph_n_nodes(graph));
             segment.input_refs.reserve(ggml_graph_cut::leaf_count(graph));
             for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
@@ -611,12 +609,8 @@ namespace sd {
         SegmentWeightPipeline weights(manager, session_.backend_, session_.owner_id(),
                                       graph, plan, params_tensor_set_,
                                       segmented && session_.prefetch_enabled_);
-        std::vector<size_t> segment_workspace_bytes;
-        if (segmented && session_.prefetch_enabled_ && !is_multi_device()) {
-            segment_workspace_bytes.reserve(plan.segments.size());
-            for (const auto& segment : plan.segments)
-                segment_workspace_bytes.push_back(segment.compute_buffer_size);
-        }
+        size_t ready = segment_progress.active() ? weights.ready_prefix(0) : 0;
+        segment_progress.weights_ready(ready);
 
         std::map<ggml_backend_t, size_t> peak_compute_bytes;
         auto track_compute_buffer = [&](ggml_backend_t backend) {
@@ -716,7 +710,10 @@ namespace sd {
                 record_failure(prepared);
                 return fail_segment("weight preparation");
             }
-            segment_progress.weights_ready(index + 1);
+            if (segment_progress.active() && index >= ready) {
+                ready = weights.ready_prefix(index + 1);
+                segment_progress.weights_ready(ready);
+            }
             // Preparing weights can execute LoRA graphs and reclaim an idle workspace.
             if (!session_.workspace_.prepare(measurement)) {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
@@ -766,10 +763,10 @@ namespace sd {
                 return fail_segment("allocated capacity check");
             }
             copy_data_to_backend_tensor(segment_graph);
-            auto prefetch_requests = memory_requests(measurement.buffers, new_cache_bytes);
-            if (!prefetch_requests.empty()) {
-                weights.enqueue_ahead(index, prefetch_requests.front(), segment_workspace_bytes,
-                                      session_.workspace_.bytes(session_.backend_));
+            if (segmented && session_.prefetch_enabled_) {
+                auto requests = memory_requests(measurement.buffers, new_cache_bytes);
+                if (!requests.empty())
+                    weights.enqueue_ahead(index, requests.front());
             }
             LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
                       index + 1, plan.segments.size(), segment.group_name.c_str());

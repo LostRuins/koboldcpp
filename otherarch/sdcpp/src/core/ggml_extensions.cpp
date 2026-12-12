@@ -666,17 +666,13 @@ bool sd_ggml_sage_mask_class_describe(const ggml_tensor* node, SDSageMaskClassPa
     return true;
 }
 
-static bool sol_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
-    if (count != 3 || !attributes)
-        return false;
-    SDSolAttentionParams params;
-    std::memcpy(&params, attributes, sizeof(params));
-    if (!std::isfinite(params.scale) || params.scale <= 0.f || !std::isfinite(params.tau))
+static bool sparse_attn_infer(ggml_tensor* const* inputs, float scale, int64_t exact_prefix, ggml_ext_tensor_desc* out) {
+    if (!std::isfinite(scale) || scale <= 0.f)
         return false;
     const auto* q = inputs[0];
-    if (!q || q->ne[0] != 128 || params.exact_prefix < 0 || params.exact_prefix > q->ne[1])
+    if (!q || q->ne[0] != 128 || exact_prefix < 0 || exact_prefix > q->ne[1])
         return false;
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < 3; ++i) {
         const auto* t = inputs[i];
         if (!t || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || !ggml_are_same_shape(q, t))
             return false;
@@ -695,6 +691,23 @@ static bool sol_attn_infer(ggml_tensor* const* inputs, int count, const void* at
     return true;
 }
 
+static bool sol_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 3 || !attributes)
+        return false;
+    SDSolAttentionParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    return std::isfinite(params.tau) && sparse_attn_infer(inputs, params.scale, params.exact_prefix, out);
+}
+
+static bool spark_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 3 || !attributes)
+        return false;
+    SDSparkAttentionParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    return params.density > 0.f && params.density <= 1.f &&
+           sparse_attn_infer(inputs, params.scale, params.exact_prefix, out);
+}
+
 ggml_ext_op_t sd_ggml_sol_attn_op() {
     static const auto op = [] {
         const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.sol_attn.v1", sizeof(SDSolAttentionParams), sol_attn_infer};
@@ -711,6 +724,27 @@ bool sd_ggml_sol_attn_describe(const ggml_tensor* node, SDSolAttentionParams* pa
     ggml_ext_tensor_desc output;
     const auto* attributes = ggml_ext_op_attributes(node);
     if (!sol_attn_infer(node->src, 3, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_spark_attn_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.spark_attn.v1", sizeof(SDSparkAttentionParams), spark_attn_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_spark_attn_describe(const ggml_tensor* node, SDSparkAttentionParams* params) {
+    if (!node || ggml_ext_op_get(node) != sd_ggml_spark_attn_op() || node->src[3] || !ggml_is_contiguous(node))
+        return false;
+    ggml_ext_tensor_desc output;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    if (!spark_attn_infer(node->src, 3, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
         return false;
     std::memcpy(params, attributes, sizeof(*params));
     return true;

@@ -94,10 +94,12 @@ Image and video generation release each model after its last use as well,
 except for image batches (`-b` greater than 1), which keep models loaded across
 the batch.
 
-`--attn-type auto|flash|sage|int8|sol|off` defaults to `auto`, selecting flash
+`--attn-type auto|flash|sage|int8|sol|spark|off` defaults to `auto`, selecting flash
 attention for each compute backend during context creation. `sage` and `int8`
-(alias `i8`) use CUDA quantized attention in the diffusion model. `sol` enables
-Sol-Attn on compatible diffusion layers. See
+(alias `i8`) use quantized attention in the diffusion model. `sol` enables
+Sol-Attn on compatible diffusion layers. See the
+[performance guide](../../docs/guides/performance.md#quantized-and-sparse-attention)
+for `spark`, `sage` and `int8` requirements and
 [Backend selection](../../docs/guides/backend.md#attention-type---attn-type) for
 probing behavior and the aliases `--flash-attn`, `--sage-attn`, `--fa`, and
 `--diffusion-fa`. Use module assignments such as `--attn-type auto,te=off,vae=flash`

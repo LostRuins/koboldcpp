@@ -19,7 +19,6 @@ namespace sd::weights {
     // How a prefetched copy becomes a residency copy once its segment runs.
     enum class PrefetchPublication { ReadAheadOnly, ComputeCopy, HostStorage, DeviceStorage };
     enum class PrefetchSource { Resident, File };
-    enum class PrefetchReclaim { IdleBuffers, Weights };
 
     struct PrefetchPlan {
         struct Entry {
@@ -66,9 +65,9 @@ namespace sd::weights {
     class PrefetchPolicy {
     public:
         virtual ~PrefetchPolicy() = default;
-        virtual PrefetchPlan plan_prefetch(const std::vector<ggml_tensor*>& tensors) const = 0;
+        virtual PrefetchPlan plan_prefetch(const std::vector<ggml_tensor*>& tensors, bool files_only) const = 0;
         virtual bool admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states = nullptr) = 0;
-        virtual bool admit_device(const DeviceAdmission& device, PrefetchReclaim reclaim) = 0;
+        virtual bool admit_device(const DeviceAdmission& device) = 0;
         virtual bool still_current(const TensorState& state, const PrefetchExpectation& expected) const = 0;
     };
 
@@ -86,7 +85,10 @@ namespace sd::weights {
     public:
         PrefetchJob();
         ~PrefetchJob();
-        void prepare(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer);
+        void read_ahead(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan);
+        std::vector<ggml_tensor*> file_uploads(const PrefetchPolicy& policy) const;
+        void prepare_uploads(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer, bool upload_file);
+        bool has_uploads() const { return !uploads_.empty(); }
         bool submit(WeightTransfer& uploader, UploadPhase phase);
         void commit(WeightStore& store, const PrefetchPolicy& policy, uint64_t epoch);
         bool promote_host(WeightStore& store, const PrefetchPolicy& policy);

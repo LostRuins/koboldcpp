@@ -123,6 +123,9 @@ namespace sd::dgl {
             if (!parse_strict_bool(value, enabled))
                 throw std::runtime_error("embed_metadata expects a boolean");
             embed_metadata = enabled;
+        } else if (key == "log_execution_time") {
+            if (!parse_strict_bool(value, log_execution_time))
+                throw std::runtime_error("log_execution_time expects a boolean");
         } else if (key == "linear_type") {
             SDBackendAssignment assignment;
             std::string error;

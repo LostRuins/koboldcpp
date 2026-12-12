@@ -83,8 +83,9 @@ The deprecated names `immediately` (use `merge`) and `at_runtime` (use
 `forward`) are still accepted and will be removed in a future release.
 
 `auto` chooses `merge` for unquantized and INT8 tensorwise weights on the
-compute backend without row splitting. It chooses `forward` for other
-quantized formats, offloaded weights, or row-split weights.
+compute backend or in CPU RAM (including `--offload-to-cpu`). It chooses
+`forward` for row splitting, disk offload, weights stored on a different GPU,
+or other quantized formats.
 
 `merge` usually speeds up inference and can reduce memory usage. Its precision
 and compatibility depend on the weight format and backend.
