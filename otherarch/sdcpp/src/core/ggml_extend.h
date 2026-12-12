@@ -12,7 +12,7 @@
 
 struct GGMLRunnerContext;
 
-// SAGE, INT8, and SOL use the selected CUDA kernel where supported and flash
+// SAGE, INT8, SOL, and SPARK use the selected CUDA kernel where supported and flash
 // attention for the remaining layers.
 enum class SDAttentionType {
     DEFAULT,
@@ -20,6 +20,7 @@ enum class SDAttentionType {
     SAGE,
     INT8,
     SOL,
+    SPARK,
 };
 
 constexpr uint32_t GGML_PRECISION_F32_VULKAN = 1u << 0;
@@ -201,12 +202,12 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     ggml_tensor* k,
                                     ggml_tensor* v,
                                     int64_t n_head,
-                                    ggml_tensor* mask         = nullptr,
-                                    bool skip_reshape         = false,
-                                    SDAttentionType attn_type = SDAttentionType::DEFAULT,
-                                    float kv_scale            = 1.0f,
-                                    bool* used_flash_attn     = nullptr,
-                                    int64_t sol_exact_prefix  = 0);
+                                    ggml_tensor* mask           = nullptr,
+                                    bool skip_reshape           = false,
+                                    SDAttentionType attn_type   = SDAttentionType::DEFAULT,
+                                    float kv_scale              = 1.0f,
+                                    bool* used_flash_attn       = nullptr,
+                                    int64_t sparse_exact_prefix = -1);
 
 struct GGMLAttentionTile {
     ggml_tensor* input;  // contiguous rows of inputs[input_index]

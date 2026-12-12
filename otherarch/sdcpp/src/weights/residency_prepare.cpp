@@ -17,6 +17,13 @@
 // so the flow and its intermediate state stay inside Residency; the merge itself is supplied.
 
 namespace sd::weights {
+    bool Residency::weights_ready(const std::vector<ggml_tensor*>& tensors) const {
+        std::vector<TensorState*> states;
+        return resolve(tensors, states) && std::all_of(states.begin(), states.end(), [&](const TensorState* state) {
+            return ready_for_compute(*state) && !merge_pending(*state);
+        });
+    }
+
     AllocStatus Residency::prepare(const std::vector<ggml_tensor*>& tensors) {
         const auto merge = merges_();
         return prepare(tensors, *merge);

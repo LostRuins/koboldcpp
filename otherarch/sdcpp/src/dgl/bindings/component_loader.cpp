@@ -30,7 +30,7 @@ namespace sd::dgl {
     static void read_attn_type(const Values& args, models::ModelLoadParams& params) {
         using models::AttnType;
         static const std::map<std::string, AttnType> types{
-            {"auto", AttnType::Auto}, {"flash", AttnType::Flash}, {"sage", AttnType::Sage}, {"int8", AttnType::Int8}, {"i8", AttnType::Int8}, {"sol", AttnType::Sol}, {"off", AttnType::Off}};
+            {"auto", AttnType::Auto}, {"flash", AttnType::Flash}, {"sage", AttnType::Sage}, {"int8", AttnType::Int8}, {"i8", AttnType::Int8}, {"sol", AttnType::Sol}, {"spark", AttnType::Spark}, {"off", AttnType::Off}};
         const auto attn_type = types.at(trim(get_string(args, "attn_type")));
         const auto flash_arg = trim(get_string(args, "flash_attn_mode"));
         const bool sage      = get_bool(args, "sage_attn");
@@ -41,7 +41,7 @@ namespace sd::dgl {
             params.fallback_attn_type = flash;
             return;
         }
-        const bool flash_fallback = attn_type == AttnType::Sage || attn_type == AttnType::Int8 || attn_type == AttnType::Sol;
+        const bool flash_fallback = attn_type == AttnType::Sage || attn_type == AttnType::Int8 || attn_type == AttnType::Sol || attn_type == AttnType::Spark;
         if ((sage && attn_type != AttnType::Sage) || (flash != AttnType::Auto && flash != attn_type && !(flash_fallback && flash == AttnType::Flash)))
             throw std::runtime_error("attn_type conflicts with flash_attn_mode or sage_attn");
         params.attn_type          = attn_type;

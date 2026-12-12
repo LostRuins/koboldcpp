@@ -13,7 +13,6 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
-#include "ggml-alloc.h"
 #include "ggml-backend.h"
 
 #include "core/ggml_compat.h"
@@ -71,9 +70,7 @@ namespace sd::ggml_graph_cut {
                               Segment& segment,
                               const std::unordered_map<const ggml_tensor*, int>& producer_index,
                               std::unordered_set<int>& available_cut_output_node_indices,
-                              ggml_backend_t backend,
-                              const std::unordered_set<const ggml_tensor*>& params_tensor_set,
-                              const char* log_desc) {
+                              const std::unordered_set<const ggml_tensor*>& params_tensor_set) {
         std::set<int> internal_nodes;
         std::unordered_set<const ggml_tensor*> input_seen;
         std::vector<Segment::InputRef> input_refs;
@@ -142,8 +139,7 @@ namespace sd::ggml_graph_cut {
                       }
                       return a.display_name < b.display_name;
                   });
-        segment.input_refs          = input_refs;
-        segment.compute_buffer_size = measure_segment_compute_buffer(backend, gf, segment, log_desc);
+        segment.input_refs = input_refs;
 
         for (int output_node_index : segment.output_node_indices) {
             available_cut_output_node_indices.insert(output_node_index);
@@ -550,129 +546,9 @@ namespace sd::ggml_graph_cut {
         return segment_graph;
     }
 
-    size_t measure_segment_compute_buffer(ggml_backend_t backend,
-                                          ggml_cgraph* gf,
-                                          const Segment& segment,
-                                          const char* log_desc) {
-        GGML_ASSERT(backend != nullptr);
-        GGML_ASSERT(gf != nullptr);
-        if (segment.internal_node_indices.empty()) {
-            return 0;
-        }
-
-        struct TensorRuntimeBinding {
-            ggml_backend_buffer_t buffer = nullptr;
-            void* data                   = nullptr;
-            void* extra                  = nullptr;
-        };
-        std::unordered_map<ggml_tensor*, TensorRuntimeBinding> saved_bindings;
-        auto mark_measurement_external = [&](ggml_tensor* tensor) {
-            if (tensor == nullptr) {
-                return;
-            }
-            auto save_tensor = [&](ggml_tensor* t) {
-                if (t == nullptr || saved_bindings.find(t) != saved_bindings.end()) {
-                    return;
-                }
-                saved_bindings[t] = {t->buffer, t->data, t->extra};
-                // During real execution params and previous-cut inputs already
-                // have backend/cache buffers, so gallocr must not reserve them.
-                t->data = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
-            };
-            save_tensor(tensor);
-            save_tensor(tensor->view_src);
-        };
-        for (const auto& input : segment.input_refs) {
-            if (input.type != Segment::INPUT_PARAM &&
-                input.type != Segment::INPUT_PREVIOUS_CUT) {
-                continue;
-            }
-            mark_measurement_external(input_tensor(gf, input));
-        }
-
-        std::unordered_map<ggml_tensor*, int32_t> saved_output_flags;
-        for (int output_node_index : segment.output_node_indices) {
-            ggml_tensor* output = ggml_graph_node(gf, output_node_index);
-            if (output != nullptr && saved_output_flags.find(output) == saved_output_flags.end()) {
-                saved_output_flags[output] = output->flags;
-            }
-            if (output != nullptr && output->view_src != nullptr &&
-                saved_output_flags.find(output->view_src) == saved_output_flags.end()) {
-                saved_output_flags[output->view_src] = output->view_src->flags;
-            }
-        }
-
-        ggml_context* graph_ctx    = nullptr;
-        ggml_cgraph* segment_graph = build_segment_graph(gf, segment, &graph_ctx);
-        ggml_gallocr_t allocr      = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-
-        size_t sizes[1] = {0};
-        ggml_gallocr_reserve_n_size(
-            allocr,
-            segment_graph,
-            nullptr,
-            nullptr,
-            sizes);
-        size_t buffer_size = sizes[0];
-
-        ggml_gallocr_free(allocr);
-        ggml_free(graph_ctx);
-        for (const auto& kv : saved_output_flags) {
-            kv.first->flags = kv.second;
-        }
-        for (const auto& kv : saved_bindings) {
-            kv.first->buffer = kv.second.buffer;
-            kv.first->data   = kv.second.data;
-            kv.first->extra  = kv.second.extra;
-        }
-        return buffer_size;
-    }
-
-    static size_t measure_graph_compute_buffer(
-        ggml_backend_t backend,
-        ggml_cgraph* gf,
-        const std::unordered_set<const ggml_tensor*>& params_tensor_set) {
-        struct TensorRuntimeBinding {
-            ggml_backend_buffer_t buffer = nullptr;
-            void* data                   = nullptr;
-            void* extra                  = nullptr;
-        };
-        std::unordered_map<ggml_tensor*, TensorRuntimeBinding> saved_bindings;
-        auto mark_external = [&](ggml_tensor* tensor) {
-            if (tensor == nullptr || saved_bindings.find(tensor) != saved_bindings.end()) {
-                return;
-            }
-            saved_bindings[tensor] = {tensor->buffer, tensor->data, tensor->extra};
-            tensor->data           = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
-        };
-        for (int i = 0; i < leaf_count(gf); ++i) {
-            ggml_tensor* leaf = leaf_tensor(gf, i);
-            if (!is_params_tensor(params_tensor_set, leaf)) {
-                continue;
-            }
-            mark_external(leaf);
-            mark_external(leaf->view_src);
-        }
-
-        ggml_gallocr_t allocr = ggml_gallocr_new(
-            ggml_backend_get_default_buffer_type(backend));
-        size_t sizes[1] = {0};
-        ggml_gallocr_reserve_n_size(allocr, gf, nullptr, nullptr, sizes);
-        ggml_gallocr_free(allocr);
-
-        for (const auto& kv : saved_bindings) {
-            kv.first->buffer = kv.second.buffer;
-            kv.first->data   = kv.second.data;
-            kv.first->extra  = kv.second.extra;
-        }
-        return sizes[0];
-    }
-
-    Plan build_plan(ggml_backend_t backend,
-                    ggml_cgraph* gf,
+    Plan build_plan(ggml_cgraph* gf,
                     const std::unordered_set<const ggml_tensor*>& params_tensor_set,
                     const char* log_desc) {
-        GGML_ASSERT(backend != nullptr);
         GGML_ASSERT(gf != nullptr);
         Plan plan;
         plan.available    = true;
@@ -684,8 +560,6 @@ namespace sd::ggml_graph_cut {
         for (int i = 0; i < ggml_graph_n_leafs(gf); ++i) {
             plan.leaf_names.emplace_back(ggml_graph_leaf(gf, i)->name);
         }
-        plan.compute_buffer_size =
-            measure_graph_compute_buffer(backend, gf, params_tensor_set);
 
         std::unordered_map<const ggml_tensor*, int> producer_index;
         producer_index.reserve(static_cast<size_t>(n_nodes));
@@ -737,9 +611,7 @@ namespace sd::ggml_graph_cut {
                           segment,
                           producer_index,
                           available_cut_output_node_indices,
-                          backend,
-                          params_tensor_set,
-                          log_desc);
+                          params_tensor_set);
         }
 
         int final_output_index = graph_node_index_by_name(gf, "ggml_runner_final_result_tensor");
@@ -769,9 +641,7 @@ namespace sd::ggml_graph_cut {
                           final_segment,
                           producer_index,
                           available_cut_output_node_indices,
-                          backend,
-                          params_tensor_set,
-                          log_desc);
+                          params_tensor_set);
         }
 
         std::unordered_set<std::string> future_cut_names;
@@ -798,12 +668,10 @@ namespace sd::ggml_graph_cut {
         return plan;
     }
 
-    const Plan& resolve_plan(ggml_backend_t backend,
-                             ggml_cgraph* gf,
+    const Plan& resolve_plan(ggml_cgraph* gf,
                              PlanCache* cache,
                              const std::unordered_set<const ggml_tensor*>& params_tensor_set,
                              const char* log_desc) {
-        GGML_ASSERT(backend != nullptr);
         GGML_ASSERT(gf != nullptr);
         GGML_ASSERT(cache != nullptr);
 
@@ -817,7 +685,7 @@ namespace sd::ggml_graph_cut {
         }
 
         int64_t t_plan_begin = ggml_time_ms();
-        plans.push_front(build_plan(backend, gf, params_tensor_set, log_desc));
+        plans.push_front(build_plan(gf, params_tensor_set, log_desc));
         if (plans.size() > PlanCache::MAX_PLANS) {
             plans.pop_back();
         }

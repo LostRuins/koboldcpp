@@ -86,6 +86,7 @@ namespace sd::lora {
                 ~Recoverable() { lora.set_capacity_failure_recoverable(false); }
             } recoverable{*lora};
             lora->set_capacity_failure_recoverable(true);
+            ScopedVerboseToDebug batch_logs;
             // Batches take targets in order; a successful batch moves the scan past its targets.
             auto next = target.tensors.begin();
             while (progress.written.size() < target.tensors.size()) {
@@ -108,8 +109,8 @@ namespace sd::lora {
                 }
                 if (batch.empty())
                     break;
-                if (lora->apply(batch, *context.model_tensor_names, context.version, context.n_threads, false, int8_weights,
-                                uint32_t(progress.completed))) {
+                if (lora->apply_batch(batch, *context.model_tensor_names, context.n_threads, int8_weights,
+                                      uint32_t(progress.completed))) {
                     for (const auto& entry : batch)
                         progress.written.insert(entry.first);
                     next = end;
@@ -130,10 +131,12 @@ namespace sd::lora {
                 LOG_INFO("merging lora %s in smaller batches (%.2f MB of updates per graph)", spec.path.c_str(),
                          progress.batch_bytes / (1024.0 * 1024.0));
             }
-            if (temporary)
+            if (temporary) {
+                lora->stat(true);
                 lora->release_loaded_tensors();
-            else
+            } else {
                 lora->runner_end();
+            }
         }
         return true;
     }

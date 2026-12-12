@@ -205,6 +205,12 @@ struct SDSolAttentionParams {
     int64_t exact_prefix;
 };
 
+struct SDSparkAttentionParams {
+    float scale;
+    float density;
+    int64_t exact_prefix;
+};
+
 struct SDWindowAttentionParams {
     int32_t width, height, heads, planes;
     int16_t window_height[4], window_width[4];
@@ -223,6 +229,10 @@ bool sd_ggml_window_attn_describe(const ggml_tensor* node, SDWindowAttentionPara
 ggml_ext_op_t sd_ggml_sol_attn_op();
 
 bool sd_ggml_sol_attn_describe(const ggml_tensor* node, SDSolAttentionParams* params);
+
+ggml_ext_op_t sd_ggml_spark_attn_op();
+
+bool sd_ggml_spark_attn_describe(const ggml_tensor* node, SDSparkAttentionParams* params);
 
 #endif
 

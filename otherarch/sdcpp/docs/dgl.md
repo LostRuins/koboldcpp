@@ -558,15 +558,16 @@ a separate file. `path` selects the main text encoder weights; use `clip_l_path`
 Component loaders accept `backend`, `params_backend`,
 `wtype`, `tensor_type_rules`, `split_mode`, `attn_type` and `conv_direct_mode`.
 Pass one setting per loader parameter. `attn_type` accepts `"auto"`, `"flash"`,
-`"sage"`, `"int8"` (alias `"i8"`), `"sol"`, or `"off"`. `"sage"` and `"int8"`
+`"sage"`, `"int8"` (alias `"i8"`), `"sol"`, `"spark"`, or `"off"`. `"sage"` and `"int8"`
 select CUDA quantized attention in DiT and AnimateDiff models. `"sol"` selects
 [Sol-Attn](guides/backend.md#attention-type---attn-type) for compatible diffusion
-layers and falls back to flash attention elsewhere. Other
+layers. `"spark"` selects [Spark-Attn](guides/performance.md#spark-attn).
+Both fall back to flash attention elsewhere. Other
 component loaders use their fallback attention mode. `conv_direct_mode` accepts
 `"auto"`, `"on"` or `"off"`. The former `flash_attn_mode` (`"auto"`, `"on"`, `"off"`)
 and `sage_attn` parameters remain as aliases; they are used when `attn_type` is
 `"auto"`, and each one that conflicts with a non-auto `attn_type` is an error;
-`flash_attn_mode = "on"` agrees with `"sage"`, `"int8"`, and `"sol"`. Alongside
+`flash_attn_mode = "on"` agrees with `"sage"`, `"int8"`, `"sol"`, and `"spark"`. Alongside
 these settings, `flash_attn_mode` selects attention for non-diffusion components.
 These options apply only to the model returned by that loader. For example:
 
@@ -633,8 +634,8 @@ to RAM and VRAM pressure. Run-once contexts can release shared buffers after
 their last use.
 In both persistent and run-once contexts, `auto` selects `merge` for
 unquantized and [INT8 tensorwise weights](guides/int8_convrot.md) on the compute
-backend without row splitting. It selects `forward` for other quantized
-formats, offloaded weights, or row-split weights.
+backend or in CPU RAM. It selects `forward` for row splitting, disk offload,
+weights stored on a different GPU, or other quantized formats.
 
 The deprecated names `immediately` (use `merge`) and `at_runtime` (use
 `forward`) are still accepted and will be removed in a future release.
@@ -1824,6 +1825,7 @@ argument for each selected module.
 | `auto_fit` | `--auto-fit on\|off` | On |
 | `batched_cfg` | `--batched-cfg on\|off` | On |
 | `embed_metadata` | `--disable-image-metadata` to turn off | On |
+| `log_execution_time` | C API only | On |
 | `enable_mmap` | `--mmap` | Off |
 | `eager_load` | `--eager-load` | Off |
 | `disable_prefetch` | `--disable-prefetch` | Off |

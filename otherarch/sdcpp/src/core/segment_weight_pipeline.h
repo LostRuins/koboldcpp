@@ -46,13 +46,14 @@ namespace sd {
         ~SegmentWeightPipeline();
 
         const std::vector<ggml_tensor*>& params(size_t index) const { return segment_params_[index]; }
+        size_t ready_prefix(size_t prepared) const;
         AllocStatus ensure_segment_capacity(size_t segment_index,
                                             const std::vector<DeviceMemoryRequest>& requests,
                                             std::string* device_memory_error);
         AllocStatus segment_start(size_t segment_index, const std::function<AllocStatus()>& ensure_capacity);
         void segment_end();
         // Prefetch is best effort; segment_start falls back to synchronous loading.
-        void enqueue_ahead(size_t segment_index, const DeviceMemoryRequest& request, const std::vector<size_t>& segment_workspace_bytes, size_t workspace_bytes);
+        void enqueue_ahead(size_t segment_index, const DeviceMemoryRequest& request);
         void submit_queued(weights::UploadPhase phase);
     };
 }

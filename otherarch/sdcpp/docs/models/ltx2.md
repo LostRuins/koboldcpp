@@ -134,6 +134,8 @@ See the [Video Hires example](../../dgl-templates/ltx2/ltx-2-3-spatial-upscale.d
 The CLI/C API render the same stages for `--hires`. LTX-2.3 temporal
 upscaling also adjusts the output frame count and audio latent duration;
 spatial or temporal refinement re-encodes supplied keyframes at the output size.
+LTX workflows center-crop supplied keyframes to the target aspect ratio and
+apply antialiased Lanczos filtering when shrinking them before encoding.
 
 ### Legacy CLI
 

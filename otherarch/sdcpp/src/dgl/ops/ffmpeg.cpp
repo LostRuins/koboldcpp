@@ -273,7 +273,7 @@ namespace sd::dgl::ops {
         raw_options.jpeg  = false;
         raw_options.pcm16 = false;
         raw_options.metadata.clear();
-        auto converted    = run_ffmpeg(args, encode_avi(frames, raw_options), media_decode_limit);
+        auto converted = run_ffmpeg(args, encode_avi(frames, raw_options), media_decode_limit);
         if (!converted.available)
             throw UnsupportedMedia("video output format '" + format + "' requires FFmpeg");
         return std::move(converted.bytes);

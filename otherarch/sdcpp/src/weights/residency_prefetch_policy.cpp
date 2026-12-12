@@ -59,7 +59,7 @@ namespace sd::weights {
     }
 
     PrefetchPlan Residency::plan_prefetch(
-        const std::vector<ggml_tensor*>& tensors) const {
+        const std::vector<ggml_tensor*>& tensors, bool files_only) const {
         std::vector<TensorState*> states;
         if (!resolve(tensors, states))
             return {};
@@ -71,7 +71,7 @@ namespace sd::weights {
         std::vector<PrefetchCandidate> candidates;
         const std::unordered_set<TensorState*> requested(states.begin(), states.end());
         for (auto* state : states) {
-            if (!state || !state->tensor || state->tensor->view_src || state->sources.empty() ||
+            if (!state || (files_only && state->loaded()) || !state->tensor || state->tensor->view_src || state->sources.empty() ||
                 should_ignore(*state) || compute_params_resident(*state) || state->pin_count() ||
                 state->usage_op == GGML_OP_CUSTOM || split_buffer_type_for(*state) || prefetcher_.contains(state) ||
                 !state->compute_backend || sd_backend_is_cpu(state->compute_backend))
@@ -98,7 +98,7 @@ namespace sd::weights {
             const bool cached   = reusable_lora_weight(*state) &&
                                   (!pair || (requested.count(state->lora_int8_partner) && !partner->staged() &&
                                              !partner->pin_count() && !prefetcher_.contains(partner)));
-            if (async && (cached || (!pair && state->loaded() && state->compute_backend != state->params_backend()))) {
+            if (!files_only && async && (cached || (!pair && state->loaded() && state->compute_backend != state->params_backend()))) {
                 PrefetchPlan::Entry entry{state, PrefetchSource::Resident};
                 if (cached)
                     entry.merged = state->cached_lora();
@@ -156,17 +156,11 @@ namespace sd::weights {
         return fits_host_capacity(bytes, true, device_commit, available);
     }
 
-    bool Residency::admit_device(const DeviceAdmission& device, PrefetchReclaim reclaim) {
+    bool Residency::admit_device(const DeviceAdmission& device) {
         // A speculative upload only reserves space. First-load placement waits until the segment
         // runs, so a rejected upload leaves the weights' home locations unchanged.
-        if (reclaim == PrefetchReclaim::Weights)
-            return reserve_device_capacity(device.request, device.tensors, device.eviction_order, device.protected_params,
-                                           nullptr) == AllocStatus::Success;
-
-        if (auto* reuse = device.request.prefetch_buffer; reuse && !reuse->buffer)
-            reuse->buffer.reset(sd_backend_try_alloc_buffer_from_cache(reuse->type, reuse->bytes));
-        trim_buffer_pool(device.request, device.tensors);
-        return fits_compute_backend_capacity(device.request, device.tensors, DeviceMemoryCheck::Inspect);
+        return reserve_device_capacity(device.request, device.tensors, device.eviction_order, device.protected_params,
+                                       nullptr) == AllocStatus::Success;
     }
 
     bool Residency::still_current(const TensorState& state, const PrefetchExpectation& expected) const {

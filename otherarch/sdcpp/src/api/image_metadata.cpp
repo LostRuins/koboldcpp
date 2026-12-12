@@ -1372,8 +1372,8 @@ namespace sd::metadata_reader {
                 error = "truncated MP4 box header";
                 return false;
             }
-            uint64_t size      = read_u32_be(data, offset);
-            auto name          = mp4_box_name(data.data() + offset + 4);
+            uint64_t size = read_u32_be(data, offset);
+            auto name     = mp4_box_name(data.data() + offset + 4);
             if (parent == "ilst" && keys) {
                 const uint32_t index = read_u32_be(data, offset + 4);
                 if (index >= 1 && index <= keys->size() && !(*keys)[index - 1].empty())
@@ -1424,9 +1424,9 @@ namespace sd::metadata_reader {
                     }
                     if (is_data) {
                         push_entry(result, {{"entry_type", "tag"},
-                                                     {"name", name},
-                                                     {"metadata_like", true},
-                                                     {"data", {{"text", bytes_to_string(data.data() + item + 16, data.data() + item + item_size)}}}});
+                                            {"name", name},
+                                            {"metadata_like", true},
+                                            {"data", {{"text", bytes_to_string(data.data() + item + 16, data.data() + item + item_size)}}}});
                         break;
                     }
                     item += item_size;

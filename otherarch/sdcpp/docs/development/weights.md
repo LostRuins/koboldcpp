@@ -227,11 +227,12 @@ The segment scheduler supplies the weights used by each segment.
 the prefetch lifecycle through `weights::SegmentPrefetch` (`Residency::prefetch()`):
 entering and leaving a segment, scheduling ahead, submitting uploads and ending
 the session. The weight prefetcher owns the jobs, reader and upload queues and
-keys jobs by session and segment. The first upcoming segment with weights can reclaim resident weights.
-Later uploads use spare device capacity after accounting for that segment's
-missing weights and the estimated workspace growth before the upload is used.
-Reclaim chooses the farthest eligible job in segment order.
-Each job can retain file bytes in RAM when its upload is revoked.
+keys jobs by session and segment. Within a session, only the next segment with
+parameters can reserve device memory and upload weights. It can reclaim
+resident weights. A segment whose weights are already resident still counts
+as the next segment. Later segments can queue file reads into RAM only.
+Reclaim chooses the farthest eligible job in segment order. Each job can
+retain file bytes in RAM when its upload is revoked.
 
 The prefetch policy builds the plan, admits host and device memory requests, and
 checks whether a source is still current at publication. A file read publishes
@@ -263,9 +264,10 @@ The segment adopts the host block for CPU params or the uploaded device block
 for CUDA params. It can queue a new upload from a ready CPU block as device
 capacity becomes available.
 
-With a pinned host buffer and enough device capacity, the reader queues each
-batch's upload on the file transfer queue and starts the next read while the
-upload runs. A segment can also stage from its prefetched host tensors.
+When a batch reaches the next segment, the execution thread can allocate
+its device destination if the host buffer is pinned and capacity permits.
+If the read has finished, the execution thread queues the upload. Otherwise
+the reader queues it when the read completes, then starts the next read.
 Reclaim can release a speculative device allocation while keeping its host
 batch available for the segment.
 When the destination needs a separate allocation, the normal weight

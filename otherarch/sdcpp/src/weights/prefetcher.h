@@ -14,9 +14,7 @@ namespace sd::weights {
         virtual void finish(uintptr_t session)                 = 0;
         virtual void schedule(uintptr_t session, size_t current,
                               const std::vector<std::vector<ggml_tensor*>>& segments,
-                              const DeviceMemoryRequest& memory,
-                              const std::vector<size_t>& segment_workspace_bytes,
-                              size_t workspace_bytes)            = 0;
+                              const DeviceMemoryRequest& memory) = 0;
         virtual void submit(uintptr_t session, UploadPhase phase) = 0;
 
         // Reclaim order for a segmented graph: the segment used last goes first.
@@ -40,9 +38,7 @@ namespace sd::weights {
         void finish(uintptr_t session) override;
         void schedule(uintptr_t session, size_t current,
                       const std::vector<std::vector<ggml_tensor*>>& segments,
-                      const DeviceMemoryRequest& memory,
-                      const std::vector<size_t>& segment_workspace_bytes,
-                      size_t workspace_bytes) override;
+                      const DeviceMemoryRequest& memory) override;
         void submit(uintptr_t session, UploadPhase phase) override;
         const ggml_tensor* host_copy(const TensorState& state) const;
         bool drop_current_host();
@@ -61,13 +57,11 @@ namespace sd::weights {
     private:
         using Segment = std::pair<uintptr_t, size_t>;
         using Jobs = std::map<Segment, std::unique_ptr<PrefetchJob>>;
-        enum class Admission { Continue, DeviceFull };
 
-        Admission schedule_segment(Segment key, const DeviceMemoryRequest& memory,
-                                   const std::vector<ggml_tensor*>& tensors,
-                                   size_t nearest,
-                                   const std::vector<std::vector<ggml_tensor*>>& segments,
-                                   bool allow_uploads, size_t workspace_growth);
+        void schedule_segment(Segment key, const DeviceMemoryRequest& memory,
+                              const std::vector<ggml_tensor*>& tensors,
+                              const std::vector<std::vector<ggml_tensor*>>& segments,
+                              bool next);
         Jobs::iterator victim(const std::function<bool(const PrefetchJob&)>& eligible);
         // A job another session may lose: not the segment its session runs now.
         bool revocable(Segment key) const { return distance(key) != 0; }
