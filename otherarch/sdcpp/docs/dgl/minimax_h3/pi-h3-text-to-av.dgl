@@ -1,0 +1,57 @@
+# version: 0.0.0
+# docs/models/minimax_h3.md — pi-H3 four-step generation
+
+var {
+    model_path = "../models/diffusion_models/minimax_h3_fl2va_pruned-Q4_K_M.gguf"
+    adapter_path = "../models/loras/minimax/pi_h3_4step_adapter.safetensors"
+    text_path = "../models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
+    vae_path = "../models/vae/minimax_h3_video_vae_fp16.safetensors"
+    audio_vae_path = "../models/vae/minimax_h3_audio_vae_fp32.safetensors"
+
+    output_path = "pi-h3-output.avi"
+
+    prompt = "A red fox trots through a snowy pine forest. Snow crunches underfoot and birds chirp in the distance."
+    seed = 42
+    width = 864
+    height = 480
+    frames = 56
+    fps = 24
+}
+
+fn main() {
+    base_model = load_dit(model_path, family = "minimax_h3", params_backend = "cpu", weights_override = adapter_path)
+    model = apply_lora(base_model, load_lora(adapter_path), weight = 1.0)
+    text = load_text_encoder(text_path, family = "minimax_h3", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "minimax_h3", params_backend = "cpu")
+    audio_vae = load_audio_vae(audio_vae_path, family = "minimax_h3", params_backend = "cpu")
+
+    video_shape = latent_shape(vae, width = width, height = height, frames = frames)
+    audio_shape = audio_latent_shape(audio_vae, frames = frames, fps = fps)
+    audio_count = math::product(audio_shape)
+    plane_size = video_shape[0] * video_shape[1] * video_shape[2]
+    tail_channels = math::ceil_div(audio_count, plane_size)
+    tail_shape = [video_shape[0], video_shape[1], video_shape[2], tail_channels, 1]
+
+    condition = encode_prompt(text, prompt, width = width, height = height)
+    predict = predictor(model, condition, audio_length = audio_shape[0], video_sigma_shift = 12, audio_sigma_shift = 3)
+    # Raw sigmas run from 0.96 to 0.96 * 0.6 / (3 + 0.6) before the H3 video shift.
+    raw = tensor::vector([0.96, 0.6933333333, 0.4266666667, 0.16, 0.0], dtype = "f32")
+    sigmas = tensor::div(tensor::mul(raw, 12), tensor::affine(raw, scale = 11, offset = 1))
+    rng = make_rng("cpu", seed = seed)
+    video_noise = tensor::randn_like(tensor::zeros(video_shape), rng = rng)
+    audio_noise = tensor::randn_like(tensor::zeros([audio_count]), rng = rng)
+    # The sampler carries audio latents scaled by video sigma / audio sigma.
+    audio_carrier = tensor::mul(audio_noise, 4 - 3 * sigmas[0])
+    audio_tail = tensor::pad(audio_carrier, [0, plane_size * tail_channels - audio_count])
+    start = tensor::concat([video_noise, tensor::reshape(audio_tail, tail_shape)], axis = 3)
+    latent = sample(start, sigmas, predict = predict, method = "euler", rng = rng)
+
+    video_latent = latent[:, :, :video_shape[2], :video_shape[3]]
+    output_frames = vae_decode(vae, dit_to_vae_latents(vae, video_latent))
+    tail = latent[:, :, :, video_shape[3]:]
+    sound = tensor::reshape(tail, [tensor::numel(tail)])
+    sound_latent = tensor::div(tensor::reshape(sound[:audio_count], audio_shape), 4)
+    audio = audio_vae_decode(audio_vae, sound_latent)
+    video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio, trim_audio = true)
+    return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = latent, audio = audio}
+}

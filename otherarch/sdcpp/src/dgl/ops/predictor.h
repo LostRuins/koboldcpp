@@ -11,7 +11,7 @@
 #include <set>
 #include <variant>
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
 #include "dgl/models/denoising_parameterization.h"
 #include "dgl/models/diffusion_model.h"
 #include "dgl/models/diffusion_prediction.h"

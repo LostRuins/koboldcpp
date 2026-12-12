@@ -458,6 +458,9 @@ SDVersion ModelLoader::get_sd_version() const {
         if ((tensor_storage_map.count(prefix + "positive_conditioning") || tensor_storage_map.count(prefix + "prompt_embeds")) &&
             (tensor_storage_map.count(prefix + "lq_proj_in.conv1.weight") || tensor_storage_map.count(prefix + "lq_proj.conv1.weight")))
             return VERSION_RELAY_VSR;
+        if (tensor_storage_map.count(prefix + "time_embed_table") &&
+            tensor_storage_map.count(prefix + "visual_transformer_blocks.0.visual_modulation_table"))
+            return VERSION_KANDINSKY_IMAGESR;
         if (prefix != "wan." && tensor_storage_map.count(prefix + "vid_in.proj.weight") &&
             tensor_storage_map.count(prefix + "blocks.0.attn.rope.rope.freqs") &&
             tensor_storage_map.count(prefix + "positive_conditioning"))
@@ -479,14 +482,22 @@ SDVersion ModelLoader::get_sd_version() const {
         return VERSION_FIBO2;
     }
 
-    if (tensor_storage_map.find("model.diffusion_model.emb_in.image.weight") != tensor_storage_map.end() &&
-        tensor_storage_map.find("model.diffusion_model.txt_mode_blocks.0.q_proj.weight") != tensor_storage_map.end()) {
+    if (tensor_storage_map.count("model.diffusion_model.emb_in.image.weight") &&
+        (tensor_storage_map.count("model.diffusion_model.txt_mode_blocks.0.q_proj.weight") ||
+         tensor_storage_map.count("model.diffusion_model.single_blocks.0.qkv.weight") ||
+         tensor_storage_map.count("model.diffusion_model.single_transformer_blocks.0.qkv.weight"))) {
         return VERSION_FLUX3;
     }
 
     if (tensor_storage_map.count("model.diffusion_model.video_embedder.weight") &&
         tensor_storage_map.count("model.diffusion_model.shared_block_modulation.weight")) {
         return VERSION_MOSS_IMAGE;
+    }
+
+    if (tensor_storage_map.count("model.diffusion_model.transformer_blocks.3.img_mlp.experts.gate_up_proj") &&
+        tensor_storage_map.count("model.diffusion_model.img_in.weight") &&
+        tensor_storage_map.count("model.diffusion_model.time_text_embed.timestep_embedder.linear_1.weight")) {
+        return VERSION_NUCLEUS_IMAGE;
     }
 
     bool has_multiple_encoders = false;
@@ -587,6 +598,11 @@ SDVersion ModelLoader::get_sd_version() const {
             }
             if (tensor_storage_map.find("model.diffusion_model.local_decoder.out_conv.weight") != tensor_storage_map.end()) {
                 return VERSION_Z_IMAGE_L2P;
+            }
+            if (tensor_storage_map.find("model.diffusion_model.x_pad_token") == tensor_storage_map.end()) {
+                // The pad tokens are part of the Z-Image architecture and always present in its
+                // checkpoints; Ming-Image shares the Lumina2 shape without them.
+                return VERSION_MING_IMAGE;
             }
             return VERSION_Z_IMAGE;
         }
@@ -1134,6 +1150,18 @@ std::vector<ggml_backend_buffer_t> ModelLoader::get_device_mmap_buffers() const 
     return buffers;
 }
 
+static bool file_has_mmap_buffer(const ModelFileData& file, ggml_backend_buffer_t buffer) {
+    return buffer && (buffer == file.mmbuffer.get() ||
+                      std::any_of(file.device_mmbuffers.begin(), file.device_mmbuffers.end(),
+                                  [buffer](const auto& entry) { return entry.second.get() == buffer; }));
+}
+
+bool ModelLoader::is_mmap_buffer(ggml_backend_buffer_t buffer) const {
+    return std::any_of(file_data.begin(), file_data.end(), [buffer](const ModelFileData& file) {
+        return file_has_mmap_buffer(file, buffer);
+    });
+}
+
 bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                                bool enable_mmap,
                                const std::set<std::string>* target_tensor_names,
@@ -1278,13 +1306,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         break;
                     }
 
-                    // skip mmapped tensors
-                    if (dst_tensor->buffer != nullptr && dst_tensor->buffer == fdata.mmbuffer.get()) {
-                        continue;
-                    }
-                    if (dst_tensor->buffer != nullptr &&
-                        std::any_of(fdata.device_mmbuffers.begin(), fdata.device_mmbuffers.end(),
-                                    [&](const auto& entry) { return entry.second.get() == dst_tensor->buffer; })) {
+                    if (file_has_mmap_buffer(fdata, dst_tensor->buffer)) {
                         continue;
                     }
 
@@ -1461,19 +1483,17 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
             });
         }
 
-        while (true) {
+        while (log_progress) {
             size_t current_idx = tensor_idx.load();
             if (current_idx >= tensors_to_process.size() || failed) {
                 break;
             }
             size_t curr_num       = total_tensors_processed + current_idx;
             float elapsed_seconds = (ggml_time_ms() - t_start) / 1000.0f;
-            if (log_progress && total_tensors_to_process > 0) {
-                pretty_bytes_progress(static_cast<int>(curr_num),
-                                      static_cast<int>(total_tensors_to_process),
-                                      bytes_processed.load(),
-                                      elapsed_seconds);
-            }
+            pretty_bytes_progress(static_cast<int>(curr_num),
+                                  static_cast<int>(total_tensors_to_process),
+                                  bytes_processed.load(),
+                                  elapsed_seconds);
             std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
         }
 
@@ -1715,6 +1735,10 @@ bool ModelLoader::tensor_should_be_converted(const TensorStorage& tensor_storage
     if (type != GGML_TYPE_COUNT) {
         if (ggml_is_quantized(type) && tensor_storage.ne[0] % ggml_blck_size(type) != 0) {
             // Pass, do not convert
+        } else if (ggml_is_quantized(type) && tensor_storage.nelements() == tensor_storage.ne[0]) {
+            // Pass, do not convert. Single-row weights such as norm scales save almost no space when
+            // quantized, and each value scales a whole channel, so rounding errors do not average out.
+            // Checked by element count because GGUF loading drops trailing singleton dimensions.
         } else if (ends_with(name, ".bias")) {
             // Pass, do not convert
         } else if (ends_with(name, ".scale")) {

@@ -4,9 +4,10 @@
 #include <memory>
 #include <vector>
 
+#include <model.h>
+
 #include "core/option_types.h"
 #include "core/tensor.hpp"
-#include "model.h"
 
 struct Denoiser;
 

@@ -3,6 +3,7 @@
 #include <climits>
 #include <limits>
 
+#include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "dgl/bindings/audio.h"
 #include "dgl/bindings/component_loader.h"
@@ -258,14 +259,21 @@ namespace sd::dgl {
         registry["image::to_u8"] = make_operation(
             {required("pixels", Kind::Tensor)}, {Kind::Tensor}, execute_image_to_u8);
         registry["image::load"] = make_operation(
-            {required("path", Kind::String)}, {Kind::Tensor}, execute_load_image);
+            {required("path", Kind::String), integer("channels", 0, 4, 0), optional("strict_channels", Kind::Boolean, false)},
+            {Kind::Tensor}, execute_load_image);
+        registry["image::decode"] = make_operation(
+            {required("data", Kind::Bytes), integer("channels", 0, 4, 0), optional("strict_channels", Kind::Boolean, false)},
+            {Kind::Tensor}, execute_decode_image);
         registry["image::load_dir"] = make_operation(
             {required("path", Kind::String), integer("max_images", 0, 100000, 0)},
             {Kind::List, Kind::Tensor}, execute_load_images);
         registry["image::save"] = make_operation(
-            {required("path", Kind::String), required("image", Kind::Tensor)}, {Kind::Void}, execute_save_image);
+            {required("path", Kind::String), required("image", Kind::Tensor), integer("quality", 1, 100, 90), optional("metadata", Kind::String)},
+            {Kind::Void}, execute_save_image);
         registry["image::encode"] = make_operation(
-            {required("image", Kind::Tensor), choice("format", {"png"}, "png")}, media_signature(), execute_encode_image);
+            {required("image", Kind::Tensor), choice("format", {"png", "jpeg", "webp"}, "png"), integer("quality", 1, 100, 90),
+             optional("metadata", Kind::String)},
+            media_signature(), execute_encode_image);
         registry["image::canny"] = make_operation(
             {
                 required("image", Kind::Tensor),
@@ -293,7 +301,9 @@ namespace sd::dgl {
 
     static void register_video_operations(Registry& registry) {
         registry["video::encode"] = make_operation(
-            {required("video", Kind::Dict), optional("audio", Kind::Dict), choice("format", {"webm", "avi"}, "webm")},
+            {required("video", Kind::Dict), optional("audio", Kind::Dict), choice("format", {"webm", "avi", "webp", "mp4"}, "webm"),
+             optional("trim_audio", Kind::Boolean, false), choice("codec", {"auto", "mjpeg", "rgb", "vp9"}, "auto"),
+             integer("quality", 1, 100, 90), choice("audio_format", {"f32", "pcm16"}, "pcm16"), optional("metadata", Kind::String)},
             media_signature(), execute_encode_video);
         registry["video::load"] = make_operation(
             {
@@ -305,15 +315,20 @@ namespace sd::dgl {
             },
             {{Kind::Dict}, {{"video", video_signature()}, {"audio", audio_signature()}}},
             execute_load_video);
+        registry["video::decode"] = make_operation(
+            {required("data", Kind::Bytes), integer("max_frames", 0, 100000, 0), integer("fps_num", 0, 1000000, 0),
+             integer("fps_den", 1, 1000000, 1), optional("audio", Kind::Boolean, true)},
+            {{Kind::Dict}, {{"video", video_signature()}, {"audio", audio_signature()}}}, execute_decode_video);
         registry["video::save"] = make_operation(
             {
                 required("path", Kind::String),
                 required("video", Kind::Dict),
                 optional("audio", Kind::Dict),
                 optional("trim_audio", Kind::Boolean, false),
-                choice("codec", {"auto", "mjpeg", "rgb"}, "auto"),
-                integer("quality", 1, 90, 90),
+                choice("codec", {"auto", "mjpeg", "rgb", "vp9"}, "auto"),
+                integer("quality", 1, 100, 90),
                 choice("audio_format", {"f32", "pcm16"}, "f32"),
+                optional("metadata", Kind::String),
             },
             {Kind::Void},
             execute_save_video);
@@ -326,6 +341,11 @@ namespace sd::dgl {
     }
 
     static void register_audio_operations(Registry& registry) {
+        registry["audio::decode"] = make_operation(
+            {required("data", Kind::Bytes)}, audio_signature(), execute_decode_audio);
+        registry["audio::encode"] = make_operation(
+            {required("audio", Kind::Dict), choice("format", {"wav", "flac", "mp3", "m4a"}, "wav"), choice("pcm", {"f32", "pcm16"}, "f32")},
+            media_signature(), execute_encode_audio);
         registry["audio::load"] = make_operation(
             {
                 required("path", Kind::String),
@@ -342,8 +362,16 @@ namespace sd::dgl {
             execute_save_audio);
     }
 
+    static Operation model_loader(SDBackendModule module, std::vector<Argument> args, OutputSignature output, std::function<PreparedResource(Values&)> prepare) {
+        args.push_back(choice("linear_type", {"auto", "i8", "raw"}, "auto"));
+        auto operation           = make_resource_operation(std::move(args), std::move(output), std::move(prepare));
+        operation.backend_module = module;
+        return operation;
+    }
+
     static void register_model_operations(Registry& registry) {
-        registry["load_upscaler"] = make_resource_operation(
+        registry["load_upscaler"] = model_loader(
+            SDBackendModule::UPSCALER,
             {
                 model_path("path"),
                 integer("tile_size", 0, 16384, 128),
@@ -363,7 +391,8 @@ namespace sd::dgl {
             },
             {Kind::Tensor},
             execute_upscale);
-        registry["load_detector"] = make_resource_operation(
+        registry["load_detector"] = model_loader(
+            SDBackendModule::DETECTOR,
             {
                 model_path("path"),
                 backend_option("backend"),
@@ -374,7 +403,7 @@ namespace sd::dgl {
     }
 
     template <class T, class Load>
-    static Operation component_loader(const Argument& family, Load load, std::vector<Argument> options = {}, bool require_path = true) {
+    static Operation component_loader(SDBackendModule module, const Argument& family, Load load, std::vector<Argument> options = {}, bool require_path = true) {
         std::vector<Argument> args{
             model_path("path", require_path),
             family,
@@ -392,7 +421,7 @@ namespace sd::dgl {
         args.push_back(optional("sage_attn", Kind::Boolean, false));
         for (auto& option : options)
             args.push_back(std::move(option));
-        return make_resource_operation(std::move(args), {ObjectKind<T>::value}, load);
+        return model_loader(module, std::move(args), {ObjectKind<T>::value}, load);
     }
 
     static void register_lora_operations(Registry& registry) {
@@ -414,11 +443,14 @@ namespace sd::dgl {
         const auto family_from = model_path("family_from", false);
         register_lora_operations(registry);
 
-        registry["load_dit"] = component_loader<models::DiffusionModel>(family, load_dit);
+        auto dit_loader = component_loader<models::DiffusionModel>(SDBackendModule::DIFFUSION, family, load_dit);
+        dit_loader.arguments.push_back(model_path("weights_override", false));
+        registry["load_dit"] = std::move(dit_loader);
         registry.alias("load_unet", "load_dit");
 
         auto tokenizer                = optional("tokenizer", Kind::String, "");
         registry["load_text_encoder"] = component_loader<models::TextEncoder>(
+            SDBackendModule::TE,
             family,
             load_text_encoder,
             {
@@ -432,6 +464,7 @@ namespace sd::dgl {
                 model_path("clip_g_path", false),
             });
         registry["load_vae"] = component_loader<models::VAE>(
+            SDBackendModule::VAE,
             family,
             load_vae,
             {
@@ -439,19 +472,17 @@ namespace sd::dgl {
                 choice("vae_format", {"auto", "flux", "sd3", "flux2", "wan"}, "auto"),
             });
         registry["load_tae"] = component_loader<models::VAE>(
-            family, load_tae, {family_from, optional("decode_only", Kind::Boolean, false)});
-        registry["controlnet::load"]     = component_loader<models::ControlNet>(family, load_controlnet);
-        registry["load_vision_encoder"]  = component_loader<models::VisionEncoder>(family, load_vision_encoder);
-        registry["load_audio_encoder"]   = component_loader<models::AudioEncoder>(family, load_audio_encoder);
-        registry["load_audio_vae"]       = component_loader<models::AudioVAE>(family, load_audio_vae, {family_from});
-        registry["ip_adapter::load"]     = component_loader<models::IPAdapter>(family, load_ip_adapter);
-        registry["photomaker::load"]     = component_loader<models::PhotoMaker>(family, load_photomaker);
-        registry["pulid::load"]          = component_loader<models::PuLID>(family, load_pulid);
-        registry["animatediff::load"]    = component_loader<models::AnimateDiff>(family, load_animatediff);
+            SDBackendModule::VAE, family, load_tae, {family_from, optional("decode_only", Kind::Boolean, false)});
+        registry["controlnet::load"]     = component_loader<models::ControlNet>(SDBackendModule::CONTROL_NET, family, load_controlnet);
+        registry["load_vision_encoder"]  = component_loader<models::VisionEncoder>(SDBackendModule::CLIP_VISION, family, load_vision_encoder);
+        registry["load_audio_encoder"]   = component_loader<models::AudioEncoder>(SDBackendModule::AUDIO_ENCODER, family, load_audio_encoder);
+        registry["load_audio_vae"]       = component_loader<models::AudioVAE>(SDBackendModule::VAE, family, load_audio_vae, {family_from});
+        registry["ip_adapter::load"]     = component_loader<models::IPAdapter>(SDBackendModule::DIFFUSION, family, load_ip_adapter);
+        registry["photomaker::load"]     = component_loader<models::PhotoMaker>(SDBackendModule::PHOTOMAKER, family, load_photomaker);
+        registry["pulid::load"]          = component_loader<models::PuLID>(SDBackendModule::DIFFUSION, family, load_pulid);
+        registry["animatediff::load"]    = component_loader<models::AnimateDiff>(SDBackendModule::DIFFUSION, family, load_animatediff);
         registry["load_latent_upscaler"] = component_loader<models::LatentUpscaler>(
-            choice("family", {"auto", "ltxav", "minimax_h3"}, "auto"), load_latent_upscaler);
-        registry["pulid::load_embedding"] = make_operation(
-            {required("path", Kind::String)}, {Kind::Tensor}, execute_load_pulid_embedding);
+            SDBackendModule::DIFFUSION, choice("family", {"auto", "ltxav", "minimax_h3"}, "auto"), load_latent_upscaler);
         registry["photomaker::encode_images"] = make_operation(
             {required("photomaker", Kind::PhotoMaker),
              list_argument("images", Kind::Tensor),
@@ -728,6 +759,13 @@ namespace sd::dgl {
     }
 
     void register_builtin_operations(Registry& registry) {
+        registry["media::supported_formats"] = make_operation(
+            {}, {{Kind::Dict}, {{"image", {Kind::List, Kind::String}}, {"video", {Kind::List, Kind::String}}, {"audio", {Kind::List, Kind::String}}}},
+            execute_media_supported_formats);
+        registry["media::read_metadata"] = make_operation(
+            {required("path", Kind::String), choice("format", {"text", "json"}, "text"), optional("raw", Kind::Boolean, false),
+             optional("brief", Kind::Boolean, false), optional("structural", Kind::Boolean, false)},
+            {Kind::String}, execute_read_metadata);
         registry["media::save"] = make_operation(
             {required("path", Kind::String), required("media", Kind::Dict)}, {Kind::Void}, execute_save_media);
         register_value_operations(registry);

@@ -2,6 +2,8 @@
 #include "api/metadata.h"
 #include "core/file_access.h"
 #include "core/ggml_tensor_utils.h"
+#include "dgl/ops/media_encoding.h"
+#include "dgl/ops/media_input.h"
 #include "dgl/ops/tensor.h"
 
 #include <algorithm>
@@ -18,6 +20,12 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STBIW_WINDOWS_UTF8
 #include "stb_image_write.h"
+
+#ifdef SD_USE_WEBP
+#include <webp/decode.h>
+#include <webp/encode.h>
+#include <webp/mux.h>
+#endif
 
 namespace sd::dgl::ops {
 
@@ -152,17 +160,54 @@ namespace sd::dgl::ops {
         return sd::Tensor<int64_t>({4, count}, std::move(boxes));
     }
 
-    std::shared_ptr<sd_tensor_t> read_image_tensor(const std::string& path, int requested_channels) {
-        require_file_access(path, SD_DGL_FILE_READ);
+    std::shared_ptr<sd_tensor_t> decode_image(const std::vector<uint8_t>& bytes, int requested_channels, bool strict_channels) {
+        if (bytes.empty() || bytes.size() > media_decode_limit)
+            throw std::runtime_error("invalid image input size");
+        if (bytes.size() >= 12 && !std::memcmp(bytes.data(), "RIFF", 4) && !std::memcmp(bytes.data() + 8, "WEBP", 4)) {
+#ifdef SD_USE_WEBP
+            WebPBitstreamFeatures features{};
+            if (WebPGetFeatures(bytes.data(), bytes.size(), &features) != VP8_STATUS_OK)
+                throw std::runtime_error("invalid WebP image");
+            const int channels        = features.has_alpha ? 4 : 3;
+            const int output_channels = requested_channels ? requested_channels : channels;
+            if (strict_channels && output_channels > channels)
+                throw std::runtime_error("image has fewer channels than requested");
+            auto image                 = allocate_image(features.width, features.height, output_channels);
+            const int decoded_channels = output_channels == 4 ? 4 : 3;
+            std::vector<uint8_t> rgb(output_channels == 1 ? size_t(features.width) * features.height * 3 : 0);
+            auto* destination = rgb.empty() ? static_cast<uint8_t*>(image->mutable_data()) : rgb.data();
+            const auto stride = features.width * decoded_channels;
+            auto decode       = decoded_channels == 4 ? WebPDecodeRGBAInto : WebPDecodeRGBInto;
+            if (!decode(bytes.data(), bytes.size(), destination, size_t(stride) * features.height, stride))
+                throw std::runtime_error("cannot decode WebP image");
+            auto* gray = static_cast<uint8_t*>(image->mutable_data());
+            for (size_t i = 0; i < rgb.size() / 3; ++i)
+                gray[i] = uint8_t((77 * rgb[3 * i] + 150 * rgb[3 * i + 1] + 29 * rgb[3 * i + 2]) >> 8);
+            return image;
+#else
+            throw UnsupportedMedia("WebP image input requires a build with SD_WEBP=ON");
+#endif
+        }
         int width, height, channels;
-        if (!stbi_info(path.c_str(), &width, &height, &channels))
-            throw std::runtime_error("cannot read image '" + path + "'");
+        const auto length = int(bytes.size());
+        if (!stbi_info_from_memory(bytes.data(), length, &width, &height, &channels))
+            throw std::runtime_error("cannot identify image input");
         const int output_channels = requested_channels ? requested_channels : (channels == 2 ? 4 : channels);
         validate_image_shape(width, height, output_channels);
-        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(stbi_load(path.c_str(), &width, &height, &channels, output_channels), stbi_image_free);
+        if (strict_channels && requested_channels > channels)
+            throw std::runtime_error("image has fewer channels than requested");
+        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+            stbi_load_from_memory(bytes.data(), length, &width, &height, &channels, output_channels), stbi_image_free);
         if (!pixels)
             throw std::runtime_error("image decode failed");
         return copy_image({uint32_t(width), uint32_t(height), uint32_t(output_channels), pixels.get()});
+    }
+
+    std::shared_ptr<sd_tensor_t> read_image_tensor(const std::string& path, int requested_channels, bool strict_channels) {
+        MediaInput input(std::filesystem::u8path(path));
+        if (input.size() > media_decode_limit)
+            throw std::runtime_error("image input exceeds 256 MiB");
+        return decode_image(input.read(0, size_t(input.size())), requested_channels, strict_channels);
     }
 
     std::vector<std::shared_ptr<sd_tensor_t>> read_image_directory(const std::filesystem::path& path, size_t max_images, int channels) {
@@ -224,7 +269,7 @@ namespace sd::dgl::ops {
         return result;
     }
 
-    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata) {
+    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata, const std::string& format, int quality) {
         const auto image = image_view(input);
         std::vector<uint8_t> bytes;
         auto append = [](void* context, void* data, int size) {
@@ -232,22 +277,64 @@ namespace sd::dgl::ops {
             const auto* first = static_cast<const uint8_t*>(data);
             output.insert(output.end(), first, first + size);
         };
-        if (!stbi_write_png_to_func(append, &bytes, image.width, image.height, image.channel, image.data, image.width * image.channel) ||
-            !sd::metadata::embed_png_metadata(bytes, metadata))
+        if (format == "webp") {
+#ifdef SD_USE_WEBP
+            std::vector<uint8_t> rgb;
+            if (image.channel == 1) {
+                rgb.resize(size_t(image.width) * image.height * 3);
+                for (size_t i = 0; i < rgb.size(); ++i)
+                    rgb[i] = image.data[i / 3];
+            }
+            uint8_t* raw       = nullptr;
+            const size_t count = image.channel == 4 ? WebPEncodeRGBA(image.data, image.width, image.height, image.width * 4, float(quality), &raw)
+                                                    : WebPEncodeRGB(rgb.empty() ? image.data : rgb.data(), image.width, image.height, image.width * 3, float(quality), &raw);
+            std::unique_ptr<uint8_t, decltype(&WebPFree)> encoded(raw, WebPFree);
+            if (!count)
+                throw std::runtime_error("cannot encode WebP image");
+            bytes.assign(raw, raw + count);
+            embed_webp_metadata(bytes, metadata);
+            return bytes;
+#else
+            throw UnsupportedMedia("WebP image output requires a build with SD_WEBP=ON");
+#endif
+        }
+        if (format != "png" && format != "jpeg")
+            throw UnsupportedMedia("unsupported image output format '" + format + "'");
+        const auto parameters = metadata.empty() ? std::string{} : sd::api::generation_metadata(metadata).value("infotext", "");
+        const bool ok         = format == "jpeg"
+                                    ? stbi_write_jpg_to_func(append, &bytes, image.width, image.height, image.channel, image.data, quality) &&
+                                          sd::metadata::embed_jpeg_metadata(bytes, metadata, parameters)
+                                    : stbi_write_png_to_func(append, &bytes, image.width, image.height, image.channel, image.data, image.width * image.channel) &&
+                                          sd::metadata::embed_png_metadata(bytes, metadata, parameters);
+        if (!ok)
             throw std::runtime_error("cannot encode image or generation metadata");
         return bytes;
     }
 
-    void save_image(const sd_tensor_t& input, const std::string& path, const std::string& metadata) {
-        if (path.size() < 4 || path.substr(path.size() - 4) != ".png")
-            throw std::runtime_error("image::save requires a .png path");
+    void embed_webp_metadata(std::vector<uint8_t>& bytes, const std::string& metadata) {
+#ifdef SD_USE_WEBP
+        if (metadata.empty())
+            return;
+        const WebPData source{bytes.data(), bytes.size()};
+        std::unique_ptr<WebPMux, decltype(&WebPMuxDelete)> mux(WebPMuxCreate(&source, 0), WebPMuxDelete);
+        const auto xmp = sd::metadata::generation_xmp(metadata, sd::api::generation_metadata(metadata).value("infotext", ""));
+        const WebPData chunk{reinterpret_cast<const uint8_t*>(xmp.data()), xmp.size()};
+        if (!mux || WebPMuxSetChunk(mux.get(), "XMP ", &chunk, 1) != WEBP_MUX_OK)
+            throw std::runtime_error("cannot set WebP generation metadata");
+        WebPData assembled{};
+        if (WebPMuxAssemble(mux.get(), &assembled) != WEBP_MUX_OK)
+            throw std::runtime_error("cannot assemble WebP output");
+        std::unique_ptr<WebPData, decltype(&WebPDataClear)> encoded(&assembled, WebPDataClear);
+        std::vector<uint8_t> result(assembled.bytes, assembled.bytes + assembled.size);
+        mux.reset();
+        bytes = std::move(result);
+#endif
+    }
+
+    void save_image(const sd_tensor_t& input, const std::string& path, const std::string& metadata, int quality) {
         require_file_access(path, SD_DGL_FILE_WRITE);
-        const auto bytes = encode_image(input, metadata);
-        std::ofstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
-        file.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
-        file.close();
-        if (!file)
-            throw std::runtime_error("cannot save image '" + path + "'");
+        const auto output = std::filesystem::u8path(path);
+        write_media_file(output, encode_image(input, metadata, media_path_format(output), quality));
     }
 
     void copy_video_frame(sd::Tensor<float>& video, const sd::Tensor<float>& frame, size_t index) {

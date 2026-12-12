@@ -70,8 +70,7 @@ small learned matrix that replaces the 32B encoder:
 ```
 
 The `mmh3-4b-*` matrices expect a Qwen3-VL-4B encoder and the `mmh3-8b-*`
-matrices a Qwen3-VL-8B encoder; match the two. Only the linear matrices are
-supported, not the `-mlp` residual variants. ClipProj is a community proof of
+matrices a Qwen3-VL-8B encoder; match the two. ClipProj is a community proof of
 concept: outputs are close to, not identical to, the 32B encoder. See the
 [model card](https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3) for
 measurements and limitations.
@@ -130,10 +129,13 @@ Select optional components when required by your checkpoint or task.
 | Example | Description |
 | --- | --- |
 | [Text to audio/video](../dgl/minimax_h3/minimax-h3-text-to-av.dgl) | Generate video and its soundtrack together. |
+| [pi-H3 text to audio/video](../dgl/minimax_h3/pi-h3-text-to-av.dgl) | Generate video and its soundtrack in four Euler steps with the native H3 VAEs. |
 | [First/last-frame conditioning](../dgl/minimax_h3/minimax-h3-first-last-frame.dgl) | Guide the video with endpoint images. |
 | [Reference to audio/video](../dgl/minimax_h3/minimax-h3-reference-to-av.dgl) | Use image, video and audio references. |
+| [Reference with frame-indexed guides](../dgl/minimax_h3/minimax-h3-reference-guides.dgl) | Combine a reference with first/last-frame guides and audio anchored at a frame. |
 | [Interpolated latent hires](../dgl/minimax_h3/minimax-h3-latent-hires.dgl) | Resize the draft latent, then run a second sampling pass. |
 | [Learned latent hires](../dgl/minimax_h3/minimax-h3-learned-hires.dgl) | Use a learned latent upscaler between sampling passes. |
+| [Audio/video continuation](../dgl/minimax_h3/minimax-h3-av-continuation.dgl) | Generate and join two clips with shared audio and video context. |
 
 #### Run a script
 
@@ -156,6 +158,31 @@ Choose another script from the table to run a different task. Add `--check`
 to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
+
+#### pi-H3 four-step generation
+
+Use a pruned MiniMax-H3 FL2VA transformer such as `minimax_h3_fl2va_pruned-Q4_K_M.gguf`.
+Save the [four-step pi-H3 adapter](https://huggingface.co/Lakonik/pi-H3/tree/main/pi_h3_4step_adapter)
+as `pi_h3_4step_adapter.safetensors` under `models/loras/minimax/` or set
+`adapter_path` in the script. Keep the MiniMax-H3 text encoder and both VAEs.
+The script applies the adapter's full-weight replacements and its LoRA at
+strength `1.0`. It uses the four-step pi-H3 schedule with video shift `12`,
+audio shift `3`, maximum raw sigma `0.96`, and final step size scale `0.6`.
+The adapter with `dwd` in its name requires a separate decoder head.
+
+#### Audio/video continuation
+
+The continuation example saves the finished video as `continuation-joined.avi`
+at 24 fps. It also writes `continuation-part-a.avi`,
+`continuation-part-b.avi` with its overlap removed, and `continuation-part-a.npy`
+with A's latent.
+
+Set `overlap_frames` to the maximum overlap you want. The script rounds down
+to a supported overlap and leaves at least half of B for new content. Set it
+to zero to generate two independent clips and join them.
+
+The video and audio VAEs use the default device. Set `vae_backend` to a device
+reported by `sd-cli --list-devices` to run both decoders on that device.
 
 #### Latent upscaling
 
@@ -333,7 +360,9 @@ Reference inputs are presented to Qwen3-VL in image, video, then audio order.
 Videos are sampled at 2 fps for the Qwen presentation while their full 24 fps
 latents condition the diffusion transformer. Paired video and audio references
 share the same timeline. Ref2VA cannot be combined with `--init-img` or
-`--end-img` in one request.
+`--end-img` in one request. To combine references with guides anchored at
+output frames, use the
+[frame-indexed guide DGL program](../dgl/minimax_h3/minimax-h3-reference-guides.dgl).
 
 Reference images preserve their aspect ratio and are downscaled only when
 their pixel area exceeds the generation canvas. Each axis is then snapped to

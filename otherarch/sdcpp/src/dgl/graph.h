@@ -76,7 +76,8 @@ namespace sd::dgl {
     std::vector<BoundArgument> bind_arguments(const Expr& expr, const std::vector<std::string>& names, bool all_required = false);
     std::vector<std::string> argument_names(const Operation& operation);
     IterationCall bind_iteration(const Expr& expr, const Syntax& syntax);
-    Graph compile(const std::string& source, const Registry& registry, bool host_inputs = false);
+    using HostInputKinds = std::map<std::string, Kind>;
+    Graph compile(const std::string& source, const Registry& registry, bool host_inputs = false, const HostInputKinds* input_kinds = nullptr);
     void analyze_resources(Graph& graph);
 
 }  // namespace sd::dgl

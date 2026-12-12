@@ -1,8 +1,9 @@
 #include "dgl/models/dit.h"
 
+#include <algorithm>
 #include <utility>
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
 #include "core/ggml_tensor_utils.h"
 #include "core/util.h"
 #include "dgl/diagnostic.h"
@@ -24,6 +25,18 @@ namespace sd::dgl::models {
     DiT::DiT(std::shared_ptr<ModelManager> manager, std::shared_ptr<SDBackendPool> backends)
         : Model(std::move(manager)),
           runtime_(*this, std::move(backends), ModelComponent::Diffusion, SDBackendModule::DIFFUSION, [this] { return build_runners(); }) {}
+
+    bool DiT::supports_batched_cfg() {
+#ifdef SD_USE_UPSTREAM_GGML
+        // Upstream SYCL group normalization only writes the first sample (#2510).
+        const auto backends = runtime_.backend_manager.runtime_backends(SDBackendModule::DIFFUSION);
+        return std::none_of(backends.begin(), backends.end(), [](ggml_backend_t backend) {
+            return sd_backend_is(backend, "SYCL");
+        });
+#else
+        return true;
+#endif
+    }
 
     int DiT::get_latent_channel() const {
         return find_model_definition(version())->geometry.latent_channels;
@@ -396,7 +409,8 @@ namespace sd::dgl::models {
                                                    present(condition.c_ref_audios), present(condition.c_reference_blocks),
                                                    options.audio_length, options.video_sigma_shift, options.audio_sigma_shift, step.target_sigma};
         } else if (sd_version_is_ltxav(version())) {
-            params.extra = LTXAVDiffusionExtra{nullptr, present(audio_time), options.audio_length, options.fps, present(options.video_positions), first(condition.extra_c_crossattns)};
+            params.extra = LTXAVDiffusionExtra{nullptr, present(audio_time), options.audio_length, options.fps,
+                                               present(options.video_positions), first(condition.extra_c_crossattns), present(step.mask)};
         } else if (sd_version_is_minit2i(version())) {
             params.extra = MiniT2IDiffusionExtra{params.y};
         } else if (sd_version_is_sensenova_u1(version())) {

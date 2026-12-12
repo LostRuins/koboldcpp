@@ -86,45 +86,52 @@ namespace Hunyuan {
 
             auto conv = std::dynamic_pointer_cast<Conv3d>(blocks["conv"]);
 
-            int pad_w = std::get<2>(kernel_size) / 2;
-            int pad_h = std::get<1>(kernel_size) / 2;
-            int pad_t = std::get<0>(kernel_size) - 1;
-            std::vector<ggml_tensor*> temporal_frames;
-            temporal_frames.reserve(x->ne[2] + pad_t);
+            int pad_w   = std::get<2>(kernel_size) / 2;
+            int pad_h   = std::get<1>(kernel_size) / 2;
+            int pad_t   = std::get<0>(kernel_size) - 1;
+            auto padded = ggml_ext_cont(ctx, x);
             if (pad_t > 0) {
-                if (carry != nullptr && carry->is_continuation()) {
-                    auto previous = carry->take();
-                    GGML_ASSERT(previous->ne[2] <= pad_t);
-                    for (int64_t frame = 0; frame < previous->ne[2]; frame++) {
-                        temporal_frames.push_back(ggml_ext_slice(ctx, previous, 2, frame, frame + 1));
-                    }
-                    for (int64_t frame = previous->ne[2]; frame < pad_t; frame++) {
-                        temporal_frames.push_back(ggml_ext_slice(ctx, x, 2, 0, 1));
-                    }
-                } else {
-                    auto first = ggml_ext_slice(ctx, x, 2, 0, 1);
-                    for (int frame = 0; frame < pad_t; frame++) {
-                        temporal_frames.push_back(first);
+                auto input                = padded;
+                auto previous             = carry != nullptr && carry->is_continuation() ? carry->take() : nullptr;
+                const int64_t frames      = input->ne[2];
+                const int64_t prev_frames = previous != nullptr ? previous->ne[2] : 0;
+                GGML_ASSERT(prev_frames <= pad_t);
+                const int64_t missing = pad_t - prev_frames;
+
+                auto repeat_first = [&](int64_t count) {
+                    auto first = ggml_ext_slice(ctx, input, 2, 0, 1, false);
+                    return count == 1 ? first : ggml_repeat_4d(ctx->ggml_ctx, first, first->ne[0], first->ne[1], count, first->ne[3]);
+                };
+
+                auto prefix = previous;
+                if (missing > 0) {
+                    auto first = repeat_first(missing);
+                    prefix     = previous != nullptr ? ggml_concat(ctx->ggml_ctx, previous, first, 2) : first;
+                }
+                padded = ggml_concat(ctx->ggml_ctx, prefix, input, 2);
+
+                if (carry != nullptr && carry->output != nullptr) {
+                    if (frames >= pad_t) {
+                        auto tail = ggml_ext_slice(ctx, x, 2, frames - pad_t, frames, false);
+                        carry->push(ggml_cont(ctx->ggml_ctx, tail));
+                    } else {
+                        // Avoid retaining the padding buffer across decoder chunks.
+                        const int64_t keep_first = std::min<int64_t>(missing, pad_t - frames);
+                        const int64_t keep_prev  = pad_t - frames - keep_first;
+                        auto tail                = input;
+                        if (keep_first > 0) {
+                            tail = frames == 1 ? repeat_first(keep_first + 1)
+                                               : ggml_concat(ctx->ggml_ctx, repeat_first(keep_first), tail, 2);
+                        }
+                        if (keep_prev > 0) {
+                            auto prev_tail = ggml_ext_slice(ctx, previous, 2, prev_frames - keep_prev, prev_frames, false);
+                            tail           = ggml_concat(ctx->ggml_ctx, prev_tail, tail, 2);
+                        }
+                        carry->push(tail);
                     }
                 }
             }
-            for (int64_t frame = 0; frame < x->ne[2]; frame++) {
-                temporal_frames.push_back(ggml_ext_slice(ctx, x, 2, frame, frame + 1));
-            }
 
-            if (pad_t > 0 && carry != nullptr && carry->output != nullptr) {
-                ggml_tensor* next = nullptr;
-                for (int frame = pad_t; frame > 0; frame--) {
-                    auto item = temporal_frames[temporal_frames.size() - frame];
-                    next      = next == nullptr ? item : ggml_concat(ctx->ggml_ctx, next, item, 2);
-                }
-                carry->push(ggml_cont(ctx->ggml_ctx, next));
-            }
-
-            ggml_tensor* padded = nullptr;
-            for (auto frame : temporal_frames) {
-                padded = padded == nullptr ? frame : ggml_concat(ctx->ggml_ctx, padded, frame, 2);
-            }
             auto replicate_pad = [&](ggml_tensor* input, int dim, int left, int right) {
                 if (left > 0) {
                     auto first = ggml_ext_slice(ctx, input, dim, 0, 1);

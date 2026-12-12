@@ -12,12 +12,12 @@ identity embedding once with the external Python tool, then reuse it.
 | --- | --- | --- | --- |
 | FLUX.1 base components | [FLUX.1 guide](flux.md) | `load_dit`, `load_vae`, `load_text_encoder` | Required; dev or schnell |
 | PuLID v0.9.x weights | [guozinan/PuLID](https://huggingface.co/guozinan/PuLID) | `pulid::load` | v0.9.1 is the tested version; v1.1 is unsupported |
-| Identity embedding | `source.pulidembd` from preparation below | `pulid::load_embedding` | Required for identity preservation |
+| Identity embedding | `source.npy` from preparation below | `tensor::load` | Required for identity preservation |
 
 ### Prepare the identity embedding
 
 The precompute tool extracts an identity embedding from a single portrait
-and writes it to a `.pulidembd` file. Run it once per source
+and writes it to a float32 `.npy` file. Run it once per source
 person; the same file is reused for any number of generations.
 
 Use
@@ -25,7 +25,7 @@ Use
 requires:
 - A working CUDA / CPU PyTorch stack
 - `insightface`, `facexlib`, `eva-clip`, `torchvision`, `opencv-python`,
-  `huggingface_hub`, `gguf`
+  `huggingface_hub`, `numpy`, `Pillow`
 - The PuLID weights file (same one stable-diffusion.cpp will load below)
 - The ToTheBeginning/PuLID repo's `pulid/` package (including
   `pulid/pipeline_flux.py`) and `eva_clip/` package on `PYTHONPATH`; `flux/`
@@ -36,17 +36,34 @@ From the source repository root, run:
 **Windows (PowerShell)**
 
 ```powershell
-python scripts\pulid_extract_id.py --portrait .\inputs\source-photo.jpg --pulid-weights .\models\pulid\pulid_flux_v0.9.1.safetensors --out .\inputs\source.pulidembd
+python scripts\pulid_extract_id.py --portrait .\inputs\source-photo.jpg --pulid-weights .\models\pulid\pulid_flux_v0.9.1.safetensors --out .\inputs\source.npy
 ```
 
 **Linux/macOS**
 
 ```sh
-python scripts/pulid_extract_id.py --portrait ./inputs/source-photo.jpg --pulid-weights ./models/pulid/pulid_flux_v0.9.1.safetensors --out ./inputs/source.pulidembd
+python scripts/pulid_extract_id.py --portrait ./inputs/source-photo.jpg --pulid-weights ./models/pulid/pulid_flux_v0.9.1.safetensors --out ./inputs/source.npy
 ```
 
 The script writes the embedding to the repository's `inputs/` directory.
 The examples below read the same file from the build directory.
+
+To reuse an existing `.pulidembd` file, save the following script as
+`convert-pulid.dgl` next to `source.pulidembd`. From that directory, run
+`sd-cli -M dgl --script convert-pulid.dgl` with an older executable that provides
+`pulid::load_embedding`. Set the generation script's `identity_path` to the
+resulting `source.npy`.
+
+```dgl
+# version: 0.0.0
+
+fn main() {
+    identity = pulid::load_embedding("source.pulidembd")
+    shape = tensor::shape(identity)
+    tensor::save("source.npy", tensor::reshape(identity, [shape[0], shape[1]]))
+    return identity
+}
+```
 
 ## Usage
 
@@ -86,7 +103,7 @@ and the server's file-access rules.
 
 Load PuLID weights separately with `pulid::load` on the same compute backend
 as the FLUX.1 denoiser. Read the identity embedding with
-`pulid::load_embedding` and bind it to a text condition with `pulid::apply`
+`tensor::load` and bind it to a text condition with `pulid::apply`
 before calling `predictor`. Each binding sets its own `strength` and can
 set `start_sigma` and `end_sigma` to bound the contribution in sigma space.
 Omitting both bounds enables the binding throughout sampling.
@@ -96,8 +113,8 @@ default guidance is 3.5.
 
 ## Options
 
-Load weights with `pulid::load`, read the prepared `.pulidembd` file with
-`pulid::load_embedding`, and attach it to the positive condition with
+Load weights with `pulid::load`, read the prepared `.npy` file with
+`tensor::load`, and attach it to the positive condition with
 `pulid::apply(..., strength=1.0)`. Typical identity strengths are 0.7–1.2.
 Optional `start_sigma` and `end_sigma` bound the active noise interval.
 

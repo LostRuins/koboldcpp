@@ -168,6 +168,30 @@ sd_tensor_t* sd_tensor_create(sd_tensor_type_t type, size_t rank, const int64_t*
     return result;
 }
 
+sd_tensor_t* sd_tensor_create_from_chunks(sd_tensor_type_t type, size_t rank, const int64_t* shape, const void* const* chunks, size_t chunk_count, size_t chunk_bytes) {
+    sd_tensor_t* result = nullptr;
+    sd::api::call([&] {
+        if (rank > 8 || (rank && !shape) || !chunks || !chunk_count || !chunk_bytes)
+            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "invalid tensor shape or chunks");
+        std::vector<int64_t> dimensions;
+        if (rank)
+            dimensions.assign(shape, shape + rank);
+        const auto bytes = sd::api::tensor_byte_size(type, dimensions);
+        if (bytes % chunk_bytes || bytes / chunk_bytes != chunk_count)
+            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "chunk sizes do not match the tensor shape");
+        for (size_t i = 0; i < chunk_count; ++i)
+            if (!chunks[i])
+                return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "tensor chunk data is required");
+        auto tensor       = std::make_unique<sd_tensor_t>(type, std::move(dimensions));
+        auto* destination = static_cast<uint8_t*>(tensor->mutable_data());
+        for (size_t i = 0; i < chunk_count; ++i)
+            std::memcpy(destination + i * chunk_bytes, chunks[i], chunk_bytes);
+        result = tensor.release();
+        return SD_STATUS_OK;
+    });
+    return result;
+}
+
 sd_tensor_t* sd_tensor_retain(const sd_tensor_t* tensor) {
     if (tensor)
         tensor->references.fetch_add(1, std::memory_order_relaxed);

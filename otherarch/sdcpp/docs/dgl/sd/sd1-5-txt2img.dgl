@@ -1,4 +1,5 @@
 # version: 0.0.0
+# model-source: path: "../models/checkpoints/v1-5-pruned-emaonly.safetensors", url: "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/f03de327dd89b501a01da37fc5240cf4fdba85a1/v1-5-pruned-emaonly.safetensors", sha256: 6ce0161689b3853acaa03779ec93eafe75a02f4ced659bee03f50797806fa2fa
 # docs/models/sd.md — SD 1.5
 
 var {

@@ -26,8 +26,6 @@ namespace sd::dgl {
     using ops::image_view;
     using ops::interpolate_tensor;
     using ops::read_image_tensor;
-    using ops::read_wav;
-    using ops::write_wav;
 
     const sd_tensor_t& i64_vector(const Value& value);
     std::vector<int64_t> read_int_vector(const Value& value);
