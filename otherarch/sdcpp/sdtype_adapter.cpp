@@ -41,6 +41,7 @@
 #include "src/model.h"
 #include "src/model_definition.h"
 #include "src/api/generation.h"
+#include "src/api/generation_program.h"
 #include "src/api/generation_template.h"
 #include "src/model/vae/geometry.hpp"
 #include "src/model_loader.h"
@@ -2395,10 +2396,35 @@ static constexpr char dgl_loader_block[] = R"(
     }
 )";
 
-static std::string dgl_preload_script(const SDLoadParams& lp, SDVersion version) {
+static std::string dgl_preload_script(const SDLoadParams& lp, SDVersion version, const sd::api::GenerationModel* model = nullptr) {
     const auto* definition = find_model_definition(version);
     if (definition == nullptr) return {};
     const auto components = dgl_load_components(lp, *definition);
+    std::string extra;
+    if (model) {
+        const auto& settings = model->config.context;
+        // Match the generation loaders so optional components share their cached weights.
+        auto load = [&](const char* loader, const std::string& path, SDBackendModule module) {
+            if (path.empty()) return;
+            const auto options = sd::api::loader_options(settings, module, *definition);
+            extra += std::string("    ") + loader + "(" + dgl_quote(path) + sd::api::arguments(options) + ")\n";
+        };
+        using sd::api::text;
+        // ControlNet and the Wan S2V audio encoder depend on request inputs.
+        // Let generation load them when a control image or driving audio is supplied.
+        if (sd::api::supports_generation(*definition, true)) {
+            if (sd_version_is_wan(version) || sd_version_is_lingbot_video(version))
+                load("load_dit", text(settings.high_noise_diffusion_model_path), SDBackendModule::DIFFUSION);
+            if (model->wan_vision_condition && !model->wan_vace && version != VERSION_WAN2_2_S2V)
+                load("load_vision_encoder", text(settings.clip_vision_path), SDBackendModule::TE);
+            if (sd_version_is_ltxav(version) || version == VERSION_MINIMAX_H3) {
+                const auto audio_vae = text(settings.audio_vae_path);
+                load("load_audio_vae", audio_vae.empty() ? model->embedded_audio_vae : audio_vae, SDBackendModule::VAE);
+            }
+        } else if (sd_version_is_ideogram4(version)) {
+            load("load_dit", text(settings.uncond_diffusion_model_path), SDBackendModule::DIFFUSION);
+        }
+    }
     return
         std::string{}
         + "var {\n"
@@ -2406,6 +2432,7 @@ static std::string dgl_preload_script(const SDLoadParams& lp, SDVersion version)
         + "}\n"
         + "fn main() {\n"
         + dgl_loader_block
+        + extra
         + "    return { unet = unet, text = text, vae = vae }\n"
         + "}\n";
 }
@@ -2774,8 +2801,9 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
         // context's own execution, configured by GenerationContext). The loader
         // arguments mirror the library's generation bindings, so the generation
         // reuses these cached components instead of loading its own copies.
-        if (auto dgl_ctx = sd_ctx_get_dgl_ctx(new_params->sd_ctx); dgl_ctx != nullptr) {
-            const std::string script = dgl_preload_script(lp, info.version);
+        try {
+            auto dgl_ctx = sd_ctx_get_dgl_ctx(new_params->sd_ctx);
+            const std::string script = dgl_preload_script(lp, info.version, &new_params->sd_ctx->engine->model);
             debugprintf("Preloading models via DGL:\n%s", script.c_str());
             sd_dgl_result_t* result = nullptr;
             const sd_status_t prep_status = sd_dgl_run(dgl_ctx, script.c_str(), nullptr, 0, &result);
@@ -2783,11 +2811,14 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
                 const char* error = sd_dgl_error();
                 printf("KCPP SD: DGL preload failed (status %d)%s%s\n",
                         (int)prep_status, (error ? ": " : ""), (error ? error : ""));
-                // Don't fail - generation will lazy-load on first use
             }
             if (result != nullptr) {
                 sd_dgl_result_free(result);
             }
+            if (prep_status != SD_STATUS_OK) return false;
+        } catch (const std::exception& e) {
+            printf("KCPP SD: DGL preload failed: %s\n", e.what());
+            return false;
         }
         if (info.is_video_model) {
             printf("\nSetting to Video Generation Mode!\n");
