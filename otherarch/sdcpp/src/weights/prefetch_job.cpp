@@ -16,7 +16,7 @@ namespace sd::weights {
         return batch == weight || batch == PrefetchPublication::ReadAheadOnly || weight == PrefetchPublication::ReadAheadOnly;
     }
 
-    PrefetchPlan plan_prefetch_batch(const std::vector<PrefetchCandidate>& candidates, size_t file_budget) {
+    PrefetchPlan plan_prefetch_batch(const std::vector<PrefetchCandidate>& candidates, size_t file_budget, size_t payload_limit) {
         PrefetchPlan plan;
         const TensorState* file_group = nullptr;
         size_t file_bytes = 0, file_count = 0, file_reads = 0, thread_scratch = 0;
@@ -28,6 +28,8 @@ namespace sd::weights {
                 continue;
             }
             const auto& state = *entry.state;
+            if (file_count && candidate.host_bytes > payload_limit - std::min(file_bytes, payload_limit))
+                continue;
             if (file_count && !shares_batch(plan.file_publication, entry.publication))
                 continue;
             if (file_group && (file_group->resource != state.resource || file_group->source_file != state.source_file ||
@@ -95,12 +97,19 @@ namespace sd::weights {
         PrefetchReservations::Reservation memory;
         PrefetchReservations::Reservation read_ahead_memory;
         PrefetchReservations::Reservation reading_memory;
+        PrefetchReservations::Reservation planned;
+        size_t payload = 0;
         PrefetchPublication publication;
         ModelLoader::Dependencies sources;
         FileReadQueue::Ticket read;
         std::vector<TensorState*> upload;
         bool ready = false;
         bool read_succeeded = false;
+
+        bool allocate(ggml_backend_buffer_type_t type);
+        void reset_buffers();
+        bool read_model(PrefetchReservations& reservations, ggml_backend_buffer_type_t preferred,
+                        PrefetchReservations::ModelBytes bytes, const std::function<bool()>& load);
     };
 
     static StagedBuffer allocate_staging(PrefetchReservations& reservations, ggml_backend_t backend,
@@ -163,6 +172,51 @@ namespace sd::weights {
             tensor->data = nullptr;
             tensor->extra = nullptr;
         }
+    }
+
+    bool PrefetchJob::HostBatch::allocate(ggml_backend_buffer_type_t type) {
+        buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(context.get(), type));
+        if (buffer && read_ahead_context)
+            read_ahead_buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(read_ahead_context.get(), ggml_backend_cpu_buffer_type()));
+        if (buffer && (!read_ahead_context || read_ahead_buffer))
+            return true;
+        reset_buffers();
+        return false;
+    }
+
+    void PrefetchJob::HostBatch::reset_buffers() {
+        buffer.reset();
+        read_ahead_buffer.reset();
+        // Failed multi-buffer allocation can leave tensor bindings to freed buffers.
+        unbind_tensors(context.get());
+        unbind_tensors(read_ahead_context.get());
+    }
+
+    bool PrefetchJob::HostBatch::read_model(PrefetchReservations& reservations, ggml_backend_buffer_type_t preferred,
+                                            PrefetchReservations::ModelBytes bytes, const std::function<bool()>& load) {
+        auto claim = reservations.start_model(std::move(planned), bytes);
+        if (!claim) {
+            LOG_DEBUG("model prefetch skipped batch under memory pressure");
+            return false;
+        }
+        struct Rollback {
+            HostBatch& batch;
+            ~Rollback() {
+                if (!batch.ready)
+                    batch.reset_buffers();
+            }
+        } rollback{*this};
+        const auto cpu = ggml_backend_cpu_buffer_type();
+        if (!allocate(preferred) && (preferred == cpu || !allocate(cpu))) {
+            LOG_DEBUG("model prefetch could not allocate host buffers");
+            return false;
+        }
+        if (!load())
+            return false;
+        memory = std::move(claim->main);
+        read_ahead_memory = std::move(claim->separate);
+        ready = true;
+        return true;
     }
 
     static size_t device_commit(ggml_backend_t backend, size_t bytes) {
@@ -296,32 +350,49 @@ namespace sd::weights {
             read.target.destination = tensor;
             targets.push_back(std::move(read));
             entries_.emplace(state, Entry{{PrefetchSource::File, it->publication}, tensor});
+            if (resources.model)
+                host->payload += ggml_nbytes(tensor);
             if (it->early_upload)
                 upload.push_back(state);
         }
-        auto read = detach_reads(targets, &host->sources);
+        auto read = detach_reads(std::move(targets), &host->sources, resources.model ? &resources.model->readers : nullptr);
         const auto backend = first->state->compute_backend;
         const auto pinned = sd_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
         const auto cpu = ggml_backend_cpu_buffer_type();
         const auto scratch = plan.file_scratch;
+        const bool use_pinned = pinned && (storage ? storage_type == pinned : !upload.empty());
+        const auto separate_bytes = context_bytes(cpu, host->read_ahead_context.get());
+
+        if (resources.model) {
+            // Use backend host allocation on the reader only for verified backends.
+            const auto preferred = use_pinned && sd_backend_is(backend, "CUDA") ? pinned : cpu;
+            const auto main = std::max(context_bytes(preferred, host->context.get()), context_bytes(cpu, host->context.get()));
+            const auto limit = std::min(resources.model->remaining, MAX_WEIGHT_BLOCK_BYTES);
+            if (main > limit || separate_bytes > limit - main || scratch > limit - main - separate_bytes) {
+                erase_entries(PrefetchSource::File);
+                return;
+            }
+            const auto charge = main + separate_bytes + scratch;
+            host->planned = resources.reservations.plan_model(charge);
+            host_ = std::move(host);
+            // The reader only owns this batch and detached sources. It never
+            // consults live tensor states, the store or phase scheduling data.
+            auto task = [batch = host_.get(), &reservations = resources.reservations, read = std::move(read),
+                         preferred, bytes = PrefetchReservations::ModelBytes{main, separate_bytes, scratch}] {
+                return batch->read_model(reservations, preferred, bytes, read);
+            };
+            host_->read = resources.reader.enqueue(std::move(task), FileReadQueue::Priority::Model);
+            resources.model->remaining -= charge;
+            resources.model->queued += host_->payload;
+            return;
+        }
+
         auto allocate_host = [&](ggml_backend_buffer_type_t type) {
             const auto main = context_bytes(type, host->context.get());
-            const auto bytes = main + std::min(context_bytes(cpu, host->read_ahead_context.get()), SIZE_MAX - main);
-            if (scratch > MAX_WEIGHT_BLOCK_BYTES || bytes > MAX_WEIGHT_BLOCK_BYTES - scratch ||
-                !policy.admit_host(bytes + scratch, 0))
-                return false;
-            host->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(host->context.get(), type));
-            if (host->buffer && host->read_ahead_context)
-                host->read_ahead_buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(host->read_ahead_context.get(), cpu));
-            if (host->buffer && (!host->read_ahead_context || host->read_ahead_buffer))
-                return true;
-            host->buffer.reset();
-            // Failed multi-buffer allocation can leave tensor bindings to freed buffers.
-            unbind_tensors(host->context.get());
-            unbind_tensors(host->read_ahead_context.get());
-            return false;
+            const auto bytes = main + std::min(separate_bytes, SIZE_MAX - main);
+            return scratch <= MAX_WEIGHT_BLOCK_BYTES && bytes <= MAX_WEIGHT_BLOCK_BYTES - scratch &&
+                   policy.admit_host(bytes + scratch, 0) && host->allocate(type);
         };
-        const bool use_pinned = pinned && (storage ? storage_type == pinned : !upload.empty());
         if ((!use_pinned || !allocate_host(pinned)) && !allocate_host(cpu)) {
             erase_entries(PrefetchSource::File);
             return;
@@ -656,11 +727,26 @@ namespace sd::weights {
 
     bool PrefetchJob::has_completed_host_read() const { return host_ && !host_->read.pending(); }
 
+    bool PrefetchJob::has_queued_host_read() const { return host_ && host_->read.queued(); }
+
+    bool PrefetchJob::release_model_read(bool wait) {
+        return !host_ || host_->read.reset(wait);
+    }
+
+    size_t PrefetchJob::ready_model_bytes() const {
+        // The ticket publishes the reader's writes to the batch, including ready.
+        return has_completed_host_read() && host_->ready ? host_->payload : 0;
+    }
+
     const ggml_tensor* PrefetchJob::host_copy(const TensorState& state) const {
         if (!host_ || !host_->read_succeeded)
             return nullptr;
         const auto it = entries_.find(const_cast<TensorState*>(&state));
         return it == entries_.end() ? nullptr : it->second.host;
+    }
+
+    bool PrefetchJob::consumed() const {
+        return !references([](auto* state) { return !state->loaded() && !state->staged(); });
     }
 
     bool PrefetchJob::references(const std::function<bool(TensorState*)>& matches) const {

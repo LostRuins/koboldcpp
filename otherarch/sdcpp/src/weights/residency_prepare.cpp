@@ -24,7 +24,13 @@ namespace sd::weights {
         });
     }
 
-    AllocStatus Residency::prepare(const std::vector<ggml_tensor*>& tensors) {
+    AllocStatus Residency::prepare(const std::vector<ggml_tensor*>& tensors, bool prefetch_upload) {
+        struct UploadScope {
+            bool& enabled;
+            bool saved;
+            ~UploadScope() { enabled = saved; }
+        } scope{prefetch_upload_, prefetch_upload_};
+        prefetch_upload_ = prefetch_upload;
         const auto merge = merges_();
         return prepare(tensors, *merge);
     }
@@ -44,6 +50,7 @@ namespace sd::weights {
         if (states.empty())
             return AllocStatus::Success;
 
+        prefetcher_.activate_model(states);
         std::map<ggml_backend_t, std::vector<TensorState*>> by_compute;
         for (auto* state : states) {
             if (state->compute_backend && !sd_backend_is_cpu(state->compute_backend))
@@ -62,6 +69,7 @@ namespace sd::weights {
         // Merged copies are as large as their originals, so when the copies do not fit, merging in
         // batches would not fit at the end either.
         const auto copies = ensure_copies_releasing_read_ahead(states, devices);
+        prefetcher_.release_loaded_model_batches();
         if (copies != AllocStatus::Success)
             return copies;
         return merge_loras(states, merger);
