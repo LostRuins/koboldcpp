@@ -321,29 +321,71 @@ class KoboldCppContextManagement:
         return ContextManagementRuntime.error_payload(exc)
 
 
+# GBNF grammar for the exact compaction-state contract. The root cannot finish
+# until the required non-empty summary and all typed fields have been emitted;
+# this prevents an immediate EOS token from producing an empty MAP response.
+_COMPACTION_STATE_GBNF = r"""
+root ::= ws "{" ws summary-key ws ":" ws nonempty-json-string ws "," ws facts-key ws ":" ws string-array ws "," ws decisions-key ws ":" ws string-array ws "," ws constraints-key ws ":" ws string-array ws "," ws open-questions-key ws ":" ws string-array ws "," ws pending-tasks-key ws ":" ws string-array ws "," ws completed-tasks-key ws ":" ws string-array ws "," ws pending-user-request-key ws ":" ws json-string ws "," ws resume-instruction-key ws ":" ws json-string ws "," ws active-tool-cycle-key ws ":" ws json-string ws "," ws identifiers-key ws ":" ws string-array ws "," ws evidence-refs-key ws ":" ws string-array ws "," ws tool-results-key ws ":" ws string-array ws "," ws warnings-key ws ":" ws string-array ws "}" ws
+summary-key ::= "\"summary\""
+facts-key ::= "\"facts\""
+decisions-key ::= "\"decisions\""
+constraints-key ::= "\"constraints\""
+open-questions-key ::= "\"open_questions\""
+pending-tasks-key ::= "\"pending_tasks\""
+completed-tasks-key ::= "\"completed_tasks\""
+pending-user-request-key ::= "\"pending_user_request\""
+resume-instruction-key ::= "\"resume_instruction\""
+active-tool-cycle-key ::= "\"active_tool_cycle\""
+identifiers-key ::= "\"identifiers\""
+evidence-refs-key ::= "\"evidence_refs\""
+tool-results-key ::= "\"tool_results\""
+warnings-key ::= "\"warnings\""
+string-array ::= "[" ws (json-string (ws "," ws json-string)*)? ws "]"
+json-string ::= "\"" json-char* "\""
+nonempty-json-string ::= "\"" json-char json-char* "\""
+json-char ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" hex hex hex hex)
+hex ::= [0-9a-fA-F]
+ws ::= [ \t\n\r]*
+"""
+
+
 def make_native_compaction_generator(
     native_generate: Callable[..., dict[str, Any]],
     context_limit: int,
 ) -> Callable[..., dict[str, Any]]:
-    """Preserve the existing KoboldCpp native-generator adapter contract.
+    """Generate schema-constrained compaction JSON and retain native diagnostics.
 
     The model lock is acquired by the job worker, not by this callback. The
     callback therefore assumes its caller owns the shared model-busy lock.
+    A GBNF root requires a nonempty summary, so EOS is not legal before a
+    complete state object has been generated. The native stop/token metadata
+    is returned to context_compaction for actionable failure diagnostics.
     """
     def _generate(prompt: str, max_output_tokens: int, *, attempt: int = 0) -> dict[str, Any]:
-        retrying = int(attempt) > 0
+        attempt = max(0, int(attempt))
+        # The prior first attempt used temperature=0.1/top_k=1, which is
+        # extremely greedy and can select EOS immediately. Constrained JSON
+        # decoding makes modest sampling safer without sacrificing structure.
+        sampling = (
+            (0.20, 40, 0.95),
+            (0.30, 60, 0.97),
+            (0.40, 80, 0.98),
+            (0.45, 100, 0.98),
+        )[min(attempt, 3)]
+        temperature, top_k, top_p = sampling
         result = native_generate(
             {
                 "prompt": prompt,
                 "memory": "",
                 "max_context_length": int(context_limit),
                 "max_length": int(max_output_tokens),
-                "temperature": 0.25 if retrying else 0.1,
-                "top_k": 20 if retrying else 1,
-                "top_p": 0.95 if retrying else 1.0,
+                "temperature": temperature,
+                "top_k": top_k,
+                "top_p": top_p,
                 "rep_pen": 1.0,
                 "stop_sequence": [],
                 "ban_eos_token": False,
+                "grammar": _COMPACTION_STATE_GBNF,
             },
             stream_flag=False,
         )
@@ -353,5 +395,12 @@ def make_native_compaction_generator(
             "status": result.get("status", -1),
             "text": result.get("text", ""),
             "completion_tokens": result.get("completion_tokens"),
+            "stopreason": result.get("stopreason"),
+            "prompt_tokens": result.get("prompt_tokens"),
+            "attempt": attempt,
+            "max_output_tokens": int(max_output_tokens),
+            "temperature": temperature,
+            "top_k": top_k,
+            "top_p": top_p,
         }
     return _generate

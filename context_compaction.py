@@ -31,7 +31,9 @@ class CompactionConfig:
     max_output_tokens: int = 1536
     min_output_tokens: int = 192
     prompt_safety_tokens: int = 256
-    reduce_group_target_tokens: int = 2500
+    # Zero selects an adaptive target derived from the live maintenance reserve.
+    # A positive value remains an optional operator-imposed upper bound.
+    reduce_group_target_tokens: int = 0
     max_map_chunks: int = 2048
     max_reduce_levels: int = 8
     # Total additional generation attempts after an empty or unparsable result.
@@ -42,7 +44,7 @@ class CompactionConfig:
             raise CompactionError("Maintenance reserve is too small for safe compaction")
         if self.max_output_tokens < self.min_output_tokens or self.min_output_tokens < 64:
             raise CompactionError("Invalid compaction output-token limits")
-        if self.prompt_safety_tokens < 0 or self.reduce_group_target_tokens < 256:
+        if self.prompt_safety_tokens < 0 or (self.reduce_group_target_tokens != 0 and self.reduce_group_target_tokens < 256):
             raise CompactionError("Invalid compaction prompt limits")
         if not 0 <= self.max_response_retries <= 3:
             raise CompactionError("Response retries must be between 0 and 3")
@@ -233,12 +235,26 @@ def _invoke_generator(
     return generate(prompt, max_output_tokens)
 
 
-def _result_text(result: str | dict[str, Any], stage: str) -> tuple[str, int | None]:
-    """Extract text and native completion-token metadata when available."""
+def _result_text(
+    result: str | dict[str, Any], stage: str
+) -> tuple[str, int | None, dict[str, Any]]:
+    """Extract text, token counts and native stop diagnostics when available."""
     completion_tokens: int | None = None
+    diagnostics: dict[str, Any] = {}
     if isinstance(result, dict):
+        diagnostics = {
+            key: result.get(key)
+            for key in (
+                "status", "stopreason", "prompt_tokens", "completion_tokens",
+                "attempt", "max_output_tokens", "temperature", "top_k", "top_p",
+            )
+            if key in result
+        }
         if result.get("status", 1) not in (1, "ok", "success", None):
-            raise CompactionError(f"Model generation failed during {stage}: {result.get('status')}")
+            raise CompactionError(
+                f"Model generation failed during {stage}: "
+                f"status={result.get('status')!r}; native={diagnostics}"
+            )
         text = result.get("text")
         if text is None:
             text = result.get("content", "")
@@ -250,7 +266,7 @@ def _result_text(result: str | dict[str, Any], stage: str) -> tuple[str, int | N
                 completion_tokens = None
     else:
         text = result
-    return (text.strip() if isinstance(text, str) else "", completion_tokens)
+    return (text.strip() if isinstance(text, str) else "", completion_tokens, diagnostics)
 
 
 def _generate_summary(
@@ -300,9 +316,18 @@ def _generate_summary(
             )
 
         result = _invoke_generator(generate, attempt_prompt, attempt_output_tokens, attempt)
-        response, reported_completion_tokens = _result_text(result, stage)
+        response, reported_completion_tokens, native_diagnostics = _result_text(result, stage)
         if not response:
-            last_failure = "empty response (immediate EOS or no text)"
+            stopreason = native_diagnostics.get("stopreason")
+            stop_labels = {1: "EOS", 2: "stop_sequence", -1: "aborted", -2: "native_generation_error"}
+            stop_label = stop_labels.get(stopreason, "unknown")
+            diagnostic_text = ", ".join(
+                f"{key}={value!r}" for key, value in native_diagnostics.items()
+            ) or "native metadata unavailable"
+            last_failure = (
+                f"empty response (stopreason={stopreason!r}/{stop_label}; "
+                f"{diagnostic_text})"
+            )
         else:
             try:
                 return _parse_summary(response)
@@ -424,22 +449,79 @@ Output exactly one valid JSON object. Start with {{ and finish with }}.
 """
 
 
+def _dynamic_prompt_input_target(
+    reserve_tokens: int,
+    prompt_overhead_tokens: int,
+    output_tokens: int,
+    safety_tokens: int,
+    *,
+    utilization: float = 0.80,
+    minimum: int = 256,
+) -> int:
+    """Derive a source-chunk target from the currently available maintenance budget."""
+    available = int(reserve_tokens) - int(prompt_overhead_tokens) - int(output_tokens) - int(safety_tokens)
+    if available < minimum:
+        raise CompactionError(
+            "Maintenance reserve cannot fit a compaction prompt and its output allowance "
+            f"(reserve={reserve_tokens}, prompt_overhead={prompt_overhead_tokens}, "
+            f"output={output_tokens}, safety={safety_tokens}, available={available})"
+        )
+    return max(minimum, int(available * max(0.25, min(float(utilization), 0.95))))
+
+
 def _compact_continuity_for_snapshot(
     raw_ledger: dict[str, Any],
     token_count: TokenCounter,
     generate: Generator,
     config: CompactionConfig,
+    *,
+    ledger_budget: int,
 ) -> dict[str, Any]:
-    # Keep the ledger within a bounded portion of the maintenance reserve. If
-    # all independent task records cannot fit, fail closed instead of dropping
-    # a request or result. A future external provider can hold the full index.
-    ledger_budget = min(6000, max(512, config.reserve_tokens // 2))
+    """Compact the independent task ledger into the space left by the main state."""
+    tasks = raw_ledger.get("tasks", []) if isinstance(raw_ledger, dict) else []
+    task_count = max(1, len(tasks) if isinstance(tasks, list) else 1)
+    per_task_budget = max(256, int(ledger_budget) // task_count)
+
+    # Allocate smaller per-task outputs as the ledger grows. The floor matches
+    # CompactionConfig.min_output_tokens; the source archive retains verbatim data.
+    request_output_tokens = max(
+        config.min_output_tokens, min(320, per_task_budget // 4)
+    )
+    response_output_tokens = max(
+        config.min_output_tokens, min(448, per_task_budget // 2)
+    )
+
+    request_prompt_overhead = token_count(
+        _continuity_summary_prompt("", "task TASK.REQUEST", "REQUEST")
+    )
+    response_prompt_overhead = token_count(
+        _continuity_summary_prompt("", "task TASK.RESULT", "TASK-RESULT-MAP")
+    )
+    request_chunk_target = _dynamic_prompt_input_target(
+        config.reserve_tokens, request_prompt_overhead, request_output_tokens,
+        config.prompt_safety_tokens, utilization=0.80,
+    )
+    response_chunk_target = _dynamic_prompt_input_target(
+        config.reserve_tokens, response_prompt_overhead, response_output_tokens,
+        config.prompt_safety_tokens, utilization=0.80,
+    )
+
+    # Keep short requests verbatim, but lower the threshold as task count rises.
+    request_verbatim_threshold = min(
+        512, max(96, per_task_budget // 3)
+    )
+    response_verbatim_threshold = min(
+        160, max(64, per_task_budget // 8)
+    )
+
     continuity_config = ContinuityCompactionConfig(
-        ledger_token_budget=ledger_budget,
-        request_verbatim_max_tokens=512,
-        request_summary_output_tokens=320,
-        response_summary_output_tokens=448,
-        response_chunk_target_tokens=1800,
+        ledger_token_budget=int(ledger_budget),
+        request_verbatim_max_tokens=request_verbatim_threshold,
+        request_summary_output_tokens=request_output_tokens,
+        response_summary_output_tokens=response_output_tokens,
+        response_chunk_target_tokens=response_chunk_target,
+        request_chunk_target_tokens=request_chunk_target,
+        response_verbatim_max_tokens=response_verbatim_threshold,
     )
 
     def summarize(text: str, label: str, phase: str, output_tokens: int) -> dict[str, Any]:
@@ -471,12 +553,18 @@ def compact_snapshot(
     """Map-reduce compact a session snapshot within a reserved token budget."""
     config.validate()
     records = _message_text(snapshot)
-    chunk_budget = min(
-        config.reduce_group_target_tokens,
-        config.reserve_tokens - config.max_output_tokens - config.prompt_safety_tokens,
+    map_prompt_overhead = token_count(
+        _summary_prompt("", "message 0000 role=assistant part 1", "MAP")
     )
-    if chunk_budget < 256:
-        raise CompactionError("Reserved maintenance space cannot fit a safe compaction prompt")
+    chunk_budget = _dynamic_prompt_input_target(
+        config.reserve_tokens,
+        map_prompt_overhead,
+        config.max_output_tokens,
+        config.prompt_safety_tokens,
+        utilization=0.80,
+    )
+    if config.reduce_group_target_tokens:
+        chunk_budget = min(chunk_budget, config.reduce_group_target_tokens)
 
     source_chunks: list[tuple[str, str]] = []
     for record in records:
@@ -554,23 +642,100 @@ def compact_snapshot(
         final_state["pending_user_request"] = ""
         final_state["resume_instruction"] = ""
 
-    raw_continuity_ledger = snapshot.get("continuity_ledger")
-    if raw_continuity_ledger is not None:
-        if not isinstance(raw_continuity_ledger, dict):
-            raise CompactionError("snapshot.continuity_ledger must be a JSON object")
-        final_state["continuity_ledger"] = _compact_continuity_for_snapshot(
-            raw_continuity_ledger, token_count, generate, config
-        )
-
     final_state["compaction_metadata"] = {
         "algorithm": "token-aware-map-reduce",
+        "adaptive_chunking": True,
         "source_message_count": len(records),
         "source_chunk_count": len(source_chunks),
         "reduce_levels": level,
         "source_archive_required": True,
         "tokenizer_budget": chunk_budget,
+        "map_chunk_target_tokens": chunk_budget,
         "reserve_tokens": config.reserve_tokens,
+        "prompt_safety_tokens": config.prompt_safety_tokens,
     }
+
+    raw_continuity_ledger = snapshot.get("continuity_ledger")
+    if raw_continuity_ledger is not None:
+        if not isinstance(raw_continuity_ledger, dict):
+            raise CompactionError("snapshot.continuity_ledger must be a JSON object")
+
+        # The old implementation gave the ledger only half the reserve, even
+        # though the main summary and ledger are compacted sequentially. Budget
+        # the final serialized state instead: main state + ledger + safety.
+        base_state_tokens = token_count(
+            json.dumps(final_state, ensure_ascii=False, separators=(",", ":"))
+        )
+        ledger_budget = (
+            config.reserve_tokens - base_state_tokens - config.prompt_safety_tokens
+        )
+        if ledger_budget < 256:
+            raise CompactionError(
+                "The main compacted state leaves insufficient room for the continuity ledger: "
+                f"base_state_tokens={base_state_tokens}, reserve_tokens={config.reserve_tokens}, "
+                f"safety_tokens={config.prompt_safety_tokens}, available_ledger_tokens={ledger_budget}. "
+                "Increase the maintenance reserve or reduce the main-state output; no task records were dropped."
+            )
+
+        compacted_ledger = _compact_continuity_for_snapshot(
+            raw_continuity_ledger, token_count, generate, config,
+            ledger_budget=ledger_budget,
+        )
+        final_state["continuity_ledger"] = compacted_ledger
+        ledger_tokens = token_count(
+            json.dumps(compacted_ledger, ensure_ascii=False, separators=(",", ":"))
+        )
+        final_state["compaction_metadata"].update({
+            "continuity_ledger_budget_tokens": ledger_budget,
+            "continuity_ledger_tokens": ledger_tokens,
+        })
+        # Recount after adding diagnostics; write the measured total/remaining
+        # capacity, then verify once more after those fields are present.
+        for _ in range(4):
+            final_tokens = token_count(
+                json.dumps(final_state, ensure_ascii=False, separators=(",", ":"))
+            )
+            expected_remaining = max(0, config.reserve_tokens - final_tokens)
+            metadata = final_state["compaction_metadata"]
+            if (metadata.get("compacted_state_tokens") == final_tokens and
+                    metadata.get("remaining_reserve_tokens") == expected_remaining):
+                break
+            metadata.update({
+                "compacted_state_tokens": final_tokens,
+                "remaining_reserve_tokens": expected_remaining,
+            })
+        verified_final_tokens = token_count(
+            json.dumps(final_state, ensure_ascii=False, separators=(",", ":"))
+        )
+        if verified_final_tokens + config.prompt_safety_tokens > config.reserve_tokens:
+            raise CompactionError(
+                "Complete compacted state exceeds the maintenance reserve: "
+                f"state_tokens={verified_final_tokens}, reserve_tokens={config.reserve_tokens}, "
+                f"safety_tokens={config.prompt_safety_tokens}. No task records were dropped."
+            )
+    else:
+        for _ in range(4):
+            final_tokens = token_count(
+                json.dumps(final_state, ensure_ascii=False, separators=(",", ":"))
+            )
+            expected_remaining = max(0, config.reserve_tokens - final_tokens)
+            metadata = final_state["compaction_metadata"]
+            if (metadata.get("compacted_state_tokens") == final_tokens and
+                    metadata.get("remaining_reserve_tokens") == expected_remaining):
+                break
+            metadata.update({
+                "compacted_state_tokens": final_tokens,
+                "remaining_reserve_tokens": expected_remaining,
+            })
+        verified_final_tokens = token_count(
+            json.dumps(final_state, ensure_ascii=False, separators=(",", ":"))
+        )
+        if verified_final_tokens + config.prompt_safety_tokens > config.reserve_tokens:
+            raise CompactionError(
+                "Complete compacted state exceeds the maintenance reserve: "
+                f"state_tokens={verified_final_tokens}, reserve_tokens={config.reserve_tokens}, "
+                f"safety_tokens={config.prompt_safety_tokens}."
+            )
     return final_state
 
 

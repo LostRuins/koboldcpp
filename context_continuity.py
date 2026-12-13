@@ -73,6 +73,7 @@ class ContinuityCompactionConfig:
     response_summary_output_tokens: int = 448
     response_chunk_target_tokens: int = 1800
     request_chunk_target_tokens: int = 1800
+    response_verbatim_max_tokens: int = 128
     max_tasks: int = 512
     max_events_per_task: int = 4096
 
@@ -85,6 +86,8 @@ class ContinuityCompactionConfig:
             raise ContinuityError("Continuity summary output allowance must be at least 64 tokens")
         if self.response_chunk_target_tokens < 256 or self.request_chunk_target_tokens < 256:
             raise ContinuityError("Continuity request/response chunk target is too small")
+        if self.response_verbatim_max_tokens < 0:
+            raise ContinuityError("Response verbatim threshold cannot be negative")
         if self.max_tasks < 1 or self.max_events_per_task < 1:
             raise ContinuityError("Continuity record limits must be positive")
 
@@ -281,6 +284,8 @@ def compact_continuity_ledger(
     task_outputs: list[dict[str, Any]] = []
     summarized_requests = 0
     summarized_results = 0
+    verbatim_results = 0
+    reused_results = 0
 
     for task in ledger["tasks"]:
         task_id = task["task_id"]
@@ -333,8 +338,48 @@ def compact_continuity_ledger(
             }
             summarized_requests += 1
 
-        response_text, event_refs = _response_source(task["events"], task["prior_response"])
-        if response_text.strip():
+        prior = task["prior_response"]
+        response_text, event_refs = _response_source(task["events"], prior)
+        if not task["events"] and prior:
+            # The prior response is already a compacted task result. Reuse it
+            # unchanged when there are no new events instead of paying for a
+            # redundant model call on every maintenance cycle.
+            response_out = {
+                "summary": str(prior.get("summary") or ""),
+                "facts": _bounded_items(prior.get("facts")),
+                "conclusions": _bounded_items(prior.get("conclusions")),
+                "open_questions": _bounded_items(prior.get("open_questions")),
+                "pending_tasks": _bounded_items(prior.get("pending_tasks")),
+                "completed_tasks": _bounded_items(prior.get("completed_tasks")),
+                "evidence_refs": _bounded_items(prior.get("evidence_refs")),
+                "tool_results": _bounded_items(prior.get("tool_results")),
+                "warnings": _bounded_items(prior.get("warnings")),
+                "source_event_refs": list(dict.fromkeys(
+                    [x for x in prior.get("source_event_refs", []) if isinstance(x, str)]
+                )),
+                "source_event_count": int(prior.get("source_event_count", 0) or 0),
+                "representation": str(prior.get("representation") or "summarized"),
+            }
+            reused_results += 1
+        elif response_text.strip() and token_count(response_text) <= config.response_verbatim_max_tokens:
+            # Tiny assistant/tool responses are already compact. Preserve them
+            # exactly instead of invoking the model for a no-op summary.
+            response_out = {
+                "summary": response_text,
+                "facts": [],
+                "conclusions": [],
+                "open_questions": [],
+                "pending_tasks": [],
+                "completed_tasks": [],
+                "evidence_refs": [],
+                "tool_results": [],
+                "warnings": [],
+                "source_event_refs": list(dict.fromkeys(event_refs)),
+                "source_event_count": len(task["events"]),
+                "representation": "verbatim",
+            }
+            verbatim_results += 1
+        elif response_text.strip():
             chunks = _split_by_tokens(response_text, config.response_chunk_target_tokens, token_count)
             response_summaries: list[dict[str, Any]] = []
             for part_no, part in enumerate(chunks, 1):
@@ -387,11 +432,11 @@ def compact_continuity_ledger(
                 "tool_results": _bounded_items(result.get("tool_results")),
                 "warnings": _bounded_items(result.get("warnings")),
                 "source_event_refs": list(dict.fromkeys(event_refs)),
-                "source_event_count": int(task["prior_response"].get("source_event_count", 0) or 0) + len(task["events"]),
+                "source_event_count": int(prior.get("source_event_count", 0) or 0) + len(task["events"]),
+                "representation": "summarized",
             }
             summarized_results += 1
         else:
-            prior = task["prior_response"]
             response_out = {
                 "summary": str(prior.get("summary") or ""),
                 "facts": _bounded_items(prior.get("facts")),
@@ -404,6 +449,7 @@ def compact_continuity_ledger(
                 "warnings": _bounded_items(prior.get("warnings")),
                 "source_event_refs": _bounded_items(prior.get("source_event_refs")),
                 "source_event_count": int(prior.get("source_event_count", 0) or 0),
+                "representation": str(prior.get("representation") or "summarized"),
             }
 
         task_outputs.append({
@@ -448,6 +494,12 @@ def compact_continuity_ledger(
             "task_count": len(task_outputs),
             "summarized_request_count": summarized_requests,
             "summarized_result_count": summarized_results,
+            "verbatim_result_count": verbatim_results,
+            "reused_result_count": reused_results,
+            "request_chunk_target_tokens": config.request_chunk_target_tokens,
+            "response_chunk_target_tokens": config.response_chunk_target_tokens,
+            "response_verbatim_max_tokens": config.response_verbatim_max_tokens,
+            "ledger_token_budget": config.ledger_token_budget,
             "task_state_is_model_inferred": False,
             "original_transcript_archived": True,
         },
