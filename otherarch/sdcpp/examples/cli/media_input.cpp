@@ -63,7 +63,7 @@ bool load_video_input(const std::string& path, int fps, size_t max_frames, bool 
            << ", fps_num = " << fps << ", max_frames = " << max_frames
            << ", audio = " << (audio ? "true" : "false") << ") }";
     std::unique_ptr<sd_dgl_ctx_t, decltype(&sd_dgl_ctx_free)> context(sd_dgl_ctx_create_once(), sd_dgl_ctx_free);
-    if (!context) {
+    if (!context || !sd_dgl_ctx_set(context.get(), "log_execution_time", "off")) {
         LOG_ERROR("cannot prepare video input '%s': %s", path.c_str(), sd_dgl_error());
         return false;
     }

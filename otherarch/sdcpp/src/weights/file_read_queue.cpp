@@ -12,6 +12,7 @@ namespace sd::weights {
         enum class Status { Queued, Running, Finished };
 
         std::function<bool()> read;
+        Priority priority;
         Status status = Status::Queued;
         bool result   = false;
         std::exception_ptr error;
@@ -45,6 +46,13 @@ namespace sd::weights {
         return job_->status != Job::Status::Finished;
     }
 
+    bool FileReadQueue::Ticket::queued() const {
+        if (!job_)
+            return false;
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return job_->status == Job::Status::Queued;
+    }
+
     bool FileReadQueue::Ticket::wait() const {
         if (!job_)
             return false;
@@ -55,9 +63,9 @@ namespace sd::weights {
         return job_->result;
     }
 
-    void FileReadQueue::Ticket::reset() {
+    bool FileReadQueue::Ticket::reset(bool wait) {
         if (!job_)
-            return;
+            return true;
         std::function<bool()> cancelled;
         {
             std::unique_lock<std::mutex> lock(state_->mutex);
@@ -66,12 +74,15 @@ namespace sd::weights {
                 cancelled = std::move(job_->read);
                 job_->status = Job::Status::Finished;
                 state_->queued.erase(it);
-            } else {
+            } else if (job_->status == Job::Status::Running) {
+                if (!wait)
+                    return false;
                 state_->ready.wait(lock, [&] { return job_->status == Job::Status::Finished; });
             }
         }
         job_.reset();
         state_.reset();
+        return true;
     }
 
     FileReadQueue::FileReadQueue() : state_(std::make_shared<State>()) {}
@@ -92,14 +103,18 @@ namespace sd::weights {
             worker_.join();
     }
 
-    FileReadQueue::Ticket FileReadQueue::enqueue(std::function<bool()> read) {
-        auto job  = std::make_shared<Job>();
-        job->read = std::move(read);
+    FileReadQueue::Ticket FileReadQueue::enqueue(std::function<bool()> read, Priority priority) {
+        auto job      = std::make_shared<Job>();
+        job->read     = std::move(read);
+        job->priority = priority;
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
             if (!worker_.joinable())
                 worker_ = std::thread(&FileReadQueue::run, std::ref(*state_));
-            state_->queued.push_back(job);
+            auto position = state_->queued.end();
+            if (priority == Priority::Segment)
+                position = std::find_if(state_->queued.begin(), position, [](const auto& item) { return item->priority == Priority::Model; });
+            state_->queued.insert(position, job);
         }
         state_->ready.notify_all();
         return Ticket(state_, std::move(job));

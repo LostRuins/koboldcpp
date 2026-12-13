@@ -173,40 +173,15 @@ namespace sd::weights {
         }
         for (const auto& block : store_.compute_blocks())
             add_buffer(block->buffer);
-        add(prefetcher_.reservations().host_bytes());
+        add(prefetcher_.reservations().committed_host_bytes());
         return bytes;
     }
 
     bool Residency::fits_host_capacity(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) const {
-        constexpr size_t headroom = 1024ULL * 1024 * 1024;
         const size_t resident     = max_ram_bytes_ ? host_weight_bytes() : 0;
         available                 = weight_allocation && max_ram_bytes_ ? max_ram_bytes_ - std::min(max_ram_bytes_, resident) : SIZE_MAX;
-        // Read reservations start only on this thread, while reader threads release them after
-        // touching their pages. Sampling them before free RAM can count a read twice, never zero times.
-        const auto pending_read   = prefetcher_.reservations().pending_read_bytes();
-        const auto memory         = available_host_memory();
-        const int64_t free_ram    = memory.available_bytes();
-        if (free_ram >= 0) {
-            const auto free_bytes = static_cast<uint64_t>(free_ram);
-            const size_t reserved = headroom + std::min(pending_read, SIZE_MAX - headroom);
-            available             = static_cast<size_t>(std::min<uint64_t>(
-                available, free_bytes > reserved ? free_bytes - reserved : 0));
-            if (free_bytes < reserved)
-                return false;
-        }
-        if (pending_device_commit > 0) {
-            const int64_t free_commit = memory.commit_bytes;
-            if (free_commit >= 0) {
-                const auto free_bytes = static_cast<uint64_t>(free_commit);
-                const auto reserve    = pending_device_commit + std::min(headroom, SIZE_MAX - pending_device_commit);
-                if (free_bytes < reserve) {
-                    available = 0;
-                    return false;
-                }
-                available = std::min(available, static_cast<size_t>(free_bytes - reserve));
-            }
-        }
-        return pending <= available && (!max_ram_bytes_ || resident <= max_ram_bytes_);
+        return prefetcher_.reservations().fits_system(pending, pending_device_commit, available) &&
+               (!max_ram_bytes_ || resident <= max_ram_bytes_);
     }
 
     bool Residency::ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation, size_t pending_device_commit, HostCapacityPolicy policy, const PriorityLimit* limit) {

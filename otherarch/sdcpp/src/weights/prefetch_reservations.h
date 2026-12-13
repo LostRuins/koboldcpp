@@ -3,6 +3,7 @@
 
 #include <map>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "ggml-backend.h"
@@ -28,10 +29,26 @@ namespace sd::weights {
             ggml_backend_dev_t device_ = nullptr;
             size_t bytes_ = 0;
             size_t pending_ = 0;
+            size_t planned_ = 0;
             std::vector<const TensorState*> tensors_;
         };
 
+        struct ModelBytes {
+            size_t main;
+            size_t separate;
+            size_t scratch;
+        };
+        struct ModelReservation {
+            Reservation main;
+            Reservation separate;
+            Reservation reading;
+        };
+
         Reservation reserve_host(size_t bytes);
+        Reservation plan_model(size_t bytes);
+        std::optional<ModelReservation> start_model(Reservation planned, ModelBytes bytes);
+        size_t committed_host_bytes() const;
+        bool fits_system(size_t pending, size_t device_commit, size_t& available) const;
         Reservation reserve_read(size_t scratch, size_t pageable);
         Reservation reserve_staging(const ComputeStagingBlock& staging);
         size_t host_bytes() const;
@@ -42,7 +59,9 @@ namespace sd::weights {
         size_t device_copies(const TensorState& state, ggml_backend_dev_t device) const;
 
     private:
+        bool fits_system_locked(size_t pending, size_t device_commit, size_t& available) const;
         mutable std::mutex mutex_;
+        size_t planned_bytes_ = 0;
         size_t host_bytes_ = 0;
         size_t pending_read_bytes_ = 0;
         std::map<ggml_backend_dev_t, size_t> device_bytes_;

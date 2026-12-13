@@ -491,6 +491,9 @@ namespace sd {
 #else
         weights.submit_queued(sd::weights::UploadPhase::BeforeCompute);
 #endif
+        const bool model_prefetch = session_.prefetch_enabled_ && manager_ && !is_multi_device();
+        if (model_prefetch && sd_backend_is_cpu(session_.backend_))
+            manager_->residency().prefetch_next_model();
         const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
 #ifndef SD_USE_UPSTREAM_GGML
         ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
@@ -498,6 +501,8 @@ namespace sd {
         if (status == GGML_STATUS_SUCCESS) {
             // Vulkan's pageable uploads fill host staging buffers on this thread.
             weights.submit_queued(sd::weights::UploadPhase::AfterCompute);
+            if (model_prefetch && !sd_backend_is_cpu(session_.backend_))
+                manager_->residency().prefetch_next_model();
         }
         session_.workspace_.synchronize();
         if (status != GGML_STATUS_SUCCESS) {
@@ -678,11 +683,32 @@ namespace sd {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                 return fail_segment("workspace preparation");
             }
+            // The extension plan takes its scratch from the pool only at dispatch.
+            // Check it out before capacity checks count it as both idle and pending.
+            std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> scratch(nullptr, ggml_backend_buffer_free);
+            const auto& primary   = measurement.buffers.front();
+            auto checkout_scratch = [&]() {
+                scratch.reset(sd_backend_try_alloc_buffer_from_cache(ggml_backend_get_default_buffer_type(primary.backend), primary.scratch_bytes));
+            };
+            auto return_scratch = [&]() {
+                auto device = ggml_backend_get_device(primary.backend);
+                size_t free_bytes, total_bytes, cached_bytes;
+                sd_backend_get_buffer_cache_memory(device, free_bytes, total_bytes, cached_bytes);
+                sd_backend_set_buffer_cache_limit(device, add_bytes(cached_bytes, primary.scratch_bytes));
+                scratch.reset();
+            };
+            if (primary.scratch_bytes && primary.bytes - primary.scratch_bytes == session_.workspace_.bytes(primary.backend) &&
+                sd_backend_is(primary.backend, "CUDA") && manager && manager->residency().weights_ready(weights.params(index))) {
+                checkout_scratch();
+            }
             const size_t cut_bytes = last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment);
             size_t new_cache_bytes = add_bytes(cut_bytes, session_.cache_.pending_bytes(segment_graph));
             auto ensure_capacity   = [&]() {
                 sync_runtime_residency();
                 auto requests = memory_requests(measurement.buffers, new_cache_bytes);
+                if (scratch && !session_.workspace_.active()) {
+                    requests.front().reused_buffer_bytes = primary.scratch_bytes;
+                }
                 if (manager != nullptr) {
                     for (const auto& request : requests) {
                         manager->residency().trim_buffer_pool(request, weights.params(index));
@@ -705,7 +731,7 @@ namespace sd {
                 }
                 return weights.ensure_segment_capacity(index, requests, &device_memory_error_);
             };
-            const auto prepared = weights.segment_start(index, ensure_capacity);
+            const auto prepared = weights.segment_start(index, ensure_capacity, session_.prefetch_enabled_ && !is_multi_device());
             if (prepared != AllocStatus::Success) {
                 record_failure(prepared);
                 return fail_segment("weight preparation");
@@ -723,6 +749,12 @@ namespace sd {
             if (capacity != AllocStatus::Success) {
                 record_failure(capacity);
                 return fail_segment("workspace capacity check");
+            }
+            // The retained scheduler size includes the previous plan's scratch. Even
+            // an exact match can require arena growth, so let allocations trim the pool.
+            const bool had_cached_scratch = scratch != nullptr;
+            if (had_cached_scratch) {
+                return_scratch();
             }
             const auto bound = session_.cut_cache_.bind_outputs(cache_outputs);
             if (bound != AllocStatus::Success) {
@@ -751,6 +783,9 @@ namespace sd {
                 record_failure(allocated);
                 return fail_segment("workspace allocation");
             }
+            if (had_cached_scratch) {
+                checkout_scratch();
+            }
             for (const auto& size : measurement.buffers) {
                 track_compute_buffer(size.backend);
             }
@@ -767,6 +802,13 @@ namespace sd {
                 auto requests = memory_requests(measurement.buffers, new_cache_bytes);
                 if (!requests.empty())
                     weights.enqueue_ahead(index, requests.front());
+            }
+            if (scratch) {
+                // The scheduler now accounts for the scratch. Return it through the
+                // exact-size pool immediately before the extension requests it.
+                return_scratch();
+                LOG_DEBUG("%s returning %.2f MiB of cached scratch for segment %zu", task_.description.c_str(),
+                          primary.scratch_bytes / (1024.0 * 1024.0), index + 1);
             }
             LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
                       index + 1, plan.segments.size(), segment.group_name.c_str());

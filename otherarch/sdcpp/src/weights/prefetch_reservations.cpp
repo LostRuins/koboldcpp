@@ -3,11 +3,14 @@
 #include <utility>
 
 #include "weights/store.h"
+#include "weights/memory_budget.h"
+
+#include <algorithm>
 
 namespace sd::weights {
     PrefetchReservations::Reservation::Reservation(Reservation&& other) noexcept
         : reservations_(std::exchange(other.reservations_, nullptr)), device_(other.device_),
-          bytes_(other.bytes_), pending_(other.pending_), tensors_(std::move(other.tensors_)) {}
+          bytes_(other.bytes_), pending_(other.pending_), planned_(other.planned_), tensors_(std::move(other.tensors_)) {}
 
     PrefetchReservations::Reservation& PrefetchReservations::Reservation::operator=(Reservation&& other) noexcept {
         if (this != &other) {
@@ -16,6 +19,7 @@ namespace sd::weights {
             device_ = other.device_;
             bytes_ = other.bytes_;
             pending_ = other.pending_;
+            planned_ = other.planned_;
             tensors_ = std::move(other.tensors_);
         }
         return *this;
@@ -39,7 +43,77 @@ namespace sd::weights {
         } else {
             owner->host_bytes_ -= bytes_;
             owner->pending_read_bytes_ -= pending_;
+            owner->planned_bytes_ -= planned_;
         }
+    }
+
+    bool PrefetchReservations::fits_system_locked(size_t pending, size_t pending_device_commit, size_t& available) const {
+        constexpr size_t headroom = 1024ULL * 1024 * 1024;
+        // Sample outstanding reads before free RAM so pages touched during the sample stay covered.
+        const auto pending_read   = pending_read_bytes_;
+        const auto memory         = available_host_memory();
+        const int64_t free_ram    = memory.available_bytes();
+        if (free_ram >= 0) {
+            const auto free_bytes = static_cast<uint64_t>(free_ram);
+            const size_t reserved = headroom + std::min(pending_read, SIZE_MAX - headroom);
+            available             = static_cast<size_t>(std::min<uint64_t>(
+                available, free_bytes > reserved ? free_bytes - reserved : 0));
+            if (free_bytes < reserved)
+                return false;
+        }
+        if (pending_device_commit > 0) {
+            const int64_t free_commit = memory.commit_bytes;
+            if (free_commit >= 0) {
+                const auto free_bytes = static_cast<uint64_t>(free_commit);
+                const auto reserve    = pending_device_commit + std::min(headroom, SIZE_MAX - pending_device_commit);
+                if (free_bytes < reserve) {
+                    available = 0;
+                    return false;
+                }
+                available = std::min(available, static_cast<size_t>(free_bytes - reserve));
+            }
+        }
+        return pending <= available;
+    }
+
+    bool PrefetchReservations::fits_system(size_t pending, size_t commit, size_t& available) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return fits_system_locked(pending, commit, available);
+    }
+
+    size_t PrefetchReservations::committed_host_bytes() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return host_bytes_ + planned_bytes_;
+    }
+
+    PrefetchReservations::Reservation PrefetchReservations::plan_model(size_t bytes) {
+        Reservation claim;
+        std::lock_guard<std::mutex> lock(mutex_);
+        claim.reservations_ = this;
+        claim.planned_ = bytes;
+        planned_bytes_ += bytes;
+        return claim;
+    }
+
+    std::optional<PrefetchReservations::ModelReservation> PrefetchReservations::start_model(Reservation planned, ModelBytes bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const size_t total = bytes.main + bytes.separate + bytes.scratch;
+        size_t available = SIZE_MAX;
+        if (total > planned.planned_ || !fits_system_locked(total, 0, available))
+            return std::nullopt;
+        // Publish pending pages before allocating. Foreground capacity samples
+        // use the same lock and cannot miss the transition from plan to read.
+        planned_bytes_ -= planned.planned_;
+        planned.planned_ = 0;
+        ModelReservation result;
+        result.main.reservations_ = result.separate.reservations_ = result.reading.reservations_ = this;
+        result.main.bytes_ = bytes.main;
+        result.separate.bytes_ = bytes.separate;
+        result.reading.bytes_ = bytes.scratch;
+        result.reading.pending_ = total;
+        host_bytes_ += total;
+        pending_read_bytes_ += total;
+        return result;
     }
 
     PrefetchReservations::Reservation PrefetchReservations::reserve_host(size_t bytes) {

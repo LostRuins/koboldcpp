@@ -9,12 +9,12 @@ namespace sd {
 
 namespace sd::backend_fit {
 
-    bool prepare_vae_decode_retry_tiling(sd::TilingConfig& tiling_params,
-                                         bool prefer_temporal_tiling,
-                                         ggml_status status,
-                                         int latent_tile_size_w,
-                                         int latent_tile_size_h,
-                                         int scale_factor);
+    bool prepare_vae_tiling_retry(sd::TilingConfig& tiling_params,
+                                  bool prefer_temporal_tiling,
+                                  ggml_status status,
+                                  int latent_tile_size_w,
+                                  int latent_tile_size_h,
+                                  int scale_factor);
 
 }  // namespace sd::backend_fit
 

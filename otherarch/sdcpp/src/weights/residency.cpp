@@ -550,7 +550,9 @@ namespace sd::weights {
         for (auto* state : candidates)
             by_home[state->params_backend()].push_back(state);
         const ReclaimScope scope{&resources, next_use};
-        size_t host_left = 0;
+        // Rechecking capacity after reclaim must still exclude placements not allocated yet.
+        size_t host_planned = 0;
+        size_t host_left    = 0;
         if (!fits_host_capacity(0, true, 0, host_left))
             host_left = 0;
         for (auto& [home, group] : by_home) {
@@ -567,12 +569,17 @@ namespace sd::weights {
                 const auto buft   = host ? params_buffer_type_for(*state, host) : nullptr;
                 const bool ram    = buft && ggml_backend_buft_is_host(buft);
                 const size_t size = ram ? GGML_PAD(ggml_backend_buft_get_alloc_size(buft, state->tensor), ggml_backend_buft_get_alignment(buft)) : 0;
+                while (ram && size > host_left && prefetcher_.reclaim_model()) {
+                    fits_host_capacity(host_planned, true, 0, host_left);
+                    host_left -= std::min(host_planned, host_left);
+                }
                 // A compute device without support for the weight's op reads it from RAM, as
                 // params_buffer_type_for() would place it, so it cannot read the model file directly.
                 const bool supported = device_supports_param_op(ggml_backend_get_device(state->compute_backend), state->tensor,
                                                                 state->usage_op, ggml_backend_get_default_buffer_type(state->compute_backend));
                 if (ram && (size <= host_left || !supported)) {
                     host_left -= std::min(size, host_left);
+                    host_planned += std::min(size, SIZE_MAX - host_planned);
                     store_.move_to(*state, host);
                 } else if (!supported) {
                     continue;
@@ -678,6 +685,13 @@ namespace sd::weights {
                 backend_limit = MAX_WEIGHT_BLOCK_BYTES;
             }
 
+            if (prefetch_upload_ && !ggml_backend_buft_is_host(staging_buft) &&
+                std::all_of(target_states.begin(), target_states.end(), [](const auto* state) {
+                    return state->param_source() == ParamSource::Backend && sd_backend_is_cpu(state->params_backend());
+                })) {
+                prefetch_upload_ = false;
+                prefetch_next_model();
+            }
             const int64_t t0     = ggml_time_ms();
             size_t staged_bytes  = 0;
             size_t staged_blocks = 0;

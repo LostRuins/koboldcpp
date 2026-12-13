@@ -20,9 +20,10 @@ namespace sd::weights {
 
             explicit operator bool() const { return job_ != nullptr; }
             bool pending() const;
+            bool queued() const;
             bool wait() const;
-            // Cancel a queued read, or wait until an active read has let go of its buffers.
-            void reset();
+            // With wait disabled, leave a running read untouched and return false.
+            bool reset(bool wait = true);
 
         private:
             friend class FileReadQueue;
@@ -34,7 +35,8 @@ namespace sd::weights {
 
         FileReadQueue();
         ~FileReadQueue();
-        Ticket enqueue(std::function<bool()> read);
+        enum class Priority { Segment, Model };
+        Ticket enqueue(std::function<bool()> read, Priority priority = Priority::Segment);
 
     private:
         static void run(State& state);

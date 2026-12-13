@@ -154,6 +154,7 @@ static bool build_openai_edit_request(const httplib::Request& req,
     request.gen_params.batch_count = n;
 
     std::string sd_cpp_extra_args_str = extract_and_remove_sd_cpp_extra_args(request.gen_params.prompt);
+    const size_t first_upload         = request.gen_params.ref_images.size();
     for (auto& bytes : images_bytes) {
         int img_w            = 0;
         int img_h            = 0;
@@ -196,12 +197,29 @@ static bool build_openai_edit_request(const httplib::Request& req,
         });
     }
 
+    // Extra args can replace ref_images, so select the uploaded base before applying them.
+    const auto extra_args = sd_cpp_extra_args_str.empty() ? json::object() : json::parse(sd_cpp_extra_args_str, nullptr, false);
+    const bool has_mask   = extra_args.contains("mask_image") ? !extra_args.at("mask_image").is_null()
+                                                              : request.gen_params.mask_image.get().data != nullptr;
+    if (has_mask && !extra_args.contains("init_image") && !request.gen_params.init_image.get().data &&
+        first_upload < request.gen_params.ref_images.size()) {
+        request.gen_params.init_image = request.gen_params.ref_images[first_upload];
+        if (!request.gen_params.init_image.get().data) {
+            error_message = "could not allocate init image";
+            return false;
+        }
+    }
+
     if (!sd_cpp_extra_args_str.empty() && !request.gen_params.from_json_str(sd_cpp_extra_args_str)) {
         error_message = "invalid sd_cpp_extra_args";
         return false;
     }
     if (images_bytes.empty() && request.gen_params.prompt_images.empty()) {
         error_message = "at least one image[] or prompt_images in sd_cpp_extra_args required";
+        return false;
+    }
+    if (request.gen_params.mask_image.get().data && !request.gen_params.init_image.get().data) {
+        error_message = "mask requires a valid uploaded image or init_image";
         return false;
     }
 
