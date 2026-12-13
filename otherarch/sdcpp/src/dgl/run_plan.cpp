@@ -102,6 +102,7 @@ namespace sd::dgl {
     }
 
     RunPlan::~RunPlan() {
+        state_.context.models->residency().set_model_prefetch(SIZE_MAX);
         state_.context.models->set_weight_use_priorities({});
     }
 
@@ -134,10 +135,12 @@ namespace sd::dgl {
             const auto kind      = value.type().kind;
             const auto reserve   = kind == Kind::Denoiser || kind == Kind::TextEncoder ? 2048 * MiB : 1024 * MiB;
             index                = models_.size();
-            models_.push_back({key, call.expression->name, kind, std::move(memory), reserve, automatic, compute_automatic});
+            models_.push_back({key, call.expression->name, kind, std::move(memory), model.model_weights->id(), reserve, automatic, compute_automatic});
             identities_[identity] = index;
-        } else
-            index = found->second;
+        } else {
+            index             = found->second;
+            models_[index].id = model_from_value(value).model_weights->id();
+        }
         origins_[call.expression] = index;
         return index;
     }
@@ -187,6 +190,7 @@ namespace sd::dgl {
                 entry.key                                         = value.model_source->key;
                 identities_[{entry.key, entry.compute_automatic}] = index;
                 entry.memory                                      = model_from_value(value).model_weights->memory();
+                entry.id                                          = model_from_value(value).model_weights->id();
                 prepared_[call.expression]                        = std::move(value);
                 moved                                             = true;
             }
@@ -341,12 +345,22 @@ namespace sd::dgl {
                     next       = std::min(next, phase);
                 }
             }
-        state_.context.models->set_weight_use_priorities(std::move(priorities));
+        ModelManager::ResourceId target = 0;
+        size_t phase                    = SIZE_MAX;
+        for (const auto& model : models_) {
+            const auto next = priorities.at(model.key);
+            if (next > current_ && next < phase && !model.memory.split) {
+                target = model.id;
+                phase  = next;
+            }
+        }
+        const bool decode = target && graph_.phases[phase].name == "vae_decode";
+        state_.context.models->residency().set_model_prefetch(current_, target, phase, decode);
+        if (enabled_)
+            state_.context.models->set_weight_use_priorities(std::move(priorities));
     }
 
     void RunPlan::enter(const Expr* statement, const std::vector<const Expr*>& call_path, bool after) {
-        if (!enabled_)
-            return;
         for (size_t i = current_; i < graph_.phases.size(); ++i)
             if (graph_.phases[i].statement == statement && graph_.phases[i].call_path == call_path && graph_.phases[i].after == after) {
                 current_ = i;
@@ -356,20 +370,18 @@ namespace sd::dgl {
     }
 
     void RunPlan::resource_loaded(const Expr* expression, const Value& value) {
-        if (!enabled_)
-            return;
         prepared_.erase(expression);
         for (const auto& call : graph_.resources) {
             if (call.expression != expression)
                 continue;
-            const auto origin   = origins_.find(expression);
-            const size_t before = origin == origins_.end() ? SIZE_MAX : origin->second;
-            const auto index    = add_model(call, value);
+            const auto origin = origins_.find(expression);
+            const auto before = origin == origins_.end() ? 0 : models_[origin->second].id;
+            const auto index  = add_model(call, value);
             if (index == SIZE_MAX)
                 break;
             auto current       = model_from_value(value).model_weights->memory();
             auto& entry        = models_[index];
-            const bool changed = before != index || current.params_bytes != entry.memory.params_bytes ||
+            const bool changed = before != entry.id || current.params_bytes != entry.memory.params_bytes ||
                                  current.compute_backends != entry.memory.compute_backends;
             entry.memory       = std::move(current);
             if (changed) {

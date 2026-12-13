@@ -12,6 +12,7 @@ namespace sd::weights {
     }
 
     void WeightPrefetcher::enter(uintptr_t session, size_t segment) {
+        current_model_.start();
         current_[session] = segment;
         const Segment key{session, segment};
         const auto it = jobs_.find(key);
@@ -90,6 +91,20 @@ namespace sd::weights {
                                  });
         if (!next && !allow_files)
             return;
+        // A completed model read can feed the next segment's normal asynchronous upload.
+        if (next) {
+            for (auto* phase : {&current_model_, &next_model_}) {
+                auto& jobs = phase->jobs;
+                jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [&](const auto& job) {
+                    return job->has_completed_host_read() &&
+                           std::any_of(tensors.begin(), tensors.end(), [&](auto* tensor) {
+                               const auto found = store_.tensor_index().find(tensor);
+                               return found != store_.tensor_index().end() && job->contains(found->second);
+                           }) &&
+                           job->promote_host(store_, policy_) && job->empty();
+                }), jobs.end());
+            }
+        }
         auto plan = policy_.plan_prefetch(tensors, !next);
         if (plan.entries.empty() && existing == jobs_.end())
             return;
@@ -138,11 +153,122 @@ namespace sd::weights {
         }
     }
 
+    bool WeightPrefetcher::planned(size_t phase, uint64_t resource) const {
+        return next_model_.phase == phase && next_model_.resource == resource;
+    }
+
+    void WeightPrefetcher::schedule_model(size_t phase, uint64_t resource, size_t budget, std::vector<PrefetchCandidate> candidates) {
+        constexpr size_t batch_bytes = 512ULL * 1024 * 1024;
+        if (candidates.empty() || !budget || planned(phase, resource))
+            return;
+        ModelReadPlan window{budget, {}};
+        PrefetchResources resources{reservations_, transfers_, file_transfers_, reader_, &window};
+        while (!candidates.empty() && window.remaining) {
+            auto plan = plan_prefetch_batch(candidates, std::min(window.remaining, MAX_WEIGHT_BLOCK_BYTES), batch_bytes);
+            if (plan.entries.empty())
+                break;
+            auto job = std::make_unique<PrefetchJob>();
+            job->read_ahead(policy_, resources, plan);
+            if (!job->has_file())
+                break;
+            next_model_.jobs.emplace_back(std::move(job));
+            next_model_.phase = phase;
+            next_model_.resource = resource;
+            next_model_.queued = window.queued;
+            std::unordered_set<TensorState*> selected;
+            for (const auto& entry : plan.entries)
+                selected.insert(entry.state);
+            candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const auto& item) {
+                return selected.count(item.entry.state);
+            }), candidates.end());
+        }
+        if (window.queued)
+            LOG_VERBOSE("model prefetch: queued %.2f MiB in %zu %s for phase %zu (%.2f MiB budget)",
+                        window.queued / (1024.0 * 1024.0), next_model_.jobs.size(),
+                        next_model_.jobs.size() == 1 ? "batch" : "batches", phase + 1, budget / (1024.0 * 1024.0));
+    }
+
+    void WeightPrefetcher::advance_model_phase(size_t current, size_t next, uint64_t resource) {
+        if (current_model_.phase != current)
+            current_model_.finish();
+        if (next_model_.phase == current && current != SIZE_MAX)
+            std::swap(current_model_, next_model_);
+        if (next_model_.phase != next || next_model_.resource != resource)
+            next_model_.finish();
+    }
+
+    void WeightPrefetcher::ModelPhase::start() {
+        if (!queued)
+            return;
+        // Once foreground loading starts, leave unread weights to the segment pipeline.
+        while (!jobs.empty() && jobs.back()->has_queued_host_read())
+            jobs.pop_back();
+        size_t completed = 0;
+        for (const auto& job : jobs)
+            completed += job->ready_model_bytes();
+        constexpr double mib = 1024.0 * 1024.0;
+        LOG_VERBOSE("model prefetch: phase %zu summary: queued %.2f MiB, completed %.2f MiB, incomplete %.2f MiB",
+                    phase + 1, queued / mib, completed / mib, (queued - completed) / mib);
+        queued = 0;
+    }
+
+    void WeightPrefetcher::ModelPhase::finish() {
+        while (!jobs.empty())
+            jobs.pop_back();
+        *this = {};
+    }
+
+    void WeightPrefetcher::activate_model(const std::vector<TensorState*>& states) {
+        for (auto* phase : {&current_model_, &next_model_}) {
+            auto& jobs = phase->jobs;
+            for (size_t i = jobs.size(); i-- > 0;) {
+                auto& job = *jobs[i];
+                if (std::none_of(states.begin(), states.end(), [&](auto* state) {
+                        return !state->loaded() && !state->staged() && job.contains(state);
+                    }))
+                    continue;
+                const bool queued = job.has_queued_host_read();
+                if (!queued)
+                    job.commit(store_, policy_, store_.next_use_epoch());
+                if (queued || job.empty())
+                    jobs.erase(jobs.begin() + i);
+            }
+        }
+    }
+
+    void WeightPrefetcher::release_loaded_model_batches() {
+        for (auto* phase : {&current_model_, &next_model_}) {
+            auto& jobs = phase->jobs;
+            jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [](const auto& job) { return job->consumed(); }), jobs.end());
+        }
+    }
+
+    bool WeightPrefetcher::reclaim_model(bool wait) {
+        for (auto* phase : {&next_model_, &current_model_}) {
+            auto& jobs = phase->jobs;
+            for (size_t i = jobs.size(); i-- > 0;) {
+                if (!jobs[i]->release_model_read(wait))
+                    continue;
+                LOG_DEBUG("model prefetch: reclaiming batch for phase %zu", phase->phase + 1);
+                jobs.erase(jobs.begin() + i);
+                return true;
+            }
+        }
+        return false;
+    }
+
     const ggml_tensor* WeightPrefetcher::host_copy(const TensorState& state) const {
-        if (active_.empty())
-            return nullptr;
-        const auto it = jobs_.find(active_.back());
-        return it == jobs_.end() ? nullptr : it->second->host_copy(state);
+        if (!active_.empty()) {
+            const auto it = jobs_.find(active_.back());
+            if (it != jobs_.end())
+                if (const auto* ready = it->second->host_copy(state))
+                    return ready;
+        }
+        for (const auto* phase : {&current_model_, &next_model_})
+            for (const auto& job : phase->jobs)
+                if (const auto* ready = job->host_copy(state))
+                    return ready;
+        return nullptr;
     }
 
     bool WeightPrefetcher::drop_current_host() {
@@ -205,15 +331,24 @@ namespace sd::weights {
         return true;
     }
 
-    bool WeightPrefetcher::reclaim_completed_host() {
+    bool WeightPrefetcher::reclaim_host_without_read_wait() {
+        if (reclaim_model())
+            return true;
+        // Prefer losing a completed segment prefetch to stalling the foreground on unrelated model I/O.
         return drop_host(victim([](const auto& job) { return job.has_completed_host_read(); }), false);
     }
 
     bool WeightPrefetcher::reclaim_queued_host() {
+        if (reclaim_host_without_read_wait() || reclaim_model(true))
+            return true;
         return drop_host(victim([](const auto& job) { return job.has_file() || job.has_host_staging(); }), true);
     }
 
     bool WeightPrefetcher::contains(TensorState* state) const {
+        for (const auto* phase : {&current_model_, &next_model_})
+            for (const auto& job : phase->jobs)
+                if (job->contains(state))
+                    return true;
         return std::any_of(jobs_.begin(), jobs_.end(), [&](const auto& entry) { return entry.second->contains(state); });
     }
 
@@ -223,6 +358,12 @@ namespace sd::weights {
     }
 
     void WeightPrefetcher::invalidate(const std::function<bool(TensorState*)>& matches) {
+        for (auto* phase : {&current_model_, &next_model_}) {
+            auto& jobs = phase->jobs;
+            for (size_t i = jobs.size(); i-- > 0;)
+                if (jobs[i]->references(matches))
+                    jobs.erase(jobs.begin() + i);
+        }
         for (auto it = jobs_.begin(); it != jobs_.end();) {
             if (it->second->references(matches))
                 it = jobs_.erase(it);
@@ -232,6 +373,8 @@ namespace sd::weights {
     }
 
     void WeightPrefetcher::clear() {
+        current_model_.finish();
+        next_model_.finish();
         while (!jobs_.empty())
             jobs_.erase(std::prev(jobs_.end()));
     }
