@@ -7,12 +7,12 @@
 
 namespace sd::backend_fit {
 
-    bool prepare_vae_decode_retry_tiling(sd::TilingConfig& tiling_params,
-                                         bool prefer_temporal_tiling,
-                                         ggml_status status,
-                                         int latent_tile_size_w,
-                                         int latent_tile_size_h,
-                                         int scale_factor) {
+    bool prepare_vae_tiling_retry(sd::TilingConfig& tiling_params,
+                                  bool prefer_temporal_tiling,
+                                  ggml_status status,
+                                  int latent_tile_size_w,
+                                  int latent_tile_size_h,
+                                  int scale_factor) {
         // Execution failures can leave the device unusable; tiling only helps with allocation failures.
         if (status != GGML_STATUS_ALLOC_FAILED) {
             return false;
@@ -39,12 +39,12 @@ namespace sd::backend_fit {
             tiling_params.tile_size_w = tile_size_w * scale_factor;
             tiling_params.tile_size_h = tile_size_h * scale_factor;
             retry_mode                = tiling_params.temporal_tiling ? "spatial+temporal" : "spatial";
-            LOG_WARN("Reducing VAE decode tiles from %dx%d to %dx%d image pixels",
+            LOG_WARN("Reducing VAE tiles from %dx%d to %dx%d image pixels",
                      latent_tile_size_w * scale_factor, latent_tile_size_h * scale_factor,
                      tiling_params.tile_size_w, tiling_params.tile_size_h);
         }
 
-        LOG_WARN("VAE decode ran out of memory; retrying with %s tiling",
+        LOG_WARN("VAE ran out of memory; retrying with %s tiling",
                  retry_mode);
         return true;
     }

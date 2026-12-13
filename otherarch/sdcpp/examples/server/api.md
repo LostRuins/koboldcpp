@@ -496,6 +496,11 @@ Uploaded images are decoded at their original dimensions. The first decoded
 image establishes the generation dimensions if `size` is omitted. Input
 geometry follows the selected model's default input rules.
 
+Uploads are reference images by default. With a multipart `mask` or a
+`mask_image` in `sd_cpp_extra_args`, the first successfully decoded upload
+also serves as the `init_image` for inpainting. An explicit `init_image`
+takes precedence. Overriding `ref_images` changes only the references.
+
 Reference encoding follows the model defaults. Custom resizing, cropping and
 reference conditioning require a DGL program.
 

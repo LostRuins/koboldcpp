@@ -252,10 +252,52 @@ Foreground preparation and read-ahead use the same `ReadBatch` operations.
 Placement, mmap and shared-storage reuse happen before building a foreground
 batch. Entering a segment makes that job's ready host data available to the
 batch. When preparation finishes it releases the remaining bytes. Nested
-segments can only see their own read-ahead data.
+segments can only see their own segment read-ahead data.
 
-The execution thread authorizes file paths and allocates buffers within the
-weight budget. A FIFO reader processes batches in order using snapshots
+`RunPlan` also selects the next registered model used outside the current
+phase. For offloaded weights already in RAM, the first staging pass
+can start file reads before uploading those weights to a device.
+Otherwise planning starts after submitting GPU compute, or before
+starting synchronous CPU compute.
+Two slots keep model jobs across graph sessions. The current slot feeds
+the running graph while the next slot holds reads for the upcoming model.
+On a phase change the next slot becomes current if its phase matches.
+Skipped or replaced targets release their jobs.
+The first prefetch window for a target sets a budget of half the available
+host memory. Completed buffers, queued and running buffers, and outstanding
+conversion scratch share that budget. The 512 MiB batch target applies to
+weight data. A larger tensor can occupy one batch. Model reads never
+reserve device memory or evict weights.
+
+The execution thread authorizes paths and snapshots file metadata.
+It marks a target as planned only after queuing the first batch, so a later
+attempt can retry if no batch fit. Batches share detached loaders within a plan.
+Only the execution thread changes phase records and job lists. Planning
+charges the managed weight budget for buffers and conversion scratch.
+The single file reader checks system memory and converts that charge into
+a reservation for pending pages under the same lock used for foreground
+capacity checks. It then allocates the batch and reads into it. A failed
+allocation or read releases its reservations. Completing the ticket publishes
+the result to the execution thread.
+
+Queued reads can continue across graph teardown. When the first segment
+of the target phase starts, it cancels batches still waiting in the queue.
+Before preparing weights, the first segment logs the phase's queued
+payload and how much is complete and still available. The snapshot
+does not wait for active reads. Incomplete bytes include pending, failed,
+cancelled and reclaimed batches. Segment transfer totals are separate.
+
+Preparation activates only batches intersecting the requested weights.
+It can adopt compatible RAM storage or use the file bytes in a `ReadBatch`.
+
+Under memory pressure, reclaim first cancels queued model reads or drops
+completed model batches, then releases completed segment buffers to avoid
+stalling on unrelated I/O. Only required allocations can wait for a
+running model read. Phase advancement discards unused batches after their
+target phase and run teardown clears all remaining model jobs.
+
+The reader takes queued segment batches before model batches
+and preserves FIFO order within each priority. It uses snapshots
 of source metadata. Each read batch can use up to 1 GiB including reader
 scratch and up to four configured loader threads. Read-ahead can overlap
 compute on a backend that requires synchronous uploads. The host budget

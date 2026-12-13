@@ -143,9 +143,9 @@ namespace sd::weights {
         return true;
     }
 
-    std::function<bool()> detach_reads(std::vector<ThreadedRead> reads, ModelLoader::Dependencies* sources) {
+    std::function<bool()> detach_reads(std::vector<ThreadedRead> reads, ModelLoader::Dependencies* sources, DetachedReaders* readers) {
         struct Snapshot {
-            std::map<std::tuple<ModelLoader*, ModelLoader::FileId, SDVersion, int>, ModelLoader> readers;
+            DetachedReaders readers;
             std::vector<std::vector<TensorStorage>> sources;
             std::vector<ReadTarget> targets;
             std::set<std::string> paths;
@@ -159,10 +159,17 @@ namespace sd::weights {
             const auto key = std::make_tuple(target.loader, target.file, target.version, read.threads);
             auto source = snapshot->readers.find(key);
             if (source == snapshot->readers.end()) {
-                auto loader = target.file ? target.loader->file_reader(target.file, target.version) : *target.loader;
-                loader.set_n_threads(read.threads);
+                std::shared_ptr<ModelLoader> loader;
+                if (readers)
+                    loader = (*readers)[key];
+                if (!loader) {
+                    loader = std::make_shared<ModelLoader>(target.file ? target.loader->file_reader(target.file, target.version) : *target.loader);
+                    loader->set_n_threads(read.threads);
+                    if (readers)
+                        (*readers)[key] = loader;
+                }
                 if (restrict_access || sources) {
-                    for (const auto& dependency : loader.dependencies(false)) {
+                    for (const auto& dependency : loader->dependencies(false)) {
                         if (!snapshot->paths.insert(dependency.path).second)
                             continue;
                         if (restrict_access)
@@ -173,7 +180,7 @@ namespace sd::weights {
                 }
                 source = snapshot->readers.emplace(key, std::move(loader)).first;
             }
-            target.loader = &source->second;
+            target.loader = source->second.get();
             target.file = 0;
             // Whole-file mmap hints can read beyond the selected batch.
             target.use_mmap = false;
