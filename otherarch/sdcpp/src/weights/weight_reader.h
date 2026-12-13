@@ -2,6 +2,8 @@
 #define __SD_WEIGHTS_WEIGHT_READER_H__
 
 #include <map>
+#include <memory>
+#include <tuple>
 #include <functional>
 #include <string>
 #include <vector>
@@ -35,7 +37,9 @@ namespace sd::weights {
 
     // Snapshot readers and authorize paths on the caller's thread before queuing I/O.
     // sources receives the stamps of the files the reads depend on.
-    std::function<bool()> detach_reads(std::vector<ThreadedRead> targets, ModelLoader::Dependencies* sources = nullptr);
+    using DetachedReaders = std::map<std::tuple<ModelLoader*, ModelLoader::FileId, SDVersion, int>, std::shared_ptr<ModelLoader>>;
+    std::function<bool()> detach_reads(std::vector<ThreadedRead> targets, ModelLoader::Dependencies* sources = nullptr,
+                                      DetachedReaders* readers = nullptr);
 
     class ReadBatch {
     public:

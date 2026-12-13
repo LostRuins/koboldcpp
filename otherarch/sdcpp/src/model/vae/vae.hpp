@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 
+#include "core/backend_fit.h"
 #include "core/tensor_ggml.hpp"
 #include "model/common/block.hpp"
 #include "model/vae/vae_tiling.hpp"
@@ -254,35 +255,69 @@ public:
             scale_tensor_to_minus1_1(&input);
         }
 
-        if (tiling_params.enabled) {
-            const int scale_factor = get_scale_factor();
-            int64_t W              = input.shape()[0] / scale_factor;
-            int64_t H              = input.shape()[1] / scale_factor;
-            float tile_overlap;
-            int tile_size_w, tile_size_h;
-            if (!get_tile_sizes(tile_size_w, tile_size_h, tile_overlap, tiling_params, W, H)) {
-                return {};
+        const int scale_factor = get_scale_factor();
+        const int64_t W        = input.shape()[0] / scale_factor;
+        const int64_t H        = input.shape()[1] / scale_factor;
+        for (;;) {
+            if (tiling_params.enabled) {
+                float tile_overlap;
+                int tile_size_w, tile_size_h;
+                if (!get_tile_sizes(tile_size_w, tile_size_h, tile_overlap, tiling_params, W, H)) {
+                    output = {};
+                    break;
+                }
+                LOG_VERBOSE("VAE encode tile size: %dx%d pixels (%dx%d latent)",
+                            tile_size_w * scale_factor, tile_size_h * scale_factor, tile_size_w, tile_size_h);
+                output = tiled_compute(input,
+                                       n_threads,
+                                       static_cast<int>(W),
+                                       static_cast<int>(H),
+                                       scale_factor,
+                                       tile_size_w,
+                                       tile_size_h,
+                                       tile_overlap,
+                                       circular_x,
+                                       circular_y,
+                                       false,
+                                       tiling_params,
+                                       "vae encode compute failed while processing a tile");
+            } else {
+                output = compute_with_temporal_tiling(n_threads,
+                                                      input,
+                                                      VAETemporalDirection::ENCODE,
+                                                      tiling_params);
             }
-            LOG_VERBOSE("VAE encode tile size: %dx%d pixels (%dx%d latent)",
-                        tile_size_w * scale_factor, tile_size_h * scale_factor, tile_size_w, tile_size_h);
-            output = tiled_compute(input,
-                                   n_threads,
-                                   static_cast<int>(W),
-                                   static_cast<int>(H),
-                                   scale_factor,
-                                   tile_size_w,
-                                   tile_size_h,
-                                   tile_overlap,
-                                   circular_x,
-                                   circular_y,
-                                   false,
-                                   tiling_params,
-                                   "vae encode compute failed while processing a tile");
-        } else {
-            output = compute_with_temporal_tiling(n_threads,
-                                                  input,
-                                                  VAETemporalDirection::ENCODE,
-                                                  tiling_params);
+            if (!output.empty()) {
+                break;
+            }
+            // Retry with smaller tiles on allocation failure, as decode does. Call
+            // get_tile_sizes only when the resolved config enables spatial tiling:
+            // with tiling disabled it rejects the caller's tile settings and returns
+            // false, which would end the retry before it started. Seed from the frame
+            // in that case and let prepare_vae_tiling_retry enable tiling.
+            // For a tiled encode last_compute_status() reflects the last tile, not the
+            // whole graph, which is what the retry needs: that tile is the one that
+            // could not be allocated.
+            float tile_overlap;
+            int tile_size_w = static_cast<int>(W);
+            int tile_size_h = static_cast<int>(H);
+            if (tiling_params.enabled)
+                get_tile_sizes(tile_size_w, tile_size_h, tile_overlap, tiling_params, W, H);
+            sd::TilingConfig retry_tiling = tiling_params;
+            if (!sd::backend_fit::prepare_vae_tiling_retry(retry_tiling, false, last_compute_status(),
+                                                           tile_size_w, tile_size_h, scale_factor)) {
+                break;
+            }
+            int retry_tile_size_w = tile_size_w;
+            int retry_tile_size_h = tile_size_h;
+            if (retry_tiling.enabled &&
+                !get_tile_sizes(retry_tile_size_w, retry_tile_size_h, tile_overlap, retry_tiling, W, H)) {
+                break;
+            }
+            if (retry_tile_size_w == tile_size_w && retry_tile_size_h == tile_size_h) {
+                break;
+            }
+            tiling_params = retry_tiling;
         }
 
         if (auto_end) {

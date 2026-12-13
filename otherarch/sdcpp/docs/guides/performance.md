@@ -160,7 +160,14 @@ without `--vae-tiling`. Supported video VAEs first try temporal tiling; spatial
 retries use at most 256-pixel tiles initially and then halve the effective tile
 dimensions down to the minimum size. Each spatial retry must reduce the effective
 tile size. These runtime adjustments do not change the caller's parameters.
-Execution failures are not retried, and encoding has no automatic OOM retry.
+Execution failures are not retried.
+
+The VAE encode path retries allocation failures the same way. It starts from the
+tile size the encoder's tiling resolver actually produces -- for VAEs that force
+tiling, 256 pixels even with `--vae-tiling` off -- and then halves the effective
+tile dimensions down to the minimum size. So for a 1024x1024 input with
+`--vae-tiling` off, the first retry goes straight to 128x128. Each spatial retry
+must reduce the effective tile size. Execution failures are not retried.
 
 `--temporal-tiling` remains independent of spatial tiling. The original MiniMax-H3
 video VAE uses spatial tiling (256x256 pixels and 25% overlap by default) and its own
@@ -233,6 +240,11 @@ keep the prefetched host buffer as the RAM copy for later iterations. CUDA
 parameters can also use this pipeline during segmented execution and keep
 the uploaded buffer as the device copy. Weights outside the read budget load
 on demand.
+
+On a single device, the runner can use spare RAM to prefetch the next
+model's weights while the current model runs. This can reduce the wait
+between stages. Use `--max-ram` to limit RAM used for weights or
+`--disable-prefetch` to turn off all weight prefetching.
 
 When planning a new monolithic workspace allocation, the runner requires an
 additional 128 MiB in both available device memory and any explicit managed
