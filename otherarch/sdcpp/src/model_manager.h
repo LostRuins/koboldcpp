@@ -248,6 +248,7 @@ public:
         : manager_(std::move(manager)), id_(id) {}
 
     bool remove() { return manager_->remove_resource(id_); }
+    ResourceId id() const { return id_; }
     ResourceMemory memory() const { return manager_->resource_memory(resource()); }
     void set_layer_split(bool enabled, std::vector<ggml_backend_t> backends = {}) {
         resource().layer_split_          = enabled;
