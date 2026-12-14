@@ -1,0 +1,53 @@
+# version: 0.0.0
+# docs/models/sd.md — SD 1.4
+
+var {
+    # @input {"type":"model","label":"Checkpoint","category":"checkpoints"}
+    model_path = "models/checkpoints/sd-v1-4.ckpt"
+
+    # @output {"label":"Output image"}
+    output_path = "output/sd1-4-txt2img_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "a lovely cat"
+    # @input {"type":"textarea","label":"Negative prompt"}
+    negative_prompt = ""
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
+    width = 512
+    # @input {"type":"integer","label":"Height"}
+    height = 512
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 20
+    # @input {"type":"number","label":"CFG scale"}
+    cfg_scale = 7.0
+    # @input {"type":"sampler","label":"Method"}
+    method = "euler_a"
+    # @input {"type":"scheduler","label":"Scheduler"}
+    scheduler = "discrete"
+}
+
+fn main() {
+    model = load_unet(model_path, family = "sd1")
+    text = load_text_encoder(model_path, family = "sd1")
+    vae = load_vae(model_path, family = "sd1")
+
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    positive = encode_prompt(text, prompt, width = width, height = height)
+    negative = encode_prompt(text, negative_prompt, width = width, height = height)
+    pos = predictor(model, positive)
+    neg = predictor(model, negative)
+    guided = cfg(pos, neg, scale = cfg_scale)
+    sigmas = make_sigmas(guided, latent = base, steps = steps, scheduler = scheduler)
+    rng = make_rng(rng_type, seed = seed)
+    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, method = method, rng = rng)
+    image = vae_decode(vae, unet_to_vae_latents(vae, latent))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}

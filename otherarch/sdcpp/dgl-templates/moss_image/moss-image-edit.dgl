@@ -1,0 +1,88 @@
+# version: 0.0.0
+# docs/models/moss_image.md — MOSS-Image-Edit-HQ
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/moss_image_sft_int8_convrot_attn.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/Qwen3.5-9B-Q4_K_M.gguf"
+    # @input {"type":"model","label":"Vision encoder","category":"text_encoders"}
+    vision_path = "models/text_encoders/Qwen3.5-9B-mmproj-BF16.gguf"
+    # @input {"type":"model","label":"Tokenizer","category":"tokenizers"}
+    tokenizer_path = "models/tokenizers/tokenizer_qwen3.5.json"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/flux2_ae.safetensors"
+    # @input {"type":"text","label":"LoRA"}
+    lora_path = "models/loras/moss/armV5-moss-edit-lora.safetensors"
+    # @input {"type":"number","label":"LoRA weight"}
+    lora_weight = 1.0
+
+    # @input {"type":"image","label":"Reference image"}
+    reference_path = "assets/flux/flux1-dev-q8_0.png"
+    # @output {"label":"Output image"}
+    output_path = "output/moss-image-edit_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "change 'flux.cpp' to 'moss.cpp'"
+    # @input {"type":"textarea","label":"Negative prompt"}
+    negative_prompt = ""
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
+    width = 512
+    # @input {"type":"integer","label":"Height"}
+    height = 512
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 20
+    # @input {"type":"number","label":"CFG scale"}
+    cfg_scale = 3.0
+    # @input {"type":"sampler","label":"Method"}
+    method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
+    scheduler = "discrete"
+}
+
+fn load_reference(path) {
+    return image::to_f32(image::load(path), channels = 3)
+}
+
+fn encode_reference(image, vae, rng) {
+    shape = tensor::shape(image)
+    long_edge = shape[0] + shape[1] - math::min(shape[0], shape[1])
+    scale = math::min(1024, long_edge) / long_edge
+    rounded = [math::round(shape[0] * scale / 16) * 16, math::round(shape[1] * scale / 16) * 16]
+    size = tensor::maximum(tensor::vector(rounded, dtype = "i64"), tensor::full([2], 16, dtype = "i64"))
+    pixels = tensor::interpolate(image, size = size, mode = "bilinear")
+    return vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = rng))
+}
+
+fn main() {
+    base_model = load_dit(model_path, family = "moss_image")
+    model = apply_lora(base_model, load_lora(lora_path), weight = lora_weight, mode = "auto")
+    text = load_text_encoder(text_path, family = "moss_image",
+        tokenizer = tokenizer_path, vision_path = vision_path)
+    vae = load_vae(vae_path, family = "moss_image")
+
+    encode_rng = make_rng(rng_type, seed = seed)
+    images = map([reference_path], process = load_reference)
+    references = map(images, process = encode_reference, vae = vae, rng = encode_rng)
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    positive = encode_prompt(text, prompt, width = width, height = height, media = images)
+    negative = encode_prompt(text, negative_prompt, width = width, height = height, media = images)
+    pos = predictor(model, positive, ref_latents = references,
+        ref_index_mode = "increase", ref_rope_anchor = "image_start", force_ref_timestep_zero = true)
+    neg = predictor(model, negative, ref_latents = references,
+        ref_index_mode = "increase", ref_rope_anchor = "image_start", force_ref_timestep_zero = true, skip_layers = [22])
+    guided = cfg(pos, neg, scale = cfg_scale)
+    sigmas = make_sigmas(guided, latent = base, steps = steps, scheduler = scheduler)
+    rng = make_rng(rng_type, seed = seed)
+    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, method = method, rng = rng)
+    image = vae_decode(vae, dit_to_vae_latents(vae, latent))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}
