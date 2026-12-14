@@ -3408,7 +3408,7 @@ def run_agent(
                     else:
                         if name not in TOOL_IMPL and name not in mcp_tool_names and name != "view_image":
                             result = f"ERROR: unknown tool: {name}"
-                        elif name == "ask_user" and name not in tool_confirmation:
+                        elif name == "ask_user" and tool_confirmation.get(name) in (None, "auto"):
                             try:
                                 result = tool_ask_user(args)
                             except Exception as exc:
@@ -3572,7 +3572,8 @@ def parse_args() -> argparse.Namespace:
             "approves eligible built-in actions inside the working directory "
             "and asks for all other calls, including shell and MCP tools "
             "(default: %(default)s). "
-            "Per-tool overrides take precedence; ask_user prompts directly unless overridden."
+            "Per-tool overrides take precedence. Only an explicit 'ask_user on' override "
+            "requires confirmation before asking a question."
         ),
     )
     parser.add_argument(
