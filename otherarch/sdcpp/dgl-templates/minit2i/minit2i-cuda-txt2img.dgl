@@ -1,0 +1,53 @@
+# version: 0.0.0
+# docs/models/minit2i.md — CUDA
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/minit2i/diffusion_pytorch_model.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/flan-t5-large/model.safetensors"
+
+    # @output {"label":"Output image"}
+    output_path = "output/minit2i-cuda-txt2img_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "a cat"
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
+    width = 512
+    # @input {"type":"integer","label":"Height"}
+    height = 512
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 100
+    # @input {"type":"number","label":"CFG scale"}
+    cfg_scale = 6.0
+    # @input {"type":"sampler","label":"Method"}
+    method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
+    scheduler = "discrete"
+}
+
+fn main() {
+    model = load_dit(model_path, family = "minit2i")
+    text = load_text_encoder(text_path, family = "minit2i", t5_path = text_path)
+    base = tensor::zeros([width, height, 3, 1])
+
+    positive = encode_prompt(text, prompt, width = width, height = height)
+    negative = zero_out(positive, fields = ["vector"])
+    pos = predictor(model, positive)
+    neg = predictor(model, negative)
+    guided = cfg(pos, neg, scale = cfg_scale)
+    sigmas = make_sigmas(guided, latent = base, steps = steps, scheduler = scheduler)
+    rng = make_rng(rng_type, seed = seed)
+    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, method = method, rng = rng)
+    pixels = tensor::clamp(tensor::affine(latent, scale = 0.5, offset = 0.5), 0, 1)
+    image = image::to_u8(pixels)
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}

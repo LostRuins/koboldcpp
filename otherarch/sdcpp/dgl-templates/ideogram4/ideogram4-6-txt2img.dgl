@@ -1,0 +1,41 @@
+# version: 0.0.0
+# docs/models/ideogram4.md — Ideogram 4.6 dev
+
+var {
+    # @input {"type":"text","label":"Diffusion model"}
+    model_path = "models/Ideogram-4.6-dev/transformer/diffusion_pytorch_model.safetensors.index.json"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+    # @input {"type":"text","label":"VAE"}
+    vae_path = "models/Ideogram-4.6-dev/vae/diffusion_pytorch_model.safetensors"
+    # @output {"label":"Output image"}
+    output_path = "output/ideogram4-6-txt2img_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "A ginger cat in a tiny wizard hat reading a spellbook"
+    # @input {"type":"integer","label":"Width"}
+    width = 1024
+    # @input {"type":"integer","label":"Height"}
+    height = 1024
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 12
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+}
+
+fn main() {
+    model = load_dit(model_path, family = "ideogram4_6", params_backend = "cpu")
+    text = load_text_encoder(text_path, family = "ideogram4_6", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "ideogram4_6", params_backend = "cpu")
+
+    condition = encode_prompt(text, prompt, width = width, height = height)
+    predict = predictor(model, condition)
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    sigmas = make_sigmas(predict, latent = base, steps = steps, scheduler = "logit_normal")
+    rng = make_rng("cuda", seed = seed)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = "euler", rng = rng)
+    image = vae_decode(vae, dit_to_vae_latents(vae, latent))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}
