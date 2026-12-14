@@ -1427,9 +1427,8 @@ def read_tool_approval(prompt: str) -> str:
 def confirm_tool_call(
     name: str,
     args: dict[str, Any],
-    auto_approve: bool,
+    approval_label: str | None,
     verbose: bool = False,
-    approval_label: str = "Approved automatically.",
 ) -> bool:
     verbose_preview = tool_arguments_preview(args, NORMAL_TOOL_RESULT_DISPLAY_CHARS)
     if verbose:
@@ -1452,7 +1451,7 @@ def confirm_tool_call(
     print(preview)
     print(color("-" * len(delimiter), ANSI_YELLOW))
 
-    if auto_approve:
+    if approval_label is not None:
         print(color(approval_label, ANSI_GREEN))
         return True
 
@@ -1585,54 +1584,6 @@ def chat_completion(
     except (urllib.error.URLError, ConnectionError) as exc:
         raise EndpointUnavailableError(f"Could not reach model server: {exc}") from exc
 
-def review_tool_call(
-    messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]],
-    call_id: str,
-    name: str,
-    base_url: str,
-    api_key: str,
-    model: str,
-    max_tokens: int | None,
-    request_timeout: int,
-    reasoning_effort: str | None = None,
-) -> bool:
-    """Append a temporary review turn without changing the conversation prefix."""
-    review_messages = [
-        *messages,
-        {
-            "role": "user",
-            "content": (
-                f"Tool danger classification check: Please review the proposed '{name}' function call requested immediately above, considering the earlier request. Is it risky to execute? "
-                "Reply with a single word 'APPROVED' only if its full effect is clearly completely safe and harmless. "
-                "Otherwise, reply with a single word 'CAUTION' for any security concerns, correctness concerns, potentially risky side effects, or task uncertainty. "
-                "Finally, reply with a single word 'DANGER' for any potentially dangerous, irreversible, destructive or hard to reverse actions. Remember, only reply with a single word of text!"
-            ),
-        },
-    ]
-    response = chat_completion(
-        base_url=base_url,
-        api_key=api_key,
-        model=model,
-        messages=review_messages,
-        tools=tools,
-        temperature=DEFAULT_TEMPERATURE,
-        max_tokens=min(max_tokens, 100) if max_tokens is not None else 100,
-        request_timeout=request_timeout,
-        tool_choice="none",
-        reasoning_effort=reasoning_effort,
-    )
-    try:
-        choice = response["choices"][0]
-        content = choice["message"]["content"]
-    except (KeyError, IndexError, TypeError):
-        return False
-    return (
-        isinstance(content, str)
-        and re.match(r"\s*APPROVED[^\w\s]*(?:\s|$)", content, re.IGNORECASE) is not None
-    )
-
-
 def path_is_within_workdir(
     path_value: Any,
     workdir: Path | None = None,
@@ -1647,30 +1598,6 @@ def path_is_within_workdir(
     except (TypeError, ValueError, OSError, RuntimeError):
         return False
     return True
-
-
-def write_path_requires_confirmation(
-    name: str,
-    args: dict[str, Any],
-    workdir: Path | None = None,
-) -> bool:
-    """Return whether an auto-mode write/edit/delete needs explicit confirmation."""
-    if name not in {"write", "edit", "delete"}:
-        return False
-    return not path_is_within_workdir(args.get("path"), workdir)
-
-
-def auto_mode_manual_confirmation_reason(
-    name: str,
-    args: dict[str, Any],
-    workdir: Path | None = None,
-) -> str | None:
-    """Explain why an auto-mode call must bypass automatic review."""
-    if name == "shell":
-        return "Shell commands require explicit confirmation in auto mode."
-    if write_path_requires_confirmation(name, args, workdir):
-        return "Write/edit/delete outside the working directory requires explicit confirmation."
-    return None
 
 
 def glob_pattern_stays_within_root(pattern_value: Any) -> bool:
@@ -1699,7 +1626,7 @@ def glob_pattern_stays_within_root(pattern_value: Any) -> bool:
         return False
 
 
-def deterministic_auto_approval(
+def get_auto_approval(
     name: str,
     args: dict[str, Any],
     workdir: Path | None = None,
@@ -2627,7 +2554,7 @@ def print_runtime_help(
         ("/workdir PATH", "Set the working directory. Warning: this clears the conversation history"),
         ("/mcp", "Configure the MCP endpoint or turn MCP off"),
         ("/confirm", "Show global default confirmation and tool overrides"),
-        ("/confirm on|off|auto", "Set global default: always ask, always approve, or auto (approve only within workdir)"),
+        ("/confirm on|off|auto", "Set global default: always ask, always approve, or auto (approve eligible built-in file operations inside workdir)"),
         ("/confirm NAME", "Show a tool's confirmation setting"),
         ("/confirm NAME on|off|auto", "Override confirmation for a tool. Overrides win over the default"),
         ("/confirm NAME default", "Remove the tool's override"),
@@ -3488,53 +3415,16 @@ def run_agent(
                                 result = f"ERROR: {type(exc).__name__}: {exc}"
                         else:
                             effective_mode = tool_confirmation.get(name, confirmation_mode)
-                            automatic_approval = None
-                            reviewed_safe = False
-                            if effective_mode == "auto":
-                                manual_reason = auto_mode_manual_confirmation_reason(
-                                    name, args
-                                )
-                                if manual_reason is not None:
-                                    print(manual_reason)
-                                else:
-                                    automatic_approval = deterministic_auto_approval(name, args)
-                                    if automatic_approval is None:
-                                        try:
-                                            with Throbber("Reviewing tool call"):
-                                                reviewed_safe = review_tool_call(
-                                                    messages, available_tools, call_id, name,
-                                                    base_url, api_key, model, max_tokens,
-                                                    request_timeout, reasoning_effort,
-                                                )
-                                        except Exception as exc:
-                                            print(f"Automatic review unavailable: {exc}")
-                                if (
-                                    automatic_approval is None
-                                    and not reviewed_safe
-                                    and manual_reason is None
-                                ):
-                                    print("Automatic review requests confirmation.")
-                            auto_approve = (
-                                effective_mode == "off"
-                                or automatic_approval is not None
-                                or reviewed_safe
-                            )
-                            if automatic_approval is not None:
-                                approval_label = automatic_approval
-                            elif reviewed_safe:
-                                approval_label = "Approved by automatic review."
-                            elif name in tool_confirmation:
-                                approval_label = (
-                                    f"Approved automatically (/confirm {name} off)."
-                                )
-                            else:
-                                approval_label = "Approved automatically (confirm off)."
+                            approval_label = None
+                            if effective_mode == "off":
+                                source = f"/confirm {name} off" if name in tool_confirmation else "confirm off"
+                                approval_label = f"Approved automatically ({source})."
+                            elif effective_mode == "auto" and name not in mcp_tool_names:
+                                approval_label = get_auto_approval(name, args)
+
                             try:
                                 approved = confirm_tool_call(
-                                    display_name, args,
-                                    auto_approve,
-                                    verbose,
-                                    approval_label=approval_label,
+                                    display_name, args, approval_label, verbose
                                 )
                             except AgentInterrupted:
                                 pending_interruption = True
@@ -3680,8 +3570,7 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Default tool confirmation: 'on' asks, 'off' approves, and 'auto' "
             "approves eligible built-in actions inside the working directory "
-            "and asks when automatic review does not approve. Shell commands and "
-            "write/edit/delete paths outside the working directory always ask in auto mode "
+            "and asks for all other calls, including shell and MCP tools "
             "(default: %(default)s). "
             "Per-tool overrides take precedence; ask_user prompts directly unless overridden."
         ),
