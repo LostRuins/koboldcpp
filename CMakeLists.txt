@@ -535,7 +535,8 @@ add_library(common2
             vendor/hash/sha256/sha256.c
             vendor/hash/sha256/sha256.h
             tools/mtmd/mtmd-audio.cpp
-            tools/mtmd/mtmd-audio.h)
+            tools/mtmd/mtmd-audio.h
+            vendor/wuffs/wuffs-image.c)
 target_include_directories(common2 PUBLIC . ./ggml/include ./ggml/src ./ggml/src/ggml-cpu ./include ./otherarch ./otherarch/tools ./vendor/stb ./vendor/nlohmann ./vendor ./vendor/hash ./otherarch/sdcpp ./otherarch/sdcpp/thirdparty ./tools ./common)
 target_compile_definitions(common2 PRIVATE _USE_MATH_DEFINES)
 target_compile_features(common2 PUBLIC cxx_std_17) # don't bump
