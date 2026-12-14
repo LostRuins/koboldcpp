@@ -2963,6 +2963,8 @@ def sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filenam
         lora_cache   = 1 << 4 if imglora_cached else 0 # cache the preloaded LoRAs
         lora_apply_mode = lora_dynamic | lora_cache
 
+    max_vram = str((args.sdvramlimit/1024.0) if args.sdvramlimit > 0 else '');
+
     # None/"" means default value
     return {
         "model_filename": model_filename,
@@ -2983,8 +2985,9 @@ def sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filenam
         "clip2_filename": clip2_filename,
         "photomaker_filename": photomaker_filename,
         "upscaler_filename": upscaler_filename,
-        "max_vram": str((args.sdvramlimit/1024.0) if args.sdvramlimit > 0 else ''),
+        "max_vram": max_vram,
         "auto_fit": False,
+        "eager_load": max_vram == '',
         "img_hard_limit": args.sdclamped,
         "img_soft_limit": args.sdclampedsoft,
         "lora_apply_mode": lora_apply_mode,

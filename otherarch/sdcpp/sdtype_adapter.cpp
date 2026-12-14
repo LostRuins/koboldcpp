@@ -421,6 +421,7 @@ struct SDLoadParams {
     sd_type_t wtype = SD_TYPE_COUNT;
     bool enable_mmap = false;
     bool auto_fit = false;
+    bool eager_load = false;
     lora_apply_mode_t lora_apply_mode = LORA_APPLY_AT_RUNTIME;
 };
 
@@ -2129,6 +2130,7 @@ static const LoadI32 load_i32[] = {
 static const LoadBool load_bool[] = {
     {"use_mmap",           "enable_mmap",       &LoadParams::enable_mmap},
     {"auto_fit",           "auto_fit",          &LoadParams::auto_fit},
+    {"eager_load",         "eager_load",        &LoadParams::eager_load},
     {"flash_attention",    "flash_attn_mode",   &LoadParams::flash_attention, false},
     {"taesd",              nullptr,             &LoadParams::taesd},
 };
@@ -2529,7 +2531,6 @@ static sd_ctx_t* create_sd_context(const LoadParams& lp, const std::set<std::str
     if (opt == nullptr) {
         return nullptr;
     }
-    sd_opt_check("eager_load", sd_opt_set_bool(opt, "eager_load", true));
     sd_opt_check("lora_apply_mode", sd_opt_set_string(opt, "lora_apply_mode", sd_lora_apply_mode_name(lp.lora_apply_mode)));
     sd_opt_check("flash_attn_mode", sd_opt_set_string(opt, "flash_attn_mode", lp.flash_attn_mode.c_str()));
     for (const auto& f : load_str) {
@@ -2679,7 +2680,12 @@ static void kcpp_resolve_load_parameters(SDLoadParams& lp, KcppLoadParams& klp)
         printf("Using mmap for I/O\n");
     }
     if(lp.auto_fit) {
-        printf("Using auto-fit");
+        printf("Using auto-fit\n");
+    }
+    if(lp.eager_load) {
+        printf("Loading models early\n");
+    } else {
+        printf("Loading models on demand\n");
     }
     if(lp.params_backend != "" && lp.params_backend != "CPU") {
         printf("Parameters backend assignment: \"%s\"\n", lp.params_backend.c_str());
