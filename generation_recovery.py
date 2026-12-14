@@ -27,7 +27,7 @@ class GenerationRecoveryStore:
     def _prune_locked(self, now: float) -> None:
         expired = [
             key for key, record in self._records.items()
-            if record.get("state") != "running"
+            if record.get("state") not in {"queued", "running"}
             and now - float(record.get("updated_at", now)) > self.ttl_seconds
         ]
         for key in expired:
@@ -36,12 +36,36 @@ class GenerationRecoveryStore:
         while len(self._records) > self.max_entries:
             removable = next(
                 (key for key, record in self._records.items()
-                 if record.get("state") != "running"),
+                 if record.get("state") not in {"queued", "running"}),
                 None,
             )
             if removable is None:
                 break
             self._records.pop(removable, None)
+
+    def queue(self, genkey: str, api_format: int) -> bool:
+        """Register an eligible streaming request before it waits for modelbusy."""
+        key = str(genkey or "").strip()
+        if not key or len(key) > 256:
+            return False
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            existing = self._records.get(key)
+            if existing is not None:
+                # A genkey identifies exactly one request. Do not silently
+                # rebind it to a second request, even if the old entry expired
+                # only partially or is still queued/running.
+                return False
+            self._records[key] = {
+                "genkey": key,
+                "api_format": int(api_format),
+                "state": "queued",
+                "started_at": now,
+                "updated_at": now,
+            }
+            self._prune_locked(now)
+            return self._records.get(key) is not None
 
     def begin(self, genkey: str, api_format: int) -> None:
         key = str(genkey or "").strip()
@@ -50,15 +74,51 @@ class GenerationRecoveryStore:
         now = time.time()
         with self._lock:
             self._prune_locked(now)
-            self._records.pop(key, None)
-            self._records[key] = {
-                "genkey": key,
-                "api_format": int(api_format),
-                "state": "running",
-                "started_at": now,
-                "updated_at": now,
-            }
+            existing = self._records.get(key)
+            if existing is not None and existing.get("state") == "queued" and int(existing.get("api_format", -1)) == int(api_format):
+                existing["state"] = "running"
+                existing["updated_at"] = now
+                self._records.move_to_end(key)
+            else:
+                self._records[key] = {
+                    "genkey": key,
+                    "api_format": int(api_format),
+                    "state": "running",
+                    "started_at": now,
+                    "updated_at": now,
+                }
             self._prune_locked(now)
+
+    def remove(self, genkey: str) -> bool:
+        """Remove a pre-registration when the request is rejected before starting."""
+        key = str(genkey or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            record = self._records.get(key)
+            # Only a queued pre-registration may be removed. Once generation
+            # starts, preserve the running recovery record even if a caller
+            # mistakenly reaches this cleanup path.
+            if record is None or record.get("state") != "queued":
+                return False
+            self._records.pop(key, None)
+            return True
+
+    def fail_if_queued(self, genkey: str, message: str) -> bool:
+        key = str(genkey or "").strip()
+        if not key:
+            return False
+        now = time.time()
+        with self._lock:
+            record = self._records.get(key)
+            if record is None or record.get("state") != "queued":
+                return False
+            record["state"] = "failed"
+            record["error"] = str(message or "Request exited before generation started")[:2000]
+            record["updated_at"] = now
+            self._records.move_to_end(key)
+            self._prune_locked(now)
+            return True
 
     def complete(self, genkey: str, response: Any) -> bool:
         key = str(genkey or "").strip()

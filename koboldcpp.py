@@ -8382,6 +8382,8 @@ Change Mode<br>
 
     def do_POST(self):
         global thinkformats
+        early_generation_auth = False
+        pre_registered_recovery_genkey = ""
         global modelbusy, batched_request_runner_count, requestsinqueue, currentusergenkey, totalgens, pendingabortkey, lastuploadedcomfyimg, lastgeneratedcomfyimg, lastgeneratedcachedpayload, lastgeneratedcachedpayloadkey, currgenimgkey, sdcpp_current_job, sdcpp_last_job, multiplayer_turn_major, multiplayer_turn_minor, multiplayer_story_data_compressed, multiplayer_dataformat, multiplayer_lastactive, net_save_slots, has_vision_support, savestate_limit, mcp_lock, savedata_obj
         global autoswapmode, textName, sttName, ttsName, embedName, musicName, imageName, mmprojName
         contlenstr = self.headers['content-length']
@@ -9046,6 +9048,65 @@ Change Mode<br>
                     }}).encode())
                 return
             ratelimitlookup[client_ip] = datetime.now()
+
+        # Register eligible streaming requests before they can wait behind
+        # modelbusy. Without this early queued record, a client that disconnects
+        # while another operation (including ACM compaction) owns the model lock
+        # can poll generate/recover before handle_request() creates its record.
+        recovery_stream_api_format = None
+        if clean_path.endswith('/api/extra/generate/stream'):
+            recovery_stream_api_format = 2
+        elif clean_path.endswith(('/v1/completions', '/v1/completion')) or clean_path == '/completions':
+            recovery_stream_api_format = 3
+        elif clean_path.endswith('/v1/chat/completions') or clean_path == '/chat/completions':
+            recovery_stream_api_format = 4
+        elif clean_path.endswith('/v1/responses') or clean_path == '/responses':
+            recovery_stream_api_format = 8
+
+        if recovery_stream_api_format is not None:
+            if not self.secure_endpoint():
+                return
+            early_generation_auth = True
+            try:
+                recovery_request_params = json.loads(body or b"{}")
+                if not isinstance(recovery_request_params, dict):
+                    recovery_request_params = {}
+            except Exception:
+                recovery_request_params = {}
+            recovery_is_streaming = (
+                recovery_stream_api_format == 2
+                or bool(recovery_request_params.get('stream', False))
+            )
+            try:
+                recovery_defaults = gendefaults_parse_meta_field(args.gendefaults or '')
+            except Exception:
+                recovery_defaults = {}
+            recovery_extra = recovery_request_params.get('kcpp_extra_args', {})
+            if not isinstance(recovery_extra, dict):
+                recovery_extra = {}
+            keep_text_gen = recovery_extra.get(
+                'keep_text_gen_on_disconnect',
+                recovery_defaults.get('keep_text_gen_on_disconnect'),
+            )
+            recovery_genkey = str(recovery_request_params.get('genkey', '') or '').strip()
+            recovery_eligible = bool(
+                recovery_is_streaming
+                and recovery_genkey
+                and keep_text_gen is not None
+                and tryparseint(keep_text_gen, 0)
+                and tryparseint(args.parallelrequests, 1) <= 1
+            )
+            if recovery_eligible:
+                if not generation_recovery_store.queue(recovery_genkey, recovery_stream_api_format):
+                    self.send_response(409)
+                    self.end_headers(content_type='application/json')
+                    self._write_http_bytes(json.dumps({
+                        'error': 'The supplied genkey is already associated with another recovery request.',
+                        'code': 'recovery_genkey_conflict',
+                    }).encode())
+                    return
+                pre_registered_recovery_genkey = recovery_genkey
+
         muint = int(args.queuelimit)
         if muint < 2 and ((args.transcribemodel and args.transcribemodel!="") or (args.sdmodel and args.sdmodel!="") or (args.ttsmodel and args.ttsmodel!="") or (args.embeddingsmodel and args.embeddingsmodel!="")):
             muint = 2 # this prevents errors when using voice/img together with text
@@ -9056,6 +9117,10 @@ Change Mode<br>
             reqblocking = True
             requestsinqueue += 1
         if not modelbusy.acquire(blocking=reqblocking):
+            if reqblocking:
+                requestsinqueue = (requestsinqueue - 1) if requestsinqueue > 0 else 0
+            if pre_registered_recovery_genkey:
+                generation_recovery_store.remove(pre_registered_recovery_genkey)
             self.send_response(503)
             self.end_headers(content_type='application/json')
             self._write_http_bytes(json.dumps({"detail": {
@@ -9203,7 +9268,7 @@ Change Mode<br>
                 self.end_headers(content_type='application/json')
                 self._write_http_bytes(response_body)
             elif is_imggen or is_img_upscale or is_transcribe or is_tts or is_embeddings or is_music_codes or is_music_audio or api_format > 0:
-                if not is_sdcpp_imggen and not self.secure_endpoint():
+                if not is_sdcpp_imggen and not early_generation_auth and not self.secure_endpoint():
                     return
                 accepted_request = True
                 global last_req_time
@@ -9963,6 +10028,11 @@ Change Mode<br>
                     return
 
         finally:
+            if pre_registered_recovery_genkey:
+                generation_recovery_store.fail_if_queued(
+                    pre_registered_recovery_genkey,
+                    "The streaming request exited before model generation started.",
+                )
             time.sleep(0.05)
             with batched_cond:
                 # Rejected requests must preserve the router's wake signal.

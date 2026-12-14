@@ -498,6 +498,7 @@ def _compact_continuity_for_snapshot(
     ledger_budget: int,
     artifact_store: Any = None,
     artifact_counts: dict[str, int] | None = None,
+    iteration_progress: Callable[[str, str, str], None] | None = None,
 ) -> dict[str, Any]:
     """Compact the independent task ledger into the space left by the main state."""
     tasks = raw_ledger.get("tasks", []) if isinstance(raw_ledger, dict) else []
@@ -557,6 +558,8 @@ def _compact_continuity_for_snapshot(
                 f"(available output tokens: {available})"
             )
         key_suffix = hashlib.sha256(f"{phase}:{label}".encode("utf-8")).hexdigest()[:20]
+        if iteration_progress is not None:
+            iteration_progress("start", phase, label)
         summary, reused = _generate_or_reuse_summary(
             generate, prompt, budget,
             stage=f"CONTINUITY {phase} {label}", token_count=token_count,
@@ -565,6 +568,8 @@ def _compact_continuity_for_snapshot(
         )
         if artifact_counts is not None:
             artifact_counts["continuity_reused" if reused else "continuity_generated"] += 1
+        if iteration_progress is not None:
+            iteration_progress("complete", phase, label)
         return summary
 
     return compact_continuity_ledger(raw_ledger, token_count, summarize, continuity_config)
@@ -641,8 +646,13 @@ def compact_snapshot(
         "reduce_generated": 0, "reduce_reused": 0,
         "continuity_generated": 0, "continuity_reused": 0,
     }
-    _report_progress(progress, phase="map_start", map_total=len(source_chunks), map_completed=0,
-                     reduce_level=0, reused_artifacts=0)
+    iteration_state = {"current": 0, "total": len(source_chunks)}
+    _report_progress(
+        progress, phase="map_start", map_total=len(source_chunks), map_completed=0,
+        reduce_level=0, reused_artifacts=0, iteration_current=0,
+        iteration_total=iteration_state["total"], iteration_phase="MAP",
+        iteration_label="Preparing MAP segments",
+    )
     for chunk_index, (label, text) in enumerate(source_chunks):
         prompt = _summary_prompt(text, label, "MAP")
         prompt_tokens = token_count(prompt)
@@ -658,15 +668,18 @@ def compact_snapshot(
         )
         summaries.append(summary)
         artifact_counts["map_reused" if reused else "map_generated"] += 1
+        iteration_state["current"] += 1
         _report_progress(
             progress, phase="map", map_total=len(source_chunks), map_completed=chunk_index + 1,
-            map_current=label,
-            map_generated=artifact_counts["map_generated"],
+            map_current=label, map_generated=artifact_counts["map_generated"],
             map_reused=artifact_counts["map_reused"],
             reduce_generated=artifact_counts["reduce_generated"],
             reduce_reused=artifact_counts["reduce_reused"],
             generated_artifacts=artifact_counts["map_generated"] + artifact_counts["reduce_generated"],
             reused_artifacts=artifact_counts["map_reused"] + artifact_counts["reduce_reused"],
+            iteration_current=iteration_state["current"],
+            iteration_total=iteration_state["total"], iteration_phase="MAP",
+            iteration_label=label,
         )
 
     level = 0
@@ -675,38 +688,57 @@ def compact_snapshot(
         level += 1
         if level > config.max_reduce_levels:
             raise CompactionError("Compaction exceeded the maximum reduce depth")
-        next_level: list[dict[str, Any]] = []
+        # Plan the entire reduction level before executing it so the UI can
+        # display an accurate current/total count for this level.
+        groups: list[list[dict[str, Any]]] = []
         group: list[dict[str, Any]] = []
         group_tokens = 0
-        reduce_group_index = 0
-        _report_progress(progress, phase="reduce", reduce_level=level,
-                         reduce_input_count=len(current), map_total=len(source_chunks),
-                         map_completed=len(source_chunks))
         for item in current:
             item_text = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
             item_tokens = token_count(item_text)
             if group and group_tokens + item_tokens > chunk_budget:
-                reduced, reused = _reduce_group(
-                    group, token_count, generate, config, level,
-                    artifact_store=artifact_store,
-                    artifact_key=f"reduce:{level:02d}:{reduce_group_index:05d}",
-                )
-                next_level.append(reduced)
-                artifact_counts["reduce_reused" if reused else "reduce_generated"] += 1
-                reduce_group_index += 1
+                groups.append(group)
                 group, group_tokens = [], 0
             group.append(item)
             group_tokens += item_tokens
         if group:
+            groups.append(group)
+        if not groups:
+            raise CompactionError("Reduce pass produced no groups")
+        if len(groups) >= len(current):
+            raise CompactionError("Reduce pass did not shrink the number of summaries")
+
+        iteration_state["total"] += len(groups)
+        _report_progress(
+            progress, phase="reduce_start", reduce_level=level,
+            reduce_input_count=len(current), reduce_total=len(groups),
+            reduce_completed=0, map_total=len(source_chunks),
+            map_completed=len(source_chunks),
+            iteration_current=iteration_state["current"],
+            iteration_total=iteration_state["total"], iteration_phase="REDUCE",
+            iteration_label=f"Planning REDUCE level {level}",
+        )
+        next_level: list[dict[str, Any]] = []
+        for reduce_group_index, reduce_group in enumerate(groups):
             reduced, reused = _reduce_group(
-                group, token_count, generate, config, level,
+                reduce_group, token_count, generate, config, level,
                 artifact_store=artifact_store,
                 artifact_key=f"reduce:{level:02d}:{reduce_group_index:05d}",
             )
             next_level.append(reduced)
             artifact_counts["reduce_reused" if reused else "reduce_generated"] += 1
-        if len(next_level) >= len(current):
-            raise CompactionError("Reduce pass did not shrink the number of summaries")
+            iteration_state["current"] += 1
+            _report_progress(
+                progress, phase="reduce", reduce_level=level,
+                reduce_input_count=len(current), reduce_total=len(groups),
+                reduce_completed=reduce_group_index + 1,
+                map_total=len(source_chunks), map_completed=len(source_chunks),
+                iteration_current=iteration_state["current"],
+                iteration_total=iteration_state["total"], iteration_phase="REDUCE",
+                iteration_label=f"REDUCE level {level} group {reduce_group_index + 1}/{len(groups)}",
+                generated_artifacts=artifact_counts["map_generated"] + artifact_counts["reduce_generated"],
+                reused_artifacts=artifact_counts["map_reused"] + artifact_counts["reduce_reused"],
+            )
         current = next_level
 
     final_state = current[0]
@@ -797,11 +829,30 @@ def compact_snapshot(
                 "reduce the main-state output; no task records were dropped."
             )
 
+        def continuity_iteration(action: str, phase: str, label: str) -> None:
+            if action == "start":
+                iteration_state["total"] += 1
+                _report_progress(
+                    progress, phase="continuity", continuity_phase=phase,
+                    iteration_current=iteration_state["current"],
+                    iteration_total=iteration_state["total"],
+                    iteration_phase="CONTINUITY", iteration_label=label,
+                )
+            elif action == "complete":
+                iteration_state["current"] += 1
+                _report_progress(
+                    progress, phase="continuity", continuity_phase=phase,
+                    iteration_current=iteration_state["current"],
+                    iteration_total=iteration_state["total"],
+                    iteration_phase="CONTINUITY", iteration_label=label,
+                )
+
         compacted_ledger = _compact_continuity_for_snapshot(
             raw_continuity_ledger, token_count, generate, config,
             ledger_budget=ledger_budget,
             artifact_store=artifact_store,
             artifact_counts=artifact_counts,
+            iteration_progress=continuity_iteration,
         )
         final_state["continuity_ledger"] = compacted_ledger
         ledger_tokens = token_count(
@@ -888,6 +939,9 @@ def compact_snapshot(
         map_completed=len(source_chunks), reduce_level=level,
         generated_artifacts=artifact_counts["total_generated"],
         reused_artifacts=artifact_counts["total_reused"],
+        iteration_current=iteration_state["current"],
+        iteration_total=iteration_state["total"],
+        iteration_phase="COMPLETE", iteration_label="Compaction validated",
     )
     return final_state
 
