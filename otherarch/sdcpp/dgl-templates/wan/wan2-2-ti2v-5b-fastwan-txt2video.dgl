@@ -1,0 +1,46 @@
+# version: 0.0.0
+# docs/models/wan.md — FastWan three-step T2V preset
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/fastwan_ti2v_5b_q8_0.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/umt5-xxl-encoder-Q8_0.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/wan2.2_vae.safetensors"
+
+    # @output {"label":"Output video"}
+    output_path = "output/wan2-2-ti2v-5b-fastwan-txt2video_%05d.avi"
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "A curious raccoon peers through a vibrant field of yellow sunflowers, its eyes wide with interest."
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 1024
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
+    width = 832
+    # @input {"type":"integer","label":"Height"}
+    height = 480
+    # @input {"type":"integer","label":"Frames","min":1}
+    frames = 81
+    # @input {"type":"integer","label":"FPS","min":1}
+    fps = 16
+}
+
+fn main() {
+    model = load_dit(model_path, family = "wan2_2_ti2v", params_backend = "cpu", flash_attn_mode = "on")
+    text = load_text_encoder(text_path, family = "wan2_2_ti2v", params_backend = "cpu", t5_path = text_path, flash_attn_mode = "off")
+    vae = load_vae(vae_path, family = "wan2_2_ti2v", params_backend = "cpu", flash_attn_mode = "off")
+
+    base = tensor::zeros(latent_shape(vae, width = width, height = height, frames = frames))
+    positive = encode_prompt(text, prompt, width = width, height = height)
+    predict = predictor(model, positive)
+    sigmas = tensor::vector([1.0, 0.757, 0.522, 0.0])
+    rng = make_rng(rng_type, seed = seed)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = "lcm", rng = rng)
+    output_frames = vae_decode(vae, dit_to_vae_latents(vae, latent), tiling = tiling(tile_size_w = 256, tile_size_h = 256))
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1})
+    return {output_path = saved_path}
+}
