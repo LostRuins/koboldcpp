@@ -13962,19 +13962,26 @@ def downloader_internal(input_url, output_filename, capture_output, min_file_siz
         except subprocess.CalledProcessError as e:
             print(f"{aria2_name} failed: {e}")
 
+    # curl/wget write to a temp name and are renamed only on success, otherwise an interrupted
+    # download leaves a truncated file that the next launch treats as a complete model
+    partial_filename = output_filename + ".part"
     try:
         if not dl_success and shutil.which("curl") is not None:
-            rc = subprocess.run(["curl", *(["--insecure"] if skip_cert_check else []), "-fLo", output_filename, download_url],
+            rc = subprocess.run(["curl", *(["--insecure"] if skip_cert_check else []), "-fLo", partial_filename, download_url],
                 capture_output=capture_output, text=True, check=True, encoding="utf-8")
-            dl_success = (rc.returncode == 0 and os.path.exists(output_filename) and os.path.getsize(output_filename) > min_file_size)
+            dl_success = (rc.returncode == 0 and os.path.exists(partial_filename) and os.path.getsize(partial_filename) > min_file_size)
+            if dl_success:
+                os.replace(partial_filename, output_filename)
     except subprocess.CalledProcessError as e:
         print(f"curl failed: {e}")
 
     try:
         if not dl_success and shutil.which("wget") is not None:
-            rc = subprocess.run(["wget", *(["--no-check-certificate"] if skip_cert_check else []), "-O", output_filename, download_url],
+            rc = subprocess.run(["wget", *(["--no-check-certificate"] if skip_cert_check else []), "-O", partial_filename, download_url],
                 capture_output=capture_output, text=True, check=True, encoding="utf-8")
-            dl_success = (rc.returncode == 0 and os.path.exists(output_filename) and os.path.getsize(output_filename) > min_file_size)
+            dl_success = (rc.returncode == 0 and os.path.exists(partial_filename) and os.path.getsize(partial_filename) > min_file_size)
+            if dl_success:
+                os.replace(partial_filename, output_filename)
     except subprocess.CalledProcessError as e:
         print(f"wget failed: {e}")
 
