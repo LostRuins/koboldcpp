@@ -66,6 +66,8 @@ class ContextManagementAPI:
         *,
         token_count: Optional[Callable[[str], int]] = None,
         generate: Optional[Callable[[str, int], Any]] = None,
+        artifact_store: Any = None,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> dict[str, Any]:
         if not session_id:
             raise ContextManagementHTTPError(400, "X-KoboldCpp-Session-ID is required", "missing_session_id")
@@ -117,7 +119,11 @@ class ContextManagementAPI:
                     )
                 reserve_tokens = max(512, int(status["context_limit"] * status["maintenance_reserve_percent"] / 100))
                 config = CompactionConfig(reserve_tokens=reserve_tokens)
-                compacted = compact_snapshot(data.get("snapshot"), token_count, generate, config)
+                compacted = compact_snapshot(
+                    data.get("snapshot"), token_count, generate, config,
+                    artifact_store=artifact_store,
+                    progress=progress,
+                )
                 compacted_json = json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))
                 return {
                     "status": "compacted",

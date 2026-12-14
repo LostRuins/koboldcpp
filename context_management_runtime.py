@@ -173,6 +173,8 @@ class ContextManagementRuntime:
         *,
         token_count: Optional[Callable[[str], int]] = None,
         generate: Optional[Callable[[str, int], Any]] = None,
+        artifact_store: Any = None,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> dict[str, Any]:
         return self.api.post(
             path,
@@ -180,6 +182,8 @@ class ContextManagementRuntime:
             body,
             token_count=token_count,
             generate=generate,
+            artifact_store=artifact_store,
+            progress=progress,
         )
 
     @staticmethod

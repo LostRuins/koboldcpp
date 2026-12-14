@@ -7,6 +7,7 @@ using the returned compacted state to roll over a session.
 """
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
@@ -324,10 +325,29 @@ def _generate_summary(
             diagnostic_text = ", ".join(
                 f"{key}={value!r}" for key, value in native_diagnostics.items()
             ) or "native metadata unavailable"
-            last_failure = (
-                f"empty response (stopreason={stopreason!r}/{stop_label}; "
-                f"{diagnostic_text})"
-            )
+            raw_completion = reported_completion_tokens
+            if raw_completion is None:
+                try:
+                    raw_completion = int(native_diagnostics.get("completion_tokens"))
+                except (TypeError, ValueError):
+                    raw_completion = None
+            native_limit = native_diagnostics.get("max_output_tokens")
+            try:
+                native_limit = int(native_limit) if native_limit is not None else attempt_output_tokens
+            except (TypeError, ValueError):
+                native_limit = attempt_output_tokens
+            output_ceiling = min(attempt_output_tokens, native_limit)
+            if raw_completion is not None and raw_completion >= output_ceiling:
+                last_failure = (
+                    f"empty response truncated at output cap ({raw_completion}/{output_ceiling} tokens; "
+                    f"stopreason={stopreason!r}/{stop_label}; {diagnostic_text})"
+                )
+                next_output_budget = max(attempt_output_tokens + 256, attempt_output_tokens * 2)
+            else:
+                last_failure = (
+                    f"empty response before output cap (stopreason={stopreason!r}/{stop_label}; "
+                    f"{diagnostic_text})"
+                )
         else:
             try:
                 return _parse_summary(response)
@@ -476,6 +496,8 @@ def _compact_continuity_for_snapshot(
     config: CompactionConfig,
     *,
     ledger_budget: int,
+    artifact_store: Any = None,
+    artifact_counts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Compact the independent task ledger into the space left by the main state."""
     tasks = raw_ledger.get("tasks", []) if isinstance(raw_ledger, dict) else []
@@ -534,14 +556,50 @@ def _compact_continuity_for_snapshot(
                 f"Continuity summary for {label} cannot fit in maintenance reserve "
                 f"(available output tokens: {available})"
             )
-        return _generate_summary(
+        key_suffix = hashlib.sha256(f"{phase}:{label}".encode("utf-8")).hexdigest()[:20]
+        summary, reused = _generate_or_reuse_summary(
             generate, prompt, budget,
-            stage=f"CONTINUITY {phase} {label}",
-            token_count=token_count,
-            config=config,
+            stage=f"CONTINUITY {phase} {label}", token_count=token_count,
+            config=config, artifact_store=artifact_store,
+            artifact_key=f"continuity:{key_suffix}",
         )
+        if artifact_counts is not None:
+            artifact_counts["continuity_reused" if reused else "continuity_generated"] += 1
+        return summary
 
     return compact_continuity_ledger(raw_ledger, token_count, summarize, continuity_config)
+
+
+def _artifact_input_digest(stage: str, prompt: str, output_budget: int) -> str:
+    material = json.dumps(
+        {"stage": stage, "prompt": prompt, "output_budget": int(output_budget), "schema": 1},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _generate_or_reuse_summary(
+    generate: Generator, prompt: str, output_budget: int, *, stage: str,
+    token_count: TokenCounter, config: CompactionConfig,
+    artifact_store: Any = None, artifact_key: str = "",
+) -> tuple[dict[str, Any], bool]:
+    input_digest = _artifact_input_digest(stage, prompt, output_budget)
+    if artifact_store is not None and artifact_key:
+        cached = artifact_store.get_artifact(artifact_key, input_digest)
+        if cached is not None:
+            return _normalize_summary_object(cached), True
+    result = _generate_summary(
+        generate, prompt, output_budget, stage=stage, token_count=token_count, config=config,
+    )
+    if artifact_store is not None and artifact_key:
+        store_stage = "continuity" if stage.startswith("CONTINUITY") else stage.split(" ", 1)[0].split("-", 1)[0].lower()
+        artifact_store.save_artifact(artifact_key, store_stage, input_digest, result)
+    return result, False
+
+
+def _report_progress(progress: Callable[[dict[str, Any]], None] | None, **values: Any) -> None:
+    if progress is not None:
+        progress(values)
 
 
 def compact_snapshot(
@@ -549,6 +607,9 @@ def compact_snapshot(
     token_count: TokenCounter,
     generate: Generator,
     config: CompactionConfig,
+    *,
+    artifact_store: Any = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Map-reduce compact a session snapshot within a reserved token budget."""
     config.validate()
@@ -575,7 +636,14 @@ def compact_snapshot(
                 raise CompactionError("Conversation exceeds the configured safe compaction chunk limit")
 
     summaries: list[dict[str, Any]] = []
-    for label, text in source_chunks:
+    artifact_counts = {
+        "map_generated": 0, "map_reused": 0,
+        "reduce_generated": 0, "reduce_reused": 0,
+        "continuity_generated": 0, "continuity_reused": 0,
+    }
+    _report_progress(progress, phase="map_start", map_total=len(source_chunks), map_completed=0,
+                     reduce_level=0, reused_artifacts=0)
+    for chunk_index, (label, text) in enumerate(source_chunks):
         prompt = _summary_prompt(text, label, "MAP")
         prompt_tokens = token_count(prompt)
         output_budget = min(config.max_output_tokens, config.reserve_tokens - prompt_tokens - config.prompt_safety_tokens)
@@ -583,10 +651,23 @@ def compact_snapshot(
             raise CompactionError(
                 f"Compaction prompt for {label} exceeds reserve; retry with a smaller map chunk budget"
             )
-        summaries.append(_generate_summary(
+        summary, reused = _generate_or_reuse_summary(
             generate, prompt, output_budget,
             stage=f"MAP {label}", token_count=token_count, config=config,
-        ))
+            artifact_store=artifact_store, artifact_key=f"map:{chunk_index:05d}",
+        )
+        summaries.append(summary)
+        artifact_counts["map_reused" if reused else "map_generated"] += 1
+        _report_progress(
+            progress, phase="map", map_total=len(source_chunks), map_completed=chunk_index + 1,
+            map_current=label,
+            map_generated=artifact_counts["map_generated"],
+            map_reused=artifact_counts["map_reused"],
+            reduce_generated=artifact_counts["reduce_generated"],
+            reduce_reused=artifact_counts["reduce_reused"],
+            generated_artifacts=artifact_counts["map_generated"] + artifact_counts["reduce_generated"],
+            reused_artifacts=artifact_counts["map_reused"] + artifact_counts["reduce_reused"],
+        )
 
     level = 0
     current = summaries
@@ -597,16 +678,33 @@ def compact_snapshot(
         next_level: list[dict[str, Any]] = []
         group: list[dict[str, Any]] = []
         group_tokens = 0
+        reduce_group_index = 0
+        _report_progress(progress, phase="reduce", reduce_level=level,
+                         reduce_input_count=len(current), map_total=len(source_chunks),
+                         map_completed=len(source_chunks))
         for item in current:
             item_text = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
             item_tokens = token_count(item_text)
             if group and group_tokens + item_tokens > chunk_budget:
-                next_level.append(_reduce_group(group, token_count, generate, config, level))
+                reduced, reused = _reduce_group(
+                    group, token_count, generate, config, level,
+                    artifact_store=artifact_store,
+                    artifact_key=f"reduce:{level:02d}:{reduce_group_index:05d}",
+                )
+                next_level.append(reduced)
+                artifact_counts["reduce_reused" if reused else "reduce_generated"] += 1
+                reduce_group_index += 1
                 group, group_tokens = [], 0
             group.append(item)
             group_tokens += item_tokens
         if group:
-            next_level.append(_reduce_group(group, token_count, generate, config, level))
+            reduced, reused = _reduce_group(
+                group, token_count, generate, config, level,
+                artifact_store=artifact_store,
+                artifact_key=f"reduce:{level:02d}:{reduce_group_index:05d}",
+            )
+            next_level.append(reduced)
+            artifact_counts["reduce_reused" if reused else "reduce_generated"] += 1
         if len(next_level) >= len(current):
             raise CompactionError("Reduce pass did not shrink the number of summaries")
         current = next_level
@@ -653,6 +751,7 @@ def compact_snapshot(
         "map_chunk_target_tokens": chunk_budget,
         "reserve_tokens": config.reserve_tokens,
         "prompt_safety_tokens": config.prompt_safety_tokens,
+        "artifact_recovery": dict(artifact_counts),
     }
 
     raw_continuity_ledger = snapshot.get("continuity_ledger")
@@ -701,6 +800,8 @@ def compact_snapshot(
         compacted_ledger = _compact_continuity_for_snapshot(
             raw_continuity_ledger, token_count, generate, config,
             ledger_budget=ledger_budget,
+            artifact_store=artifact_store,
+            artifact_counts=artifact_counts,
         )
         final_state["continuity_ledger"] = compacted_ledger
         ledger_tokens = token_count(
@@ -758,6 +859,36 @@ def compact_snapshot(
                 f"state_tokens={verified_final_tokens}, reserve_tokens={config.reserve_tokens}, "
                 f"safety_tokens={config.prompt_safety_tokens}."
             )
+    artifact_counts["total_generated"] = sum(
+        artifact_counts[key] for key in ("map_generated", "reduce_generated", "continuity_generated")
+    )
+    artifact_counts["total_reused"] = sum(
+        artifact_counts[key] for key in ("map_reused", "reduce_reused", "continuity_reused")
+    )
+    final_state["compaction_metadata"]["artifact_recovery"] = dict(artifact_counts)
+    # The final counters are part of the serialized checkpoint, so recalculate
+    # token accounting after inserting them rather than trusting the pre-counter
+    # measurement above.
+    for _ in range(4):
+        final_tokens = token_count(json.dumps(final_state, ensure_ascii=False, separators=(",", ":")))
+        expected_remaining = max(0, config.reserve_tokens - final_tokens)
+        metadata = final_state["compaction_metadata"]
+        if metadata.get("compacted_state_tokens") == final_tokens and metadata.get("remaining_reserve_tokens") == expected_remaining:
+            break
+        metadata.update({"compacted_state_tokens": final_tokens, "remaining_reserve_tokens": expected_remaining})
+    final_tokens = token_count(json.dumps(final_state, ensure_ascii=False, separators=(",", ":")))
+    if final_tokens + config.prompt_safety_tokens > config.reserve_tokens:
+        raise CompactionError(
+            "Complete compacted state exceeds the maintenance reserve after artifact recovery metadata: "
+            f"state_tokens={final_tokens}, reserve_tokens={config.reserve_tokens}, "
+            f"safety_tokens={config.prompt_safety_tokens}."
+        )
+    _report_progress(
+        progress, phase="compaction_validated", map_total=len(source_chunks),
+        map_completed=len(source_chunks), reduce_level=level,
+        generated_artifacts=artifact_counts["total_generated"],
+        reused_artifacts=artifact_counts["total_reused"],
+    )
     return final_state
 
 
@@ -767,14 +898,19 @@ def _reduce_group(
     generate: Generator,
     config: CompactionConfig,
     level: int,
-) -> dict[str, Any]:
+    *,
+    artifact_store: Any = None,
+    artifact_key: str = "",
+) -> tuple[dict[str, Any], bool]:
     text = json.dumps(group, ensure_ascii=False, separators=(",", ":"))
     prompt = _summary_prompt(text, f"{len(group)} intermediate summaries", f"REDUCE-{level}")
     prompt_tokens = token_count(prompt)
     output_budget = min(config.max_output_tokens, config.reserve_tokens - prompt_tokens - config.prompt_safety_tokens)
     if output_budget < config.min_output_tokens:
         raise CompactionError("Reduce prompt exceeds reserved maintenance space")
-    return _generate_summary(
+    return _generate_or_reuse_summary(
         generate, prompt, output_budget,
-        stage=f"REDUCE-{level} ({len(group)} summaries)", token_count=token_count, config=config,
+        stage=f"REDUCE-{level} ({len(group)} summaries)",
+        token_count=token_count, config=config,
+        artifact_store=artifact_store, artifact_key=artifact_key,
     )

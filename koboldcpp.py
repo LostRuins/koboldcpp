@@ -8468,6 +8468,15 @@ Change Mode<br>
                             'Automatic context compaction is not available with continuous batching in this initial implementation'
                         )
                     native_compactor = make_native_compaction_generator(generate, maxctx)
+                    # The artifact namespace includes the loaded model identity;
+                    # a model switch must not reuse summaries produced by another model.
+                    model_identity_parts = [str(friendlymodelname or ""), str(textName or "")]
+                    try:
+                        model_stat = os.stat(textName)
+                        model_identity_parts.extend([str(model_stat.st_size), str(model_stat.st_mtime_ns)])
+                    except (OSError, TypeError, ValueError):
+                        pass
+                    native_compactor.model_fingerprint = "|".join(model_identity_parts)
                     token_counter = lambda value: token_count_text(value, True)
                 else:
                     native_compactor = None

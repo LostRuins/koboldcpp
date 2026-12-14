@@ -10,7 +10,9 @@ The KoboldCpp integration must pass its existing model-busy lock at construction
 """
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 import re
 import threading
 from typing import Any, Callable, Mapping, Optional
@@ -74,6 +76,19 @@ class KoboldCppContextManagement:
         parallelrequests: int = 1,
     ) -> dict[str, Any]:
         sid = self.session_id(headers)
+        if path == f"{self.BASE}/artifacts/settings":
+            return self.jobs.get_artifact_policy()
+        if path == f"{self.BASE}/artifacts":
+            return self.jobs.list_artifacts()
+        artifact_read_prefix = self.BASE + "/artifacts/read/"
+        if path.startswith(artifact_read_prefix):
+            parts = [unquote(part) for part in path[len(artifact_read_prefix):].strip("/").split("/")]
+            if len(parts) != 3 or not parts[0] or not parts[1] or len(parts[2]) != 64:
+                raise ContextManagementHTTPError(404, "Unknown artifact read route", "not_found")
+            try:
+                return self.jobs.read_artifact_record(parts[0], parts[1], parts[2])
+            except JobError as error:
+                self._raise_job_error(error)
         operations_prefix = self.BASE + "/operations/"
         if path.startswith(operations_prefix):
             operation_id = unquote(path[len(operations_prefix):].strip("/"))
@@ -131,7 +146,12 @@ class KoboldCppContextManagement:
         except (TypeError, ValueError):
             generate_accepts_attempt = False
 
-        def runner(cancel_event: threading.Event, report: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+        def runner(
+            cancel_event: threading.Event,
+            report: Callable[[dict[str, Any]], None],
+            *,
+            artifact_store: Any = None,
+        ) -> dict[str, Any]:
             # Lite has already verified its local full-session archive before it
             # submits this job. Export that snapshot to ContextVault before model
             # compaction; ingestion does not need the model/GPU lock.
@@ -184,6 +204,8 @@ class KoboldCppContextManagement:
                     body,
                     token_count=token_count,
                     generate=cancellable_generate,
+                    artifact_store=artifact_store,
+                    progress=report,
                 )
                 if cancel_event.is_set():
                     raise JobCancelled("Compaction cancelled before its result was committed")
@@ -206,6 +228,9 @@ class KoboldCppContextManagement:
                     str(body.get("ticket", "")),
                 )
                 result["context_vault"] = {"archive": archive_result, "index": index_result}
+                # Preserve strict-mode behavior, but MAP/REDUCE artifacts are
+                # already durable. A failed required index can therefore be
+                # retried without regenerating previously verified model output.
                 if index_result.get("status") != "verified" and self.context_vault.require_index:
                     raise JobError(
                         "ContextVault compaction index was not verified: " + str(index_result),
@@ -228,6 +253,67 @@ class KoboldCppContextManagement:
         generate: Optional[Callable[..., Any]] = None,
     ) -> dict[str, Any]:
         sid = self.session_id(headers)
+        if path == f"{self.BASE}/artifacts/settings":
+            data = self._body_object(body)
+            mode = str(data.get("lifecycle_mode", "mark_stale"))
+            if mode == "delete" and data.get("confirm_destructive") is not True:
+                raise ContextManagementHTTPError(
+                    400,
+                    "Enabling automatic artifact deletion requires confirm_destructive=true",
+                    "artifact_delete_confirmation_required",
+                )
+            try:
+                return self.jobs.set_artifact_policy(
+                    retention_days=data.get("retention_days", 30),
+                    lifecycle_mode=mode,
+                )
+            except JobError as error:
+                self._raise_job_error(error)
+        if path == f"{self.BASE}/artifacts/maintenance":
+            return self.jobs.run_artifact_lifecycle()
+        if path == f"{self.BASE}/artifacts/update":
+            data = self._body_object(body)
+            try:
+                return self.jobs.save_artifact(
+                    str(data.get("artifact_namespace", "")),
+                    str(data.get("artifact_key", "")),
+                    str(data.get("stage", "")),
+                    str(data.get("input_sha256", "")),
+                    data.get("artifact"),
+                )
+            except JobError as error:
+                self._raise_job_error(error)
+        if path == f"{self.BASE}/artifacts/search":
+            data = self._body_object(body)
+            stale_value = data.get("stale")
+            stale_filter = stale_value if isinstance(stale_value, bool) else None
+            return self.jobs.list_artifacts(
+                stale=stale_filter,
+                namespace=str(data.get("artifact_namespace", "") or ""),
+                stage=str(data.get("stage", "") or ""),
+                query=str(data.get("query", "") or ""),
+                limit=data.get("limit", 100),
+            )
+        if path == f"{self.BASE}/artifacts/read":
+            data = self._body_object(body)
+            try:
+                return self.jobs.read_artifact_record(
+                    str(data.get("artifact_namespace", "")),
+                    str(data.get("artifact_key", "")),
+                    str(data.get("input_sha256", "")),
+                )
+            except JobError as error:
+                self._raise_job_error(error)
+        if path == f"{self.BASE}/artifacts/refresh":
+            data = self._body_object(body)
+            try:
+                return self.jobs.refresh_artifact(
+                    str(data.get("artifact_namespace", "")),
+                    str(data.get("artifact_key", "")),
+                    str(data.get("current_input_sha256", "")),
+                )
+            except JobError as error:
+                self._raise_job_error(error)
         operations_prefix = self.BASE + "/operations/"
         if path.startswith(operations_prefix):
             suffix = path[len(operations_prefix):].strip("/").split("/")
@@ -264,7 +350,34 @@ class KoboldCppContextManagement:
                 if not ticket:
                     raise ContextManagementHTTPError(400, "Maintenance ticket is required", "missing_ticket")
                 runner = self._create_job_runner(sid, data, token_count, generate)
-                return self.jobs.submit(sid, ticket, runner)
+                snapshot = data.get("snapshot")
+                try:
+                    snapshot_json = json.dumps(
+                        snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ContextManagementHTTPError(
+                        400, "Compaction snapshot must be JSON-serializable", "invalid_snapshot"
+                    ) from exc
+                model_fingerprint = str(
+                    getattr(generate, "model_fingerprint", "")
+                    or f"{getattr(generate, '__module__', '')}:{getattr(generate, '__qualname__', type(generate).__name__)}"
+                )
+                context_fingerprint = str(getattr(generate, "compaction_context_limit", ""))
+                namespace_material = json.dumps(
+                    {
+                        "session_id": sid,
+                        "snapshot_sha256": hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest(),
+                        "model": model_fingerprint,
+                        "context_limit": context_fingerprint,
+                        "compaction_schema": 2,
+                    },
+                    ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                )
+                artifact_namespace = "acm-v2:" + hashlib.sha256(namespace_material.encode("utf-8")).hexdigest()
+                return self.jobs.submit(
+                    sid, ticket, runner, artifact_namespace=artifact_namespace
+                )
             except JobError as error:
                 self._raise_job_error(error)
 
@@ -403,4 +516,6 @@ def make_native_compaction_generator(
             "top_k": top_k,
             "top_p": top_p,
         }
+    _generate.model_fingerprint = ""
+    _generate.compaction_context_limit = int(context_limit)
     return _generate
