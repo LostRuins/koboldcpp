@@ -77,6 +77,7 @@ image_prompt_max = 3000 #for now, limit sd image gen prompts to 3000 bytes
 queue_concurrent_limit = 10
 swa_padding_default = 0
 default_reqtimeout = 600 # 10 min default
+KEEPALIVE_BYTES = 512
 default_maxctx = 16384
 
 
@@ -7033,9 +7034,9 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                         "done": False,
                     }
                     packet = json.dumps(keepalive).encode()
-                    self.wfile.write(packet + (b' ' * max(1, 2047 - len(packet))) + b'\n')
+                    self.wfile.write(packet.ljust(KEEPALIVE_BYTES - 1) + b'\n')
                 else: # OpenAI and Anthropic use SSE; comments are client-invisible
-                    self.wfile.write(b': keepalive' + (b' ' * 2035) + b'\n\n')
+                    self.wfile.write(b': keepalive'.ljust(KEEPALIVE_BYTES - 2) + b'\n\n')
                 self.wfile.flush()
         except OSError:
             self.close_connection = True
@@ -7687,7 +7688,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                 if start_fn:
                     start_fn()
                     start_fn = None
-                self.wfile.write(b' ' * 2047 + b'\n')
+                self.wfile.write(b' ' * (KEEPALIVE_BYTES - 1) + b'\n')
                 self.wfile.flush()
         except OSError:
             if cancel_fn:
