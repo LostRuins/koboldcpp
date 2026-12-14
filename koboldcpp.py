@@ -9300,6 +9300,22 @@ Change Mode<br>
                             except Exception:
                                 toolsdata_res = []
 
+                            # Replace a truncated tool attempt without replaying its buffered arguments or reasoning.
+                            if genparams.get('sync_toolcall_potential_triggered', False) and not toolsdata_res:
+                                if api_format == 4:
+                                    hit_limit = gendat['choices'][0]['finish_reason'] == "length"
+                                elif api_format == 7:
+                                    hit_limit = gendat.get("done_reason") == "length"
+                                else:
+                                    hit_limit = gendat.get("stop_reason") == "max_tokens"
+                                if hit_limit:
+                                    content_text = (
+                                        "[An attempted tool call failed: Output token limit exceeded before the tool call "
+                                        "was completed. No tool was executed. Retry with shorter arguments "
+                                        "or split the operation into smaller tool calls.]"
+                                    )
+                                    reasoning_text = ""
+
                             if api_format == 7: # Ollama fake-stream for tool calls
                                 created_at = str(datetime.now(timezone.utc).isoformat())
                                 if not content_text and genparams.get('sync_toolcall_stream_ineligible', False):
@@ -9326,8 +9342,6 @@ Change Mode<br>
                                     self.wfile.write(f'event: content_block_stop\ndata: {json.dumps({"type":"content_block_stop","index":block_index})}\n\n'.encode())
                                     block_index += 1
 
-                                # optional leading text (content that arrived before the tool tag)
-                                content_text = genparams.get('sync_toolcall_extra_content', "")
                                 if genparams.get('sync_toolcall_stream_ineligible', False):
                                     content_text = ''.join(block.get('text', '') for block in gendat['content'] if block['type'] == 'text')
 
