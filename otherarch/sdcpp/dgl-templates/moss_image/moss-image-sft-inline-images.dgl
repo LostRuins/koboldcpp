@@ -1,0 +1,59 @@
+# version: 0.0.0
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    weights = "models/diffusion_models/MOSS-Image-SFT-Q8_0.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    encoder_path = "models/text_encoders/Qwen3.5-9B-Q4_K_M.gguf"
+    # @input {"type":"model","label":"Vision encoder","category":"text_encoders"}
+    vision_path = "models/text_encoders/Qwen3.5-9B-mmproj-BF16.gguf"
+    # @input {"type":"model","label":"Tokenizer","category":"tokenizers"}
+    tokenizer_path = "models/tokenizers/tokenizer_qwen3.5.json"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/flux2_ae.safetensors"
+
+    # @input {"type":"image","label":"Image"}
+    image_path = "input/subject.png"
+    # @output {"label":"Output image","compare":"image_path"}
+    output_path = "output/moss-image-sft-inline-images_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "Draw the subject from <image:subject> in watercolor."
+    # @input {"type":"textarea","label":"Negative prompt"}
+    negative_prompt = ""
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"integer","label":"Width"}
+    width = 1024
+    # @input {"type":"integer","label":"Height"}
+    height = 1024
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 20
+    # @input {"type":"number","label":"CFG scale"}
+    cfg_scale = 3
+}
+
+fn main() {
+    dit = load_dit(weights)
+    encoder = load_text_encoder(encoder_path, family_from = weights,
+        tokenizer = tokenizer_path, vision_path = vision_path)
+    vae = load_vae(vae_path, family_from = weights)
+    subject = image::load(image_path)
+    positive = encode_prompt(encoder, prompt,
+        image_bindings = {subject = subject}, width = width, height = height)
+    negative = encode_prompt(encoder, negative_prompt, width = width, height = height)
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    rng = make_rng("cuda", seed = seed)
+    noise = tensor::randn_like(base, rng = rng)
+    positive_predictor = predictor(dit, positive)
+    negative_predictor = predictor(dit, negative, skip_layers = [22])
+    guided = cfg(positive_predictor, negative_predictor, scale = cfg_scale)
+    sigmas = make_sigmas(guided, latent = base, steps = steps)
+    start = add_noise(guided, base, noise, sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, rng = rng)
+    output = vae_decode(vae, dit_to_vae_latents(vae, latent))
+    saved_path = image::save(output_path, output)
+    return {output_path = saved_path}
+}

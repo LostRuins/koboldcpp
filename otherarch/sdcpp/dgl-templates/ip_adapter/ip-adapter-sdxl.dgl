@@ -1,0 +1,61 @@
+# version: 0.0.0
+# docs/models/ip_adapter.md — Example (SDXL)
+
+var {
+    # @input {"type":"model","label":"Checkpoint","category":"checkpoints"}
+    weights = "models/checkpoints/sdxl.safetensors"
+    # @input {"type":"model","label":"Vision encoder","category":"clip_vision"}
+    vision_encoder_path = "models/clip_vision/clip_vision_h.safetensors"
+    # @input {"type":"model","label":"IP-Adapter","category":"ipadapter"}
+    ip_adapter_path = "models/ipadapter/ip-adapter_sdxl_vit-h.safetensors"
+
+    # @input {"type":"image","label":"Input image"}
+    input_path = "input/reference.png"
+    # @output {"label":"Output image","compare":"input_path"}
+    output_path = "output/ip-adapter-sdxl_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "a woman, best quality"
+    # @input {"type":"textarea","label":"Negative prompt"}
+    negative_prompt = "lowres, bad anatomy"
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"integer","label":"Width"}
+    width = 1024
+    # @input {"type":"integer","label":"Height"}
+    height = 1024
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 25
+    # @input {"type":"number","label":"CFG scale"}
+    cfg_scale = 6.0
+    # @input {"type":"sampler","label":"Method"}
+    method = "dpm++2m"
+    # @input {"type":"scheduler","label":"Scheduler"}
+    scheduler = "karras"
+}
+
+fn main() {
+    unet = load_unet(weights)
+    text = load_text_encoder(weights)
+    vae = load_vae(weights, conv_scale = 0.03125)
+    vision = load_vision_encoder(vision_encoder_path)
+    adapter = ip_adapter::load(ip_adapter_path, family = "sdxl")
+    embedding = encode_vision(vision, image::load(input_path), pooled = true)
+    positive_image = ip_adapter::project(adapter, embedding)
+    negative_image = ip_adapter::project(adapter, tensor::zeros_like(embedding))
+    positive = ip_adapter::apply(encode_prompt(text, prompt, width = width, height = height), adapter, positive_image, strength = 0.8)
+    negative = ip_adapter::apply(encode_prompt(text, negative_prompt, width = width, height = height), adapter, negative_image, strength = 0.8)
+    pos = predictor(unet, positive, prediction = "eps")
+    neg = predictor(unet, negative, prediction = "eps")
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    guided = cfg(pos, neg, scale = cfg_scale)
+    sigmas = make_sigmas(guided, latent = base, scheduler = scheduler, steps = steps)
+    rng = make_rng("cuda", seed = seed)
+    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, method = method, rng = rng)
+    image = vae_decode(vae, unet_to_vae_latents(vae, latent), tiling = tiling())
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}
