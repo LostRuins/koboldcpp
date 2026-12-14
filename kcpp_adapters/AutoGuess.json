@@ -22,6 +22,18 @@
         "assistant_end": "<|im_end|>\n"
     }
 }, {
+    "search": ["<|ifm|im_start|>assistant", "<|ifm|im_end|>"],
+    "name": "ChatML (IFM K2 Horizon)",
+    "adapter": {
+        "system_start": "<|ifm|im_start|>system\n",
+        "system_end": "<|ifm|im_end|>",
+        "user_start": "<|ifm|im_start|>user\n",
+        "user_end": "<|ifm|im_end|>",
+        "assistant_start": "<|ifm|im_start|>assistant\n<ifm|think>\n</ifm|think>\n",
+        "assistant_gen": "<|ifm|im_start|>assistant\n<ifm|think>\n",
+        "assistant_end": "<|ifm|im_end|>"
+    }
+}, {
     "search": ["<|im_user|>{{role_name}}<|im_middle|>", "<|im_assistant|>{{role_name}}<|im_middle|>", "<|im_end|>"],
     "name": "ChatML (Kimi)",
     "adapter": {
