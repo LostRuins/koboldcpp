@@ -266,6 +266,47 @@ def _bounded_items(value: Any, *, max_items: int = 24) -> list[str]:
     return [str(item) for item in value[:max_items] if isinstance(item, (str, int, float))]
 
 
+def _compact_optional_ledger_fields(compacted: dict[str, Any], *, omit_reference_index: bool = False) -> int:
+    """Omit only empty or mechanically derivable fields; never remove task data.
+
+    Per-task request_ref/result_ref remain present. The top-level references
+    array is a duplicate index and may be omitted as a last-resort, lossless
+    size optimization because both references are derivable from each task_id.
+    """
+    omitted = 0
+    empty_response_lists = (
+        "facts", "conclusions", "open_questions", "pending_tasks",
+        "completed_tasks", "evidence_refs", "tool_results", "warnings",
+        "source_event_refs",
+    )
+    for task in compacted.get("tasks", []):
+        if not isinstance(task, dict):
+            continue
+        for key in ("created_at", "updated_at", "related_task_ids"):
+            value = task.get(key)
+            if value == "" or value == [] or value is None:
+                task.pop(key, None)
+                omitted += 1
+        response = task.get("response")
+        if isinstance(response, dict):
+            for key in empty_response_lists:
+                if response.get(key) == []:
+                    response.pop(key, None)
+                    omitted += 1
+            if response.get("source_event_count") == 0:
+                response.pop("source_event_count", None)
+                omitted += 1
+    if compacted.get("topics") == []:
+        compacted.pop("topics", None)
+        omitted += 1
+    if omit_reference_index and isinstance(compacted.get("references"), list):
+        # This index duplicates request_ref/result_ref stored on every task.
+        compacted.pop("references", None)
+        omitted += 1
+        compacted.setdefault("compaction", {})["redundant_reference_index_omitted"] = True
+    return omitted
+
+
 def compact_continuity_ledger(
     raw_ledger: Mapping[str, Any],
     token_count: TokenCounter,
@@ -477,7 +518,8 @@ def compact_continuity_ledger(
             "Use task_id.RESULT to retrieve only the corresponding assistant conclusions and evidence.",
             "If request.representation is summarized, the original wording remains in the immutable session archive at original_ref.",
             "Do not infer task completion from the summary; task_state is application-owned.",
-            "Do not merge requests or results from different task_ids unless the user explicitly asks for a cross-task synthesis."
+            "Do not merge requests or results from different task_ids unless the user explicitly asks for a cross-task synthesis.",
+            "Missing optional arrays mean empty; per-task request_ref/result_ref remain canonical if the top-level references index is omitted."
         ],
         "tasks": task_outputs,
         "topics": ledger["topics"],
@@ -504,13 +546,32 @@ def compact_continuity_ledger(
             "original_transcript_archived": True,
         },
     }
+    # First remove only empty optional fields. This is lossless: omitted list
+    # fields mean an empty list, and omitted empty timestamps/relationships carry
+    # no information. Keep per-task request_ref/result_ref intact.
+    omitted_optional_fields = _compact_optional_ledger_fields(compacted)
+    if omitted_optional_fields:
+        compacted["compaction"]["empty_optional_fields_omitted"] = omitted_optional_fields
+
     encoded = _json_text(compacted, "compacted continuity ledger")
     used_tokens = token_count(encoded)
+
+    # If still over budget, omit the top-level reference index. It is fully
+    # derivable from each task's task_id, request_ref and result_ref; no task,
+    # source-event reference, request, response, or task state is discarded.
     if used_tokens > config.ledger_token_budget:
+        _compact_optional_ledger_fields(compacted, omit_reference_index=True)
+        encoded = _json_text(compacted, "compacted continuity ledger")
+        used_tokens = token_count(encoded)
+
+    if used_tokens > config.ledger_token_budget:
+        over_by = used_tokens - config.ledger_token_budget
         raise ContinuityError(
             f"Compacted continuity ledger requires {used_tokens} tokens, exceeding its "
-            f"{config.ledger_token_budget}-token budget. No task records were dropped; "
-            "increase the maintenance reserve or attach an external continuity provider."
+            f"{config.ledger_token_budget}-token budget by {over_by} tokens, even after "
+            "lossless removal of empty optional fields and the redundant top-level reference index. "
+            "No task records or non-empty request/result content were dropped; increase the "
+            "maintenance reserve or reduce the main transcript summary."
         )
     return compacted
 

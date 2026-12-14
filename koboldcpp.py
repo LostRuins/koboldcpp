@@ -4609,7 +4609,7 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
             text = text.replace('\\', '\\\\')
             text = text.replace('"', '\\"')
             text = text.replace('!$$REAL_QUOTE$$!','"')
-        fn_match = re.match(r'^([a-zA-Z_][a-zA-Z0-9_]*)\{(.*)\}$', text.strip(), re.DOTALL) # extract fn name
+        fn_match = re.match(r'^([a-zA-Z_][a-zA-Z0-9_.-]*)\{(.*)\}$', text.strip(), re.DOTALL) # extract fn name
         if not fn_match:
             return text
         fn_name = fn_match.group(1)

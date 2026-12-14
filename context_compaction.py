@@ -666,15 +666,36 @@ def compact_snapshot(
         base_state_tokens = token_count(
             json.dumps(final_state, ensure_ascii=False, separators=(",", ":"))
         )
-        ledger_budget = (
-            config.reserve_tokens - base_state_tokens - config.prompt_safety_tokens
+        # Measure the actual JSON envelope that the ledger will occupy, including
+        # its key and the diagnostic metadata fields added below. Token counts are
+        # not perfectly additive (BPE boundaries can merge across JSON boundaries),
+        # so reserve against a complete placeholder state rather than subtracting
+        # two independently tokenized objects.
+        budget_probe = dict(final_state)
+        probe_metadata = dict(final_state.get("compaction_metadata", {}))
+        for key in (
+            "continuity_ledger_budget_tokens",
+            "continuity_ledger_tokens",
+            "continuity_ledger_envelope_overhead_tokens",
+            "compacted_state_tokens",
+            "remaining_reserve_tokens",
+        ):
+            probe_metadata[key] = 9999999999
+        budget_probe["compaction_metadata"] = probe_metadata
+        budget_probe["continuity_ledger"] = {}
+        budget_probe_tokens = token_count(
+            json.dumps(budget_probe, ensure_ascii=False, separators=(",", ":"))
         )
+        envelope_overhead_tokens = max(0, budget_probe_tokens - base_state_tokens)
+        ledger_budget = config.reserve_tokens - budget_probe_tokens - config.prompt_safety_tokens
         if ledger_budget < 256:
             raise CompactionError(
-                "The main compacted state leaves insufficient room for the continuity ledger: "
-                f"base_state_tokens={base_state_tokens}, reserve_tokens={config.reserve_tokens}, "
-                f"safety_tokens={config.prompt_safety_tokens}, available_ledger_tokens={ledger_budget}. "
-                "Increase the maintenance reserve or reduce the main-state output; no task records were dropped."
+                "The main compacted state and continuity-ledger envelope leave insufficient room "
+                "for the ledger: "
+                f"base_state_tokens={base_state_tokens}, envelope_overhead_tokens={envelope_overhead_tokens}, "
+                f"reserve_tokens={config.reserve_tokens}, safety_tokens={config.prompt_safety_tokens}, "
+                f"available_ledger_tokens={ledger_budget}. Increase the maintenance reserve or "
+                "reduce the main-state output; no task records were dropped."
             )
 
         compacted_ledger = _compact_continuity_for_snapshot(
@@ -688,6 +709,7 @@ def compact_snapshot(
         final_state["compaction_metadata"].update({
             "continuity_ledger_budget_tokens": ledger_budget,
             "continuity_ledger_tokens": ledger_tokens,
+            "continuity_ledger_envelope_overhead_tokens": envelope_overhead_tokens,
         })
         # Recount after adding diagnostics; write the measured total/remaining
         # capacity, then verify once more after those fields are present.
