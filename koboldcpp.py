@@ -268,6 +268,7 @@ tool_call_pairs = [ #third element is optional str to match in chat template bef
     ("<|tool_call_begin|>", "<|tool_call_end|>", None, True), #kimi
     ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>", None, True), #deepseek
     ("<minimax:tool_call>", "</minimax:tool_call>", None, True), #minimax
+    ('<function name="', "</function>", '<param name="', True), # MiniCPM5
     ("<|tool_call>", "<tool_call|>", None, True), #gemma4
     ("<|end|><|start|>assistant<|channel|>commentary to=", "", None, False), #gpt-oss
     ("<|tool_call_start|>", "<|tool_call_end|>", "CONTINUE_FINAL_MESSAGE_TAG", True), #lfm2.5
