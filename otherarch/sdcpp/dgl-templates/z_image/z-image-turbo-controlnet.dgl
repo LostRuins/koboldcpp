@@ -1,0 +1,57 @@
+# version: 0.0.0
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    dit_path = "models/diffusion_models/z_image_turbo_bf16.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    encoder_path = "models/text_encoders/qwen_3_4b.safetensors"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/ae.sft"
+    # @input {"type":"model","label":"ControlNet","category":"controlnet"}
+    controlnet_path = "models/controlnet/z-image-control.safetensors"
+
+    # @input {"type":"image","label":"Input image"}
+    input_path = "input/pose.png"
+    # @output {"label":"Output image","compare":"input_path"}
+    output_path = "output/z-image-turbo-controlnet_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "A dancer in a bright studio"
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"integer","label":"Width"}
+    width = 512
+    # @input {"type":"integer","label":"Height"}
+    height = 512
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 8
+}
+
+fn z_image_control_hint(vae, image, rng) {
+    encoded = vae_encode(vae, image, rng = rng, posterior = "mode")
+    latent = vae_to_dit_latents(vae, encoded)
+    return tensor::pad(latent, [0, 0, 0, 0, 0, 17])
+}
+
+fn main() {
+    dit = load_dit(dit_path, family = "z_image")
+    text = load_text_encoder(encoder_path, family = "z_image")
+    vae = load_vae(vae_path, family = "z_image")
+    control = controlnet::load(controlnet_path, family = "z_image")
+    pose = tensor::interpolate(image::load(input_path), size = [width, height], axes = [1, 2])
+    rng = make_rng("cuda", seed = seed)
+    hint = z_image_control_hint(vae, pose, rng)
+    condition = controlnet::apply(encode_prompt(text, prompt, width = width, height = height),
+                                 control, hint, strength = 0.8)
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    noise = tensor::randn_like(base, rng = rng)
+    sampling_predictor = predictor(dit, condition)
+    sigmas = make_sigmas(sampling_predictor, latent = base, scheduler = "discrete", steps = steps)
+    start = add_noise(sampling_predictor, base, noise, sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = sampling_predictor, method = "euler", rng = rng)
+    image = vae_decode(vae, dit_to_vae_latents(vae, latent))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}

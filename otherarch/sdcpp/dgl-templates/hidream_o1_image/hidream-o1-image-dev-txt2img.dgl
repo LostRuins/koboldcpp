@@ -1,0 +1,51 @@
+# version: 0.0.0
+# docs/models/hidream_o1_image.md — HiDream-O1-Image-Dev
+
+var {
+    # @input {"type":"model","label":"Checkpoint","category":"checkpoints"}
+    model_path = "models/checkpoints/hidream_o1_image_dev_bf16.safetensors"
+
+    # @output {"label":"Output image"}
+    output_path = "output/hidream-o1-image-dev-txt2img_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "a lovely cat holding a sign says 'hidream o1 cpp'"
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
+    width = 1024
+    # @input {"type":"integer","label":"Height"}
+    height = 1024
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 28
+    # @input {"type":"sampler","label":"Method"}
+    method = "lcm"
+    # @input {"type":"scheduler","label":"Scheduler"}
+    scheduler = "lcm"
+    # @input {"type":"number","label":"Noise scale"}
+    noise_scale = 8.0
+    # @input {"type":"text","label":"Extra sample args"}
+    extra_sample_args = "noise_scale_start=7.5,noise_scale_end=7.5,noise_clip_std=2.5"
+}
+
+fn main() {
+    model = load_dit(model_path, family = "hidream_o1")
+    text = load_text_encoder(model_path, family = "hidream_o1")
+    vae = load_vae(model_path, family = "hidream_o1")
+
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    condition = encode_prompt(text, prompt, width = width, height = height)
+    predict = predictor(model, condition)
+    sigmas = make_sigmas(predict, latent = base, steps = steps, scheduler = scheduler)
+    rng = make_rng(rng_type, seed = seed)
+    noise = tensor::affine(tensor::randn_like(base, rng = rng), scale = noise_scale)
+    start = add_noise(predict, base, noise, sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = method, rng = rng, extra_args = extra_sample_args)
+    image = vae_decode(vae, dit_to_vae_latents(vae, latent))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}

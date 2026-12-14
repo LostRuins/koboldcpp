@@ -1,0 +1,57 @@
+# version: 0.0.0
+# CLI/context: --max-vram 2.0
+# docs/models/animatediff.md — Text-to-video
+
+var {
+    # @input {"type":"model","label":"Checkpoint","category":"checkpoints"}
+    weights = "models/checkpoints/realisticVisionV60B1.safetensors"
+    # @input {"type":"model","label":"Motion module","category":"motion_modules"}
+    model_path = "models/motion_modules/animatediff/mm_sd15_v3.safetensors"
+
+    # @output {"label":"Output video"}
+    output_path = "output/animatediff-realisticvision-v6-txt2video-vram-budget_%05d.avi"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "photo of coastline, rocks, storm weather, wind, waves, lightning"
+    # @input {"type":"textarea","label":"Negative prompt"}
+    negative_prompt = ""
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"integer","label":"Width"}
+    width = 384
+    # @input {"type":"integer","label":"Height"}
+    height = 384
+    # @input {"type":"integer","label":"Frames","min":1}
+    frames = 8
+    # @input {"type":"integer","label":"FPS","min":1}
+    fps = 8
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 20
+    # @input {"type":"number","label":"CFG scale"}
+    cfg_scale = 8.0
+    # @input {"type":"sampler","label":"Method"}
+    method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
+    scheduler = "discrete"
+}
+
+fn main() {
+    base_unet = load_unet(weights)
+    motion = animatediff::load(model_path)
+    unet = animatediff::apply(base_unet, motion)
+    text = load_text_encoder(weights)
+    vae = load_vae(weights)
+    base = tensor::zeros(latent_shape(vae, width = width, height = height, batch = frames))
+    rng = make_rng("cuda", seed = seed)
+    pos = predictor(unet, encode_prompt(text, prompt), prediction = "eps")
+    neg = predictor(unet, encode_prompt(text, negative_prompt), prediction = "eps")
+    guided = cfg(pos, neg, scale = cfg_scale)
+    sigmas = make_sigmas(guided, latent = base, scheduler = scheduler, steps = steps)
+    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, method = method, rng = rng)
+    video = vae_decode(vae, unet_to_vae_latents(vae, latent))
+    saved_path = video::save(output_path, {frames = video, fps_num = fps, fps_den = 1})
+    return {output_path = saved_path}
+}

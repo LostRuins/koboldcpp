@@ -1,0 +1,54 @@
+# version: 0.0.0
+
+var {
+    # @input {"type":"model","label":"Checkpoint","category":"checkpoints"}
+    weights = "models/checkpoints/sd15.safetensors"
+    # @input {"type":"model","label":"ControlNet","category":"controlnet"}
+    model_path = "models/controlnet/control_openpose-fp16.safetensors"
+
+    # @input {"type":"image","label":"Input image"}
+    input_path = "input/pose.png"
+    # @output {"label":"Output image","compare":"input_path"}
+    output_path = "output/sd1-5-controlnet_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "A dancer in a bright studio"
+    # @input {"type":"textarea","label":"Negative prompt"}
+    negative_prompt = ""
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"integer","label":"Width"}
+    width = 512
+    # @input {"type":"integer","label":"Height"}
+    height = 512
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 20
+    # @input {"type":"number","label":"CFG scale"}
+    cfg_scale = 7
+    # @input {"type":"scheduler","label":"Scheduler"}
+    scheduler = "karras"
+}
+
+fn main() {
+    unet = load_unet(weights)
+    text = load_text_encoder(weights)
+    vae = load_vae(weights)
+    control = controlnet::load(model_path, family = "sd1")
+    pose = tensor::interpolate(image::load(input_path), size = [width, height], axes = [1, 2])
+    pixels = image::to_f32(pose, channels = 3)
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    rng = make_rng("cuda", seed = seed)
+    positive = controlnet::apply(encode_prompt(text, prompt), control, pixels)
+    negative = controlnet::apply(encode_prompt(text, negative_prompt), control, pixels)
+    pos = predictor(unet, positive, prediction = "eps")
+    neg = predictor(unet, negative, prediction = "eps")
+    guided = cfg(pos, neg, scale = cfg_scale)
+    sigmas = make_sigmas(guided, latent = base, scheduler = scheduler, steps = steps)
+    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, rng = rng)
+    image = vae_decode(vae, unet_to_vae_latents(vae, latent))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}

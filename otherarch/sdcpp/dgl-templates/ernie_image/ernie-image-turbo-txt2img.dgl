@@ -1,0 +1,50 @@
+# version: 0.0.0
+# docs/models/ernie_image.md — ERNIE-Image-Turbo
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/ernie-image-turbo.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/ministral-3-3b.safetensors"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/flux2_ae.safetensors"
+
+    # @output {"label":"Output image"}
+    output_path = "output/ernie-image-turbo-txt2img_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "a lovely cat"
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
+    width = 512
+    # @input {"type":"integer","label":"Height"}
+    height = 512
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 8
+    # @input {"type":"sampler","label":"Method"}
+    method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
+    scheduler = "discrete"
+}
+
+fn main() {
+    model = load_dit(model_path, family = "ernie_image", params_backend = "cpu")
+    text = load_text_encoder(text_path, family = "ernie_image", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "ernie_image", params_backend = "cpu")
+
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    condition = encode_prompt(text, prompt, width = width, height = height)
+    predict = predictor(model, condition)
+    sigmas = make_sigmas(predict, latent = base, steps = steps, scheduler = scheduler)
+    rng = make_rng(rng_type, seed = seed)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = method, rng = rng)
+    image = vae_decode(vae, dit_to_vae_latents(vae, latent))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}
