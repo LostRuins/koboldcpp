@@ -257,12 +257,18 @@ default_rpc_port = 5551
 thinkformats = [{"start":"<|channel|>analysis<|message|>","end":"<|start|>assistant<|channel|>final<|message|>"},
                 {"start":" to=self<|message|>","end":"<|eom|><|start|>assistant"},
                 {"start":"<think>","end":"</think>"},
+                {"start":"<ifm|think>","end":"</ifm|think>"},
+                {"start":"<ifm|think_fast>","end":"</ifm|think>"},
+                {"start":"<ifm|think_faster>","end":"</ifm|think>"},
+                {"start":"<ifm|think_fast>","end":"</ifm|think_fast>"},
+                {"start":"<ifm|think_faster>","end":"</ifm|think_faster>"},
                 {"start":"<seed:think>","end":"</seed:think>"},
                 {"start":"<|START_THINKING|>","end":"<|END_THINKING|>"},
                 {"start":"<|channel>thought","end":"<channel|>"},
                 {"start":"[THINK]","end":"[/THINK]"},
                 {"start":"<|content_thinking|>","end":"<|end_message|>","shared_end":True}]
 tool_call_pairs = [ #third element is optional str to match in chat template before we use this pair, fourth element is whether its stream-handleable
+    ("<ifm|tool_calls>", "</ifm|tool_calls>", None, True), # K2 Horizon
     ("<tool_call>", "</tool_call>", None, True), #qwen, glm
     ("<seed:tool_call>", "</seed:tool_call>", None, True), #seed oss
     ("<|tool_call_begin|>", "<|tool_call_end|>", None, True), #kimi
@@ -278,6 +284,9 @@ tool_call_pairs = [ #third element is optional str to match in chat template bef
     ("<|content_invoke_tool_json|>", "<|end_message|>", None, True), #inkling
     ("[TOOL_CALLS]", "", None, True), #devstral, mistral
 ]
+
+# Grouped calls start streaming suppression at the wrapper, but parse each inner call.
+tool_call_inner_tags = {"<ifm|tool_calls>": ("<ifm|tool_call>", "</ifm|tool_call>")}
 
 address_header_formats = [
     {
@@ -4532,6 +4541,7 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
             return text
         fn_name = fn_match.group(1).strip()
         # Extract all key/value pairs
+        prefix = re.escape(prefix)
         keys = re.findall(fr"<{prefix}_key>(.*?)</{prefix}_key>", text, re.DOTALL)
         values = re.findall(fr"<{prefix}_value>(.*?)</{prefix}_value>", text, re.DOTALL)
         params = {}
@@ -4689,7 +4699,7 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
     if check_ok and len(check_ok)>0:
         return text #is valid JSON or parsable
 
-    for prefix in ("arg", "param"): # GLM and Xing tagged arguments
+    for prefix in ("arg", "param", "ifm|arg"):
         if f"<{prefix}_key>" in text and f"<{prefix}_value>" in text:
             return parse_tagged_arguments(text, prefix)
 
@@ -4781,6 +4791,7 @@ def repack_toolcall_tags(text: str, original_tools:list):
     for start, end, required_match_txt, streamhandled in tool_call_pairs:
         if required_match_txt and cached_chat_template and required_match_txt not in cached_chat_template:
             continue
+        start, end = tool_call_inner_tags.get(start, (start, end))
         pattern=""
         if end:
             pattern = re.escape(start) + r"(.*?)" + re.escape(end)
