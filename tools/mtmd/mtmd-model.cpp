@@ -1314,6 +1314,9 @@ struct mtmd_model_loader {
                         // flow_lm defaults, see pocket_tts/default_parameters.py
                         hparams.flow_n_step       = 1;
                         hparams.gen_eos_threshold = -4.0f;
+                        // derived models (phonon) set these
+                        get_f32(KEY_GEN_AUDIO_EOS_THRESHOLD,       hparams.gen_eos_threshold,  false);
+                        get_bool(KEY_GEN_AUDIO_FLOW_TIME_RMS_NORM, hparams.flow_time_rms_norm, false);
                     } break;
                 case PROJECTOR_TYPE_MOSHI:
                 case PROJECTOR_TYPE_MOSHI_GEN:
@@ -1413,9 +1416,13 @@ struct mtmd_model_loader {
                         // unlimited-ocr shares the v1 projector but tiles up to 32
                         get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);
                         get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
-                        GGML_ASSERT(hparams.preproc_min_tiles >= 0
-                                    && hparams.preproc_min_tiles <= hparams.preproc_max_tiles
-                                    && hparams.preproc_max_tiles <= 256);
+                        if (hparams.preproc_min_tiles < 0
+                                || hparams.preproc_min_tiles > hparams.preproc_max_tiles
+                                || hparams.preproc_max_tiles > 256) {
+                            throw std::runtime_error(mtmd_format(
+                                "%s: invalid preproc tiles (min=%d max=%d), expected 0 <= min <= max <= 256\n",
+                                __func__, hparams.preproc_min_tiles, hparams.preproc_max_tiles));
+                        }
                      } break;
                 case PROJECTOR_TYPE_HUNYUANVL:
                     {
@@ -2988,6 +2995,7 @@ struct mtmd_model_loader {
                     model.gen_out_eos_w   = get_tensor(mtmd_format(TN_A_GEN_OUT_EOS, "weight"));
                     model.gen_out_eos_b   = get_tensor(mtmd_format(TN_A_GEN_OUT_EOS, "bias"));
                     model.gen_input_lin_w = get_tensor(mtmd_format(TN_A_GEN_INPUT_LINEAR, "weight"));
+                    model.gen_input_lin_b = get_tensor(mtmd_format(TN_A_GEN_INPUT_LINEAR, "bias"), false);
                     model.gen_emb_mean    = get_tensor(TN_A_GEN_EMB_MEAN);
                     model.gen_emb_std     = get_tensor(TN_A_GEN_EMB_STD);
 
