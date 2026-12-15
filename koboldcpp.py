@@ -13997,31 +13997,21 @@ def resolve_huggingface_xet_url(input_url):
         return resolved_url
     return input_url
 
-def downloader_internal(input_url, output_filename, capture_output, min_file_size=64): # 64 bytes required by default
+def downloader_internal(input_url, output_filename, capture_output, min_file_size=64, *, auto_filename=False):
     download_dir_path = args.downloaddir
-    if "https://huggingface.co/" in input_url and "/blob/main/" in input_url:
-        input_url = input_url.replace("/blob/main/", "/resolve/main/")
+    if input_url.startswith("https://huggingface.co/") and "/blob/main/" in input_url:
+        hf_url = urllib.parse.urlsplit(input_url)
+        input_url = hf_url._replace(path=hf_url.path.replace("/blob/main/", "/resolve/main/", 1)).geturl()
     if download_dir_path:
         download_dir_path = os.path.abspath(download_dir_path)
         os.makedirs(download_dir_path, exist_ok=True)
-    if output_filename != "auto" and download_dir_path and not os.path.isabs(output_filename):
+    if download_dir_path and not os.path.isabs(output_filename):
         output_filename = os.path.join(download_dir_path, output_filename)
-    if output_filename == "auto":
-        filename = os.path.basename(input_url).split('?')[0].split('#')[0]
-        if download_dir_path:
-            output_filename = os.path.join(download_dir_path, filename)
-        else:
-            cwd = os.getcwd()
-            non_writable = False
-            if os.name == "nt":
-                parts = [p.lower() for p in os.path.normpath(cwd).split(os.sep)]
-                if "windows" in parts and ("system32" in parts or "syswow64" in parts):
-                    non_writable = True
-            if not non_writable:
-                output_filename = filename
-            else:
-                exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else getdirpath()
-                output_filename = os.path.join(exe_dir, filename)
+    elif auto_filename and os.name == "nt":
+        parts = os.path.normpath(os.getcwd()).lower().split(os.sep)
+        if "windows" in parts and ("system32" in parts or "syswow64" in parts):
+            exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else getdirpath()
+            output_filename = os.path.join(exe_dir, output_filename)
     incomplete_dl_exist = (os.path.exists(output_filename+".aria2") and os.path.getsize(output_filename+".aria2") > 16)
     if os.path.exists(output_filename) and os.path.getsize(output_filename) > min_file_size and not incomplete_dl_exist:
         print(f"{output_filename} already exists, using existing file.")
@@ -14083,29 +14073,29 @@ def downloader_internal(input_url, output_filename, capture_output, min_file_siz
 
 
 def download_model_from_url(url, permitted_types=[".gguf",".safetensors", ".ggml", ".bin"], min_file_size=64,handle_multipart=False):
-    if url and url!="":
-        if url.endswith("?download=true"):
-            url = url.replace("?download=true","")
-        end_ext_ok = False
-        for t in permitted_types:
-            if url.endswith(t):
-                end_ext_ok = True
-                break
-        if ((url.startswith("http://") or url.startswith("https://")) and end_ext_ok):
-            dlfile = downloader_internal(url, "auto", False, min_file_size)
-            if handle_multipart and "-00001-of-00" in url: #handle multipart files up to 9 parts
-                match = re.search(r'-(\d{5})-of-(\d{5})\.', url)
-                if match:
-                    total_parts = int(match.group(2))
-                    if total_parts > 1 and total_parts <= 999:
-                        current_part = 1
-                        base_url = url
-                        for part_num in range(current_part + 1, total_parts + 1):
-                            part_str = f"-{part_num:05d}-of-{total_parts:05d}"
-                            new_url = re.sub(r'-(\d{5})-of-(\d{5})', part_str, base_url)
-                            downloader_internal(new_url, "auto", False, min_file_size)
-            return dlfile
-    return None
+    if not url or not url.startswith(("http://", "https://")):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+
+    # Validate the exact name passed to the downloader, independent of query and fragment.
+    directory, _, filename = parts.path.rpartition("/")
+    if not parts.hostname or not filename.endswith(tuple(permitted_types)):
+        return None
+    if re.search(r'[\\:\x00-\x1f]', filename):
+        return None
+
+    dlfile = downloader_internal(url, filename, False, min_file_size, auto_filename=True)
+    if handle_multipart:
+        match = re.search(r'-00001-of-(00[0-9]{3})(\.[^.]+)$', filename)
+        if match:
+            for part_num in range(2, int(match.group(1)) + 1):
+                part_name = filename[:match.start()] + f"-{part_num:05d}-of-{match.group(1)}{match.group(2)}"
+                part_url = parts._replace(path=directory + "/" + part_name).geturl()
+                download_model_from_url(part_url, permitted_types, min_file_size)
+    return dlfile
 
 def analyze_gguf_model(args,filename):
     try:
