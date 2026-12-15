@@ -7220,7 +7220,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                         sync_potential_toolcall_splitmatch = tool_segment_tag
                                         genparams['sync_toolcall_potential_triggered'] = True #if tool calls is triggered, rest will be sync fake streaming. we'll buffer it for later
 
-                            need_split_final_msg = True if (currfinishreason is not None and streamDone and tokenStr!="") else False
+                            need_split_final_msg = api_format != 8 and currfinishreason is not None and streamDone and tokenStr != ""
 
                             # Hack for lcppui reasoning_content for thinking models
                             delta = {'role': 'assistant'}
