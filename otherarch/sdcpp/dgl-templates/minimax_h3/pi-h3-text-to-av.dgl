@@ -3,13 +3,13 @@
 
 var {
     # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
-    model_path = "models/diffusion_models/minimax_h3_fl2va_pruned-Q4_K_M.gguf"
+    model_path = "models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"
     # @input {"type":"text","label":"Adapter LoRA"}
     adapter_path = "models/loras/minimax/pi_h3_4step_adapter.safetensors"
     # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
     # @input {"type":"model","label":"VAE","category":"vae"}
-    vae_path = "models/vae/minimax_h3_video_vae_fp16.safetensors"
+    vae_path = "models/vae/minimax_h3_video_vae_int8_convrot.safetensors"
     # @input {"type":"model","label":"Audio VAE","category":"vae"}
     audio_vae_path = "models/vae/minimax_h3_audio_vae_fp32.safetensors"
 

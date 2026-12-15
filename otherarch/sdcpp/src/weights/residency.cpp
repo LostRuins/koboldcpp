@@ -491,6 +491,7 @@ namespace sd::weights {
 
         struct HostBlock {
             BackendBuffer buffer{nullptr, ggml_backend_buffer_free};
+            HostPin pin;
             std::vector<CachedLoraWeight> weights;
         };
         auto host = std::make_shared<HostBlock>();
@@ -500,11 +501,12 @@ namespace sd::weights {
             auto& weight           = host->weights[i];
             weight.compute_backend = states[i]->compute_backend;
             weight.lora_epoch      = states[i]->applied_epoch();
+            weight.pin             = &host->pin;
             copies.emplace_back(states[i]->tensor, &weight.tensor);
         }
-        // Pinned like offloaded weights, so segment prefetch uploads the cache asynchronously.
         auto host_buft = ggml_backend_cpu_buffer_type();
-        if (auto device = ggml_backend_get_device(block.compute_backend); device && !sd_backend_is_amd_vulkan(device)) {
+        if (auto device = ggml_backend_get_device(block.compute_backend);
+            device && !sd_backend_is_amd_vulkan(device) && !sd_backend_uses_host_registration(block.compute_backend)) {
             if (auto pinned = sd_backend_dev_host_buffer_type(device))
                 host_buft = pinned;
         }
@@ -759,15 +761,16 @@ namespace sd::weights {
                 std::vector<uint64_t> epochs;
                 epochs.reserve(block->staged_tensors.size());
                 for (const auto& [state, destination] : block->staged_tensors) {
-                    if (const auto* cached = reusable_lora_weight(*state)) {
-                        load.copy(cached->tensor, *destination);
-                        epochs.push_back(cached->lora_epoch);
-                    } else if (state->param_source() == ParamSource::ModelFile) {
+                    const auto* cached = reusable_lora_weight(*state);
+                    if (!cached && state->param_source() == ParamSource::ModelFile) {
                         load.read(read_target(*state, destination), prefetcher_.host_copy(*state));
                         epochs.push_back(UINT64_MAX);
                     } else {
-                        load.copy(*state->tensor, *destination);
-                        epochs.push_back(state->storage_epoch());
+                        const auto& source = cached ? cached->tensor : *state->tensor;
+                        if (auto* pin = state->host_pin(cached))
+                            pin_host(*state, source.buffer, *pin);
+                        load.copy(source, *destination);
+                        epochs.push_back(cached ? cached->lora_epoch : state->storage_epoch());
                     }
                 }
                 if (!load.run())
@@ -1089,6 +1092,9 @@ namespace sd::weights {
             const std::vector<TensorState*>& states = pair.second;
             size_t alignment                        = ggml_backend_buft_get_alignment(params_buft);
             size_t max_size                         = ggml_backend_buft_get_max_size(params_buft);
+            if (params_buft == ggml_backend_cpu_buffer_type() && !states.empty() &&
+                sd_backend_uses_host_registration(states.front()->compute_backend))
+                max_size = HOST_WEIGHT_BLOCK_BYTES;
             if (!ggml_backend_buft_is_host(params_buft) &&
                 (max_size == 0 || max_size > MAX_WEIGHT_BLOCK_BYTES)) {
                 max_size = MAX_WEIGHT_BLOCK_BYTES;
@@ -1247,7 +1253,8 @@ namespace sd::weights {
             sd_backend_is_cpu(params_backend)) {
             // Keeping offloaded weights in Vulkan host buffers can exhaust AMD's GTT.
             ggml_backend_dev_t compute_dev = ggml_backend_get_device(state.compute_backend);
-            if (compute_dev != nullptr && !sd_backend_is_amd_vulkan(compute_dev)) {
+            if (compute_dev != nullptr && !sd_backend_is_amd_vulkan(compute_dev) &&
+                !sd_backend_uses_host_registration(state.compute_backend)) {
                 params_buft = sd_backend_dev_host_buffer_type(compute_dev);
             }
         } else if (params_backend == state.compute_backend) {

@@ -202,6 +202,8 @@ in `var { ... }`. The assignment supplies the default value. The optional
 | `sampler` | A quoted sampling method name, such as `euler`. The form lists the server's sampling methods. |
 | `scheduler` | A quoted scheduler name, such as `discrete`. The form lists the server's schedulers. |
 | `image`, `video`, `audio` | A quoted media path, such as `input/dog.png`. The form lists matching files under `input/` and `assets/` and previews the selected file. |
+| `image`, `video`, `audio`, `model` with `"list": true` | A list of quoted paths, such as `["input/dog.png"]` or `[]`. Items can be added and removed; optional `min` and `max` limit the count. Set `pair` to a number list, such as LoRA strengths, to edit one value per item. |
+| `integer`, `number` with `"list": true` | A list of numbers named by another list's `pair`. `default` sets the value of a new item. |
 | `model` | A quoted model file path. The form lists the server's model files, filtered by optional `category`: one category such as `diffusion_models`, `text_encoders` or `vae`, or a list such as `["vae", "vae_approx"]`. |
 | `file` | A required `fn main` parameter named by the annotation's `name`. The uploaded file arrives as DGL `bytes`. Use optional `accept` to filter the file picker. |
 
@@ -229,9 +231,10 @@ form displays outputs in annotation order. Click an image to enlarge it.
   file path. The form previews that file the same way the **Script** view
   previews media paths, so it supports the same output folders and image,
   video and AVI formats. When the variable is also a text input, the form
-  previews the path submitted with the run. For an image output, set
-  `compare` to a `file` input or a path variable to compare the result with
-  that image using a slider. If `main` returns a string field with the
+  previews the path submitted with the run. For an image or video output, set
+  `compare` to an input or a path variable to compare the result with that
+  image or video using a slider. Video comparisons play both videos on the
+  result's timeline and audio. If `main` returns a string field with the
   variable's name, the form previews that path instead. Set `result` to read a
   differently named field. Return the saved path this way when the file name
   uses a [numbered output path](../../docs/dgl.md#numbered-output-paths).
@@ -366,8 +369,8 @@ SD WebUI model directory. Run these examples from the build directory:
 ```
 
 With no `--model-dir`, the server uses `./models`. Explicit roots replace that
-default and are scanned in argument order. Duplicate canonical roots and file
-paths are scanned once. Every root can contain a `recipes/` directory.
+default and are scanned in argument order. Duplicate canonical roots are scanned
+once, and a file is listed once per category. Every root can contain a `recipes/` directory.
 Directory names are matched case-insensitively on all platforms:
 
 | Category | Directory names |
@@ -375,6 +378,7 @@ Directory names are matched case-insensitively on all platforms:
 | Checkpoints | `checkpoints`, `Stable-diffusion` |
 | VAE | `vae`, `VAE` |
 | LoRA | `loras`, `Lora` |
+| Text encoders | `text_encoders`, `clip` |
 | ControlNet | `controlnet`, `ControlNet` |
 
 Other categories keep their existing directory names. Classification uses only
