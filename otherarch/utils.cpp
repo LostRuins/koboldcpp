@@ -998,6 +998,15 @@ bool kcpp_decode_audio_from_buf(const unsigned char * buf_in, size_t len, int ta
         return false;
     }
 
+    // The reported length can come from container metadata. Bound the allocation before reading samples.
+    constexpr ma_uint64 max_duration_seconds = 2 * 60 * 60;
+    const ma_uint64 max_frames = decoder.outputSampleRate * max_duration_seconds;
+    if (frame_count > max_frames) {
+        fprintf(stderr, "kcpp_decode_audio_from_buf: declared audio length exceeds two hours\n");
+        ma_decoder_uninit(&decoder);
+        return false;
+    }
+
     pcmf32_mono.resize(frame_count);
     result = ma_decoder_read_pcm_frames(&decoder, pcmf32_mono.data(), frame_count, &frames_read);
     if (result != MA_SUCCESS) {

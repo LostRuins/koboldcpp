@@ -40,6 +40,7 @@
 #include "models/chatterbox-gen.cpp"
 #include "models/chatterbox-spkenc.cpp"
 #include "models/cogvlm.cpp"
+#include "models/cohere-asr-v2.cpp"
 #include "models/conformer.cpp"
 #include "models/deepseek4v.cpp"
 #include "models/deepseekocr.cpp"
@@ -58,6 +59,7 @@
 #include "models/granite-speech.cpp"
 #include "models/granite4-vision.cpp"
 #include "models/hunyuanvl.cpp"
+#include "models/hy-v4.cpp"
 #include "models/internvl.cpp"
 #include "models/inkling2v.cpp"
 #include "models/kimik25.cpp"
@@ -482,7 +484,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
-                        hparams.warmup_image_size = hparams.image_size;
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_PARAKEET:
                     {
@@ -492,11 +494,13 @@ struct mtmd_model_loader {
                         get_u32(KEY_A_CONV_KERNEL_SIZE,       hparams.audio_conv_kernel_size);
                         GGML_ASSERT(hparams.audio_conv_kernel_size > 0 && hparams.audio_conv_kernel_size % 2 == 1 &&
                             "audio_conv_kernel_size must be a positive odd integer");
-                        hparams.audio_chunk_len    = 0;
+                        hparams.audio_chunk_len    = mtmd_graph_parakeet::max_chunk_seconds;
                         hparams.audio_sample_rate  = 16000;
                         hparams.audio_n_fft        = 512;
                         hparams.audio_window_len   = 400;
                         hparams.audio_hop_len      = 160;
+                        // centered padding adds one frame
+                        hparams.warmup_audio_size  = hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len + 1;
                     } break;
                 case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
                     {
@@ -518,6 +522,23 @@ struct mtmd_model_loader {
                         // one full window
                         using nt = mtmd_graph_nemotron_transcribe;
                         hparams.warmup_audio_size = (nt::window_left + nt::window_core + nt::window_right) * hparams.subsampling_factor;
+                    } break;
+                case PROJECTOR_TYPE_COHERE_ASR_V2:
+                    {
+                        get_u32(KEY_AUDIO_SUBSMPL_FACTOR, hparams.subsampling_factor);
+                        get_u32(KEY_A_CONV_KERNEL_SIZE,   hparams.audio_conv_kernel_size);
+                        if (hparams.subsampling_factor != 8) {
+                            throw std::runtime_error(mtmd_format("%s: unsupported subsampling factor %d\n", __func__, hparams.subsampling_factor));
+                        }
+                        if (hparams.audio_conv_kernel_size <= 0 || hparams.audio_conv_kernel_size % 2 == 0) {
+                            throw std::runtime_error(mtmd_format("%s: conv kernel size must be odd, got %d\n", __func__, hparams.audio_conv_kernel_size));
+                        }
+                        hparams.audio_chunk_len   = mtmd_graph_cohere_asr_v2::max_chunk_seconds;
+                        hparams.audio_sample_rate = 16000;
+                        hparams.audio_n_fft       = 512;
+                        hparams.audio_window_len  = 400;
+                        hparams.audio_hop_len     = 160;
+                        hparams.warmup_audio_size = hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len;
                     } break;
                 case PROJECTOR_TYPE_IDEFICS3:
                     {
@@ -576,7 +597,7 @@ struct mtmd_model_loader {
                         hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
-                        hparams.set_warmup_n_tokens(16*16);
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_PIXTRAL:
                     {
@@ -603,7 +624,7 @@ struct mtmd_model_loader {
                         } else {
                             hparams.set_limit_image_tokens(8, 1024);
                         }
-                        hparams.set_warmup_n_tokens(256); // avoid OOM on warmup
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_LIGHTONOCR:
                     {
@@ -614,7 +635,7 @@ struct mtmd_model_loader {
                         hparams.image_longest_edge = hparams.image_size;
                         get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_longest_edge, false);
                         hparams.set_limit_image_tokens();
-                        hparams.set_warmup_n_tokens(256); // avoid OOM on warmup
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_DOTS_OCR:
                     {
@@ -624,7 +645,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge);
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
-                        hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                        hparams.set_default_max_tokens(46*46);
                     } break;
                 case PROJECTOR_TYPE_DOTS3NOTE_V:
                     {
@@ -634,7 +655,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
                         get_u32(KEY_VISION_N_EXPERT_USED, hparams.n_expert_used);
-                        hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                        hparams.set_default_max_tokens(46*46);
                     } break;
                 case PROJECTOR_TYPE_DOTS3NOTE_A:
                     {
@@ -644,6 +665,7 @@ struct mtmd_model_loader {
                         hparams.audio_n_fft       = 400;
                         hparams.audio_window_len  = 400;
                         hparams.audio_hop_len     = 160;
+                        hparams.warmup_audio_size = hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len;
                     } break;
                 case PROJECTOR_TYPE_KIMIVL:
                     {
@@ -652,7 +674,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
                         // TODO: check kimivl preprocessor for exact values
                         hparams.set_limit_image_tokens(8, 1024);
-                        hparams.set_warmup_n_tokens(256); // avoid OOM on warmup
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_KIMIK25:
                 case PROJECTOR_TYPE_KIMIK31:
@@ -672,7 +694,7 @@ struct mtmd_model_loader {
                             hparams.set_limit_image_tokens(2, 4096);
                         }
                         if (model.proj_type == PROJECTOR_TYPE_KIMIK31) {
-                            hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                            hparams.set_default_max_tokens(46*46);
                         }
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEK4V:
@@ -696,9 +718,9 @@ struct mtmd_model_loader {
                         hparams.image_max_pixels = hparams.dsv4_max_n_token * patch_area;
                         // a small custom max token count also lowers the min-pixel upscale threshold
                         hparams.image_min_pixels = std::min(hparams.image_min_pixels, hparams.image_max_pixels);
-                        // avoid OOM on warmup
-                        const int warmup_side = (int) std::sqrt((double) std::min(256, hparams.dsv4_max_n_token));
-                        hparams.set_warmup_n_tokens(warmup_side * warmup_side);
+                        // the preprocessor reads dsv4_max_n_token, keep it in sync with the default cap
+                        hparams.set_default_max_patches();
+                        hparams.dsv4_max_n_token = hparams.image_max_pixels / patch_area;
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEK41V:
                     {
@@ -721,8 +743,9 @@ struct mtmd_model_loader {
                         }
                         hparams.image_max_pixels = hparams.dsv4_max_n_token * patch_area;
                         hparams.image_min_pixels = std::min(hparams.image_min_pixels, hparams.image_max_pixels);
-                        const int warmup_side = (int) std::sqrt((double) std::min(256, hparams.dsv4_max_n_token));
-                        hparams.set_warmup_n_tokens(warmup_side * warmup_side);
+                        // the preprocessor reads dsv4_max_n_token, keep it in sync with the default cap
+                        hparams.set_default_max_patches();
+                        hparams.dsv4_max_n_token = hparams.image_max_pixels / patch_area;
                     } break;
                 case PROJECTOR_TYPE_GEMMA3:
                     {
@@ -750,7 +773,7 @@ struct mtmd_model_loader {
                             hparams.n_merge = 1;
                         }
                         hparams.set_limit_image_tokens(70, 1120);
-                        hparams.set_warmup_n_tokens(256); // avoid OOM on warmup
+                        hparams.set_default_max_tokens(280); // max_soft_tokens of the HF processor
                     } break;
 
                 case PROJECTOR_TYPE_GEMMA3NV:
@@ -790,7 +813,7 @@ struct mtmd_model_loader {
                         if (hparams.custom_image_max_tokens <= 0) {
                             get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
                         }
-                        hparams.set_warmup_n_tokens(256); // kcpp revert qwen vision size
+                        hparams.set_default_max_tokens(256); // kcpp revert qwen vision size
                         // const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
                         // if (hparams.image_min_pixels < warn_min_pixels) {
                         //     LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
@@ -808,7 +831,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
-                        hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                        hparams.set_default_max_tokens(46*46);
                     } break;
                 case PROJECTOR_TYPE_SENSENOVA_U1:
                     {
@@ -822,7 +845,7 @@ struct mtmd_model_loader {
                         if (hparams.n_merge != 2) {
                             throw std::runtime_error(mtmd_format("%s: SenseNova U1 requires spatial_merge_size=2, got %u", __func__, hparams.n_merge));
                         }
-                        hparams.set_warmup_n_tokens(16*16);
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_LFM3VL:
                     {
@@ -853,9 +876,10 @@ struct mtmd_model_loader {
                         if (min_pixels <= 0 || max_pixels < min_pixels) {
                             throw std::runtime_error(mtmd_format("%s: invalid image min/max pixels %d/%d\n", __func__, min_pixels, max_pixels));
                         }
+                        get_u32(KEY_IMAGE_INPUT_MAX_PIXELS, hparams.image_input_max_pixels, false);
                         const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
                         hparams.set_limit_image_tokens(min_pixels / patch_area, std::min(4096, max_pixels / patch_area));
-                        hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                        hparams.set_default_max_tokens(46*46);
                     } break;
                 case PROJECTOR_TYPE_MINIMAX_M3:
                     {
@@ -869,7 +893,7 @@ struct mtmd_model_loader {
                         hparams.rope_theta = 10000.0f; // vision_config.rope_theta
                         // MiniMax-M3: max_pixels 451584 (=672^2) -> 576 merged tokens (image_seq_length)
                         hparams.set_limit_image_tokens(8, 576);
-                        hparams.set_warmup_n_tokens(16*16);
+                        hparams.set_default_max_tokens(576); // image_seq_length, fixed by the model
                     } break;
                 case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
                     {
@@ -887,16 +911,29 @@ struct mtmd_model_loader {
                         GGML_ASSERT(hparams.n_mel_bins == 1);
                         GGML_ASSERT(hparams.audio_conv_kernel_size >= 1);
 
+                        // receptive field: the causal depthwise convs of the blocks, each at the hop of its stage
+                        const int64_t k   = hparams.audio_conv_kernel_size;
+                        int64_t       hop = 1;
+                        int64_t       rf  = 0;
                         int64_t n_blocks = 0;
                         for (size_t i = 0; i < n_stage; ++i) {
                             GGML_ASSERT(hparams.audio_hidden_sizes[i] >= 1);
                             GGML_ASSERT(hparams.audio_depths[i] >= 0);
+                            GGML_ASSERT(hparams.audio_patch_sizes[i] >= 1);
                             n_blocks += hparams.audio_depths[i];
+                            hop *= hparams.audio_patch_sizes[i];
+                            GGML_ASSERT(hop <= (1 << 20));
+                            rf  += hparams.audio_depths[i] * (k - 1) * hop;
                         }
                         if (n_blocks != hparams.n_layer) {
                             throw std::runtime_error(mtmd_format("%s: sum of audio depths (%" PRId64 ") does not match n_layer (%d)\n", __func__, n_blocks, hparams.n_layer));
                         }
-                        hparams.warmup_audio_size = hparams.audio_samples_per_token();
+                        if (rf > 60 * hparams.audio_sample_rate) {
+                            throw std::runtime_error(mtmd_format("%s: muse spark audio receptive field of %" PRId64 " samples is too long\n", __func__, rf));
+                        }
+                        hparams.audio_chunk_len   = mtmd_graph_muse_spark_audio::chunk_seconds;
+                        hparams.audio_n_ctx       = (int32_t) ((rf + hop - 1) / hop * hop);
+                        hparams.warmup_audio_size = (int32_t) ((int64_t) hparams.audio_chunk_len * hparams.audio_sample_rate / hop * hop) + hparams.audio_n_ctx;
                     } break;
                 case PROJECTOR_TYPE_VIBEVOICE_ASR:
                     {
@@ -945,7 +982,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);
                         hparams.rope_theta = 10000.0f;
                         hparams.set_limit_image_tokens(1, 4096);
-                        hparams.set_warmup_n_tokens(32*32); // avoid OOM on warmup
+                        hparams.set_default_max_tokens(32*32);
                     } break;
                 case PROJECTOR_TYPE_MUSE_GLIMMER:
                     {
@@ -956,7 +993,7 @@ struct mtmd_model_loader {
                         hparams.muse_glimmer_sparse_factor  = 4; // 3 sparse layers + 1 global, repeating
                         get_u32(KEY_SPATIAL_MERGE_SIZE,  hparams.n_merge,             false);
                         hparams.set_limit_image_tokens(1, 4096);
-                        hparams.set_warmup_n_tokens(32*32);
+                        hparams.set_default_max_tokens(32*32);
                     } break;
                 case PROJECTOR_TYPE_MIMOVL:
                     {
@@ -974,7 +1011,7 @@ struct mtmd_model_loader {
                         hparams.wa_pattern_mode.assign(pat.begin(), pat.end());
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
-                        hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                        hparams.set_default_max_tokens(46*46);
                     } break;
                 case PROJECTOR_TYPE_STEP3VL:
                     {
@@ -1002,7 +1039,7 @@ struct mtmd_model_loader {
                         }
                         // support max_height * max_width = 8000 * 8000. 8000/16/2 = 250 image tokens
                         hparams.set_limit_image_tokens(1, 62500);
-                        hparams.set_warmup_n_tokens(16*16); // avoid OOM on warmup
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_YASA2:
                     {
@@ -1021,7 +1058,7 @@ struct mtmd_model_loader {
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         hparams.set_limit_image_tokens(8, 4096);
-                        hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                        hparams.set_default_max_tokens(46*46);
                     } break;
                 case PROJECTOR_TYPE_GLM5V:
                     {
@@ -1034,7 +1071,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
                         hparams.set_limit_image_tokens();
-                        hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                        hparams.set_default_max_tokens(46*46);
                     } break;
                 case PROJECTOR_TYPE_LLAMA4:
                     {
@@ -1106,10 +1143,12 @@ struct mtmd_model_loader {
                         hparams.rope_theta = 10000.0f;
 
                         // audio preprocessing params (mel spectrogram)
+                        hparams.audio_chunk_len   = mtmd_graph_mimo_audio::segment_seconds;
                         hparams.audio_sample_rate = 24000;
                         hparams.audio_n_fft       = 960;
                         hparams.audio_window_len  = 960;
                         hparams.audio_hop_len     = 240;
+                        hparams.warmup_audio_size = hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len;
 
                         get_u32(KEY_A_ATTN_WINDOW_SIZE, hparams.attn_window_size);
                         std::vector<int> wa_pattern;
@@ -1135,7 +1174,8 @@ struct mtmd_model_loader {
                         hparams.audio_n_fft       = 512;
                         hparams.audio_window_len  = 400;
                         hparams.audio_hop_len     = 160;
-                        hparams.warmup_audio_size = 1000;
+                        // fbank frames of the longest reference
+                        hparams.warmup_audio_size = 1 + (mtmd_hparams::zonos3_max_spk_seconds * hparams.audio_sample_rate - hparams.audio_window_len) / hparams.audio_hop_len;
                     } break;
                 case PROJECTOR_TYPE_QWEN3TTS_SPKENC:
                     {
@@ -1152,6 +1192,8 @@ struct mtmd_model_loader {
                         hparams.audio_n_fft       = 512;
                         hparams.audio_window_len  = 400;
                         hparams.audio_hop_len     = 160;
+                        // the fbank clip is capped like the flow reference
+                        hparams.warmup_audio_size = 1 + (mtmd_graph_chatterbox::ref_sec_max * hparams.audio_sample_rate - hparams.audio_window_len) / hparams.audio_hop_len;
                     } break;
                 case PROJECTOR_TYPE_LFM3A_GEN:
                     {
@@ -1260,9 +1302,21 @@ struct mtmd_model_loader {
                         // matches the reference transformer's "context"
                         hparams.mimi_tfm_context = 250;
                         hparams.rope_theta       = 10000.0f;
+                        {
+                            // the longest reference kept by the preprocessor, padded to whole frames
+                            int32_t frame_size = hparams.mimi_downsample;
+                            for (int32_t r : hparams.seanet_ratios) {
+                                frame_size *= r;
+                            }
+                            const int32_t max_samples = mtmd_hparams::pockettts_max_spk_seconds * hparams.audio_sample_rate;
+                            hparams.warmup_audio_size = (max_samples + frame_size - 1) / frame_size * frame_size;
+                        }
                         // flow_lm defaults, see pocket_tts/default_parameters.py
                         hparams.flow_n_step       = 1;
                         hparams.gen_eos_threshold = -4.0f;
+                        // derived models (phonon) set these
+                        get_f32(KEY_GEN_AUDIO_EOS_THRESHOLD,       hparams.gen_eos_threshold,  false);
+                        get_bool(KEY_GEN_AUDIO_FLOW_TIME_RMS_NORM, hparams.flow_time_rms_norm, false);
                     } break;
                 case PROJECTOR_TYPE_MOSHI:
                 case PROJECTOR_TYPE_MOSHI_GEN:
@@ -1283,8 +1337,9 @@ struct mtmd_model_loader {
                         // AudioVAE encoder, one backbone row per patch of latents (checked against the strides at load)
                         hparams.audio_sample_rate = 16000;
                         hparams.audio_patch_sizes = { 2, 5, 8, 8, mtmd_graph_voxcpm2_gen::n_patch };
-                        // whole patches, about 10 s like a typical reference clip
-                        hparams.warmup_audio_size = hparams.audio_samples_per_token() * 63;
+                        // whole patches of the longest reference
+                        const int32_t fold = hparams.audio_samples_per_token();
+                        hparams.warmup_audio_size = (mtmd_hparams::voxcpm2_max_spk_seconds * hparams.audio_sample_rate + fold - 1) / fold * fold;
                     } break;
                 case PROJECTOR_TYPE_FISH_S2_SPKENC:
                     {
@@ -1292,8 +1347,9 @@ struct mtmd_model_loader {
                         // one row per 2048 samples: encoder strides, then the quantizer downsample
                         hparams.audio_sample_rate = 44100;
                         hparams.audio_patch_sizes = { 2, 4, 8, 8, 2, 2 };
-                        // whole frames, about 10 s like a typical reference clip
-                        hparams.warmup_audio_size = hparams.audio_samples_per_token() * 215;
+                        // whole frames of the longest reference
+                        const int32_t fold = hparams.audio_samples_per_token();
+                        hparams.warmup_audio_size = (mtmd_hparams::fish_s2_max_spk_seconds * hparams.audio_sample_rate + fold - 1) / fold * fold;
                         hparams.wav_tfm_n_head     = 16;
                         hparams.wav_tfm_n_head_kv  = 16;
                         hparams.wav_tfm_eps        = 1e-5f;
@@ -1329,7 +1385,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
 
-                        hparams.set_warmup_n_tokens(28*28); // avoid OOM on warmup
+                        hparams.set_default_max_patches();
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEKOCR:
                 case PROJECTOR_TYPE_DEEPSEEKOCR2:
@@ -1360,9 +1416,13 @@ struct mtmd_model_loader {
                         // unlimited-ocr shares the v1 projector but tiles up to 32
                         get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);
                         get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
-                        GGML_ASSERT(hparams.preproc_min_tiles >= 0
-                                    && hparams.preproc_min_tiles <= hparams.preproc_max_tiles
-                                    && hparams.preproc_max_tiles <= 256);
+                        if (hparams.preproc_min_tiles < 0
+                                || hparams.preproc_min_tiles > hparams.preproc_max_tiles
+                                || hparams.preproc_max_tiles > 256) {
+                            throw std::runtime_error(mtmd_format(
+                                "%s: invalid preproc tiles (min=%d max=%d), expected 0 <= min <= max <= 256\n",
+                                __func__, hparams.preproc_min_tiles, hparams.preproc_max_tiles));
+                        }
                      } break;
                 case PROJECTOR_TYPE_HUNYUANVL:
                     {
@@ -1374,17 +1434,36 @@ struct mtmd_model_loader {
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
-                        hparams.set_warmup_n_tokens(32*32);
+                        hparams.set_default_max_patches();
+                    } break;
+                    case PROJECTOR_TYPE_HY_V4_FLASH:
+                    {
+                        hparams.n_merge = 2;
+                        hparams.set_image_resize_algo(RESIZE_ALGO_BICUBIC, true); // HF processor replaces lanczos with bicubic
+                        hparams.image_round_half_even = true;
+                        hparams.image_resize_pad = PAD_NONE;
+                        hparams.ffn_op = FFN_GELU; // tanh gelu (bias_activation_fusion)
+                        log_ffn_op = "gelu";
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                        if (hparams.n_merge == 0) {
+                            throw std::runtime_error(mtmd_format("%s: spatial_merge_size must be > 0\n", __func__));
+                        }
+                        hparams.set_limit_image_tokens(4, 4096);
+                        get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
+                        get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
+                        hparams.set_default_max_tokens(46*46);
                     } break;
                 case PROJECTOR_TYPE_LFM2A:
                 case PROJECTOR_TYPE_D1OMNI_A:
                     {
                         // audio preprocessing params
-                        hparams.audio_chunk_len        = 1; // in seconds
+                        hparams.audio_chunk_len        = mtmd_graph_conformer::max_chunk_seconds;
                         hparams.audio_sample_rate      = 16000;
                         hparams.audio_n_fft            = 512;
                         hparams.audio_window_len       = 400;
                         hparams.audio_hop_len          = 160;
+                        // centered padding adds one frame
+                        hparams.warmup_audio_size      = hparams.audio_chunk_len * hparams.audio_sample_rate / hparams.audio_hop_len + 1;
                     } break;
                 case PROJECTOR_TYPE_LFM3A:
                     {
@@ -1399,6 +1478,7 @@ struct mtmd_model_loader {
                         hparams.audio_n_fft            = 400;
                         hparams.audio_window_len       = 400;
                         hparams.audio_hop_len          = 160;
+                        hparams.warmup_audio_size      = mtmd_graph_lfm3a::max_frames;
                     } break;
                 case PROJECTOR_TYPE_EXAONE4_5:
                     {
@@ -1409,7 +1489,7 @@ struct mtmd_model_loader {
                         get_u32(KEY_WIN_ATTN_PATTERN, hparams.n_wa_pattern, false);
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
-                        hparams.set_warmup_n_tokens(46 * 46);
+                        hparams.set_default_max_tokens(46 * 46);
                         if (hparams.rope_theta <= 0.0f) {
                             hparams.rope_theta = 10000.0f;
                         }
@@ -1534,6 +1614,11 @@ struct mtmd_model_loader {
                 }
                 if (hparams.image_max_pixels > 0) {
                     LOG_INF("%s: image_max_pixels:   %d%s\n", __func__, hparams.image_max_pixels, hparams.custom_image_max_tokens > 0 ? " (custom value)" : "");
+                }
+                if (hparams.model_image_max_tokens > 0) {
+                    LOG_WRN("%s: image max tokens is capped to %d by default, the model supports up to %d\n",
+                        __func__, model.image_max_tokens(), hparams.model_image_max_tokens);
+                    LOG_WRN("%s: use --image-max-tokens to raise it, this needs more memory\n", __func__);
                 }
                 if (hparams.preproc_max_tiles > 0) {
                     LOG_INF("%s: preproc_tiles:      %d - %d\n", __func__, hparams.preproc_min_tiles, hparams.preproc_max_tiles);
@@ -2910,6 +2995,7 @@ struct mtmd_model_loader {
                     model.gen_out_eos_w   = get_tensor(mtmd_format(TN_A_GEN_OUT_EOS, "weight"));
                     model.gen_out_eos_b   = get_tensor(mtmd_format(TN_A_GEN_OUT_EOS, "bias"));
                     model.gen_input_lin_w = get_tensor(mtmd_format(TN_A_GEN_INPUT_LINEAR, "weight"));
+                    model.gen_input_lin_b = get_tensor(mtmd_format(TN_A_GEN_INPUT_LINEAR, "bias"), false);
                     model.gen_emb_mean    = get_tensor(TN_A_GEN_EMB_MEAN);
                     model.gen_emb_std     = get_tensor(TN_A_GEN_EMB_STD);
 
@@ -3613,6 +3699,9 @@ struct mtmd_model_loader {
                     }
                     c.f0_classifier_w = get_tensor("a.gen.hift.f0_predictor.classifier.weight");
                     c.f0_classifier_b = get_tensor("a.gen.hift.f0_predictor.classifier.bias");
+                    if (!ggml_is_vector(c.f0_classifier_w) || !ggml_is_scalar(c.f0_classifier_b)) {
+                        throw std::runtime_error("Chatterbox pitch projection must have one output channel");
+                    }
 
                     // s3 tokenizer
                     c.s3tok_conv1_w = get_tensor("a.s3tok.encoder.conv1.weight");
@@ -3642,6 +3731,10 @@ struct mtmd_model_loader {
                     }
                     c.s3tok_down_w = get_tensor("a.s3tok.quantizer._codebook.project_down.weight");
                     c.s3tok_down_b = get_tensor("a.s3tok.quantizer._codebook.project_down.bias");
+                    if (c.s3tok_down_w->ne[1] != 8 || !ggml_is_matrix(c.s3tok_down_w) ||
+                        c.s3tok_down_b->ne[0] != 8 || !ggml_is_vector(c.s3tok_down_b)) {
+                        throw std::runtime_error("Chatterbox tokenizer projection must have eight output channels");
+                    }
 
                     // read on the host: embedding tables, source module
                     for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta.get()); t; t = ggml_get_next_tensor(ctx_meta.get(), t)) {
@@ -4003,8 +4096,21 @@ struct mtmd_model_loader {
                     model.image_newline     = get_tensor(TN_IMAGE_NEWLINE);
                     model.view_seperator    = get_tensor(TN_IMAGE_SEPERATOR, false);
                     // the position embedding is resampled on the host as F32
-                    if (!model.position_embeddings || model.position_embeddings->type != GGML_TYPE_F32) {
-                        throw std::runtime_error(mtmd_format("%s: HunyuanVL requires an F32 %s\n", __func__, mtmd_format(TN_POS_EMBD, prefix).c_str()));
+                    if (!model.position_embeddings || model.position_embeddings->type != GGML_TYPE_F32 || !ggml_is_matrix(model.position_embeddings) || model.position_embeddings->ne[0] != hparams.n_embd) {
+                        throw std::runtime_error(mtmd_format("%s: HunyuanVL requires a 2D F32 %s\n", __func__, mtmd_format(TN_POS_EMBD, prefix).c_str()));
+                    }
+                } break;
+            case PROJECTOR_TYPE_HY_V4_FLASH:
+                {
+                    model.mm_0_w            = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
+                    model.mm_0_b            = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "bias"));
+                    model.mm_1_w            = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "weight"));
+                    model.mm_1_b            = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "bias"));
+                    model.mm_pre_norm_w     = get_tensor(mtmd_format(TN_MM_PRE_NORM, "weight"));
+                    model.image_newline     = get_tensor(TN_IMAGE_NEWLINE);
+                    if (!model.position_embeddings || model.position_embeddings->type != GGML_TYPE_F32 || !ggml_is_matrix(model.position_embeddings) || model.position_embeddings->ne[0] != hparams.n_embd) {
+                        throw std::runtime_error(mtmd_format("%s: %s requires a 2D F32 %s\n", __func__,
+                                PROJECTOR_TYPE_NAMES[model.proj_type].c_str(), mtmd_format(TN_POS_EMBD, prefix).c_str()));
                     }
                 } break;
             case PROJECTOR_TYPE_JANUS_PRO:
@@ -4286,6 +4392,44 @@ struct mtmd_model_loader {
                     model.mm_model_mlp_1_w = get_tensor(mtmd_format(TN_MVLM_PROJ_MLP, 0, "weight"));
                     model.mm_model_mlp_2_w = get_tensor(mtmd_format(TN_MVLM_PROJ_MLP, 1, "weight"));
                     model.mm_model_mlp_3_w = get_tensor(mtmd_format(TN_MVLM_PROJ_MLP, 3, "weight"));
+                } break;
+            case PROJECTOR_TYPE_COHERE_ASR_V2:
+                {
+                    hparams.mel_filters = get_vector(TN_MEL_FILTERS);
+                    hparams.window      = get_vector(TN_WINDOW);
+
+                    for (int i : {0, 2, 3, 5, 6}) {
+                        model.pre_encode_conv_X_w[i] = get_tensor(mtmd_format(TN_CONV1D, i, "weight"));
+                        model.pre_encode_conv_X_b[i] = get_tensor(mtmd_format(TN_CONV1D, i, "bias"));
+                    }
+                    model.pre_encode_out_w = get_tensor(mtmd_format(TN_PRE_ENCODE_OUT, "weight"));
+                    model.pre_encode_out_b = get_tensor(mtmd_format(TN_PRE_ENCODE_OUT, "bias"));
+
+                    // attn, ffn1 and the final norm (post_ln) come from the generic loader
+                    for (int il = 0; il < hparams.n_layer; ++il) {
+                        auto & layer = model.layers[il];
+
+                        layer.conv_pw1_w  = get_tensor(mtmd_format(TN_CONV_PW1,  prefix, il, "weight"));
+                        layer.conv_pw1_b  = get_tensor(mtmd_format(TN_CONV_PW1,  prefix, il, "bias"));
+                        layer.conv_dw_w   = get_tensor(mtmd_format(TN_CONV_DW,   prefix, il, "weight"));
+                        layer.conv_dw_b   = get_tensor(mtmd_format(TN_CONV_DW,   prefix, il, "bias"));
+                        layer.conv_norm_w = get_tensor(mtmd_format(TN_CONV_NORM, prefix, il, "weight"));
+                        layer.conv_norm_b = get_tensor(mtmd_format(TN_CONV_NORM, prefix, il, "bias"));
+                        layer.conv_pw2_w  = get_tensor(mtmd_format(TN_CONV_PW2,  prefix, il, "weight"));
+                        layer.conv_pw2_b  = get_tensor(mtmd_format(TN_CONV_PW2,  prefix, il, "bias"));
+                        layer.norm_conv_w = get_tensor(mtmd_format(TN_NORM_CONV, prefix, il, "weight"));
+
+                        layer.ff_norm_w   = get_tensor(mtmd_format(TN_FFN_NORM,   prefix, il, "weight"));
+                        layer.ff_norm_1_w = get_tensor(mtmd_format(TN_FFN_NORM_1, prefix, il, "weight"));
+                        layer.ff_up_1_w   = get_tensor(mtmd_format(TN_FFN_UP_1,   prefix, il, "weight"));
+                        layer.ff_up_1_b   = get_tensor(mtmd_format(TN_FFN_UP_1,   prefix, il, "bias"));
+                        layer.ff_gate_1_w = get_tensor(mtmd_format(TN_FFN_GATE_1, prefix, il, "weight"));
+                        layer.ff_gate_1_b = get_tensor(mtmd_format(TN_FFN_GATE_1, prefix, il, "bias"));
+                        layer.ff_down_1_w = get_tensor(mtmd_format(TN_FFN_DOWN_1, prefix, il, "weight"));
+                        layer.ff_down_1_b = get_tensor(mtmd_format(TN_FFN_DOWN_1, prefix, il, "bias"));
+                    }
+
+                    model.mm_fc_w = get_tensor(mtmd_format(TN_MM_AUDIO_FC, "weight"));
                 } break;
             case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
                 {
@@ -4808,6 +4952,8 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_LFM3VL:
             return (img->nx() / params.patch_size) / 2;
+        case PROJECTOR_TYPE_HY_V4_FLASH:
+            return (img->nx() / params.patch_size) / params.n_merge + 1; // +1 for newline
         case PROJECTOR_TYPE_STEP3VL:
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
@@ -4843,6 +4989,8 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_LFM3VL:
             return (img->ny() / params.patch_size) / 2;
+        case PROJECTOR_TYPE_HY_V4_FLASH:
+            return (img->ny() / params.patch_size) / params.n_merge;
         case PROJECTOR_TYPE_STEP3VL:
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
@@ -4853,6 +5001,16 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
             break;
     }
     return 1;
+}
+
+int64_t mtmd_graph_qwen3a::qwen3a_tokens_for_frames(int64_t n_frames) {
+    const int64_t chunk_size       = 100; // n_window * 2
+    const int64_t tokens_per_chunk = 13;  // 100 -> 50 -> 25 -> 13 after 3x stride-2 conv2d
+    const int64_t n_full = n_frames / chunk_size;
+    const int64_t n_tail = n_frames % chunk_size;
+    // ceil(ceil(ceil(n_tail / 2) / 2) / 2), one halving per conv layer
+    const int64_t n_tail_tokens = n_tail == 0 ? 0 : (((n_tail + 1) / 2 + 1) / 2 + 1) / 2;
+    return n_full * tokens_per_chunk + n_tail_tokens;
 }
 
 int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
@@ -5026,7 +5184,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MUSE_SPARK_AUDIO:
             {
                 const int64_t fold = hparams.audio_samples_per_token();
-                n_patches = (int) ((img->nx() + fold - 1) / fold);
+                n_patches = (int) ((img->nx() - img->audio_n_ctx + fold - 1) / fold);
             } break;
         case PROJECTOR_TYPE_VIBEVOICE_ASR:
             {
@@ -5038,7 +5196,8 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MERALION:
         case PROJECTOR_TYPE_MUSIC_FLAMINGO:
             {
-                n_patches = img->nx();
+                // whisper downscales input token by half after conv1d, then the frames are stacked
+                n_patches = (img->nx() + 1) / 2;
 
                 const int proj_stack_factor = hparams.proj_stack_factor;
                 if (audio_has_stack_frames()) {
@@ -5046,9 +5205,6 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
                     const int n_len = MTMD_ALIGN(n_patches, proj_stack_factor);
                     n_patches = n_len / proj_stack_factor;
                 }
-
-                // whisper downscales input token by half after conv1d
-                n_patches /= 2;
 
                 if (audio_has_avgpool()) {
                     // divide by 2 because of nn.AvgPool1d(2, stride=2)
@@ -5064,10 +5220,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
             } break;
         case PROJECTOR_TYPE_QWEN3A:
             {
-                // chunk_size=100 frames --> 3x stride-2 conv2d --> 13 tokens per chunk
-                const int chunk_size       = 100;
-                const int tokens_per_chunk = 13;
-                n_patches = (img->nx() / chunk_size) * tokens_per_chunk;
+                n_patches = (int) mtmd_graph_qwen3a::qwen3a_tokens_for_frames(img->nx());
             } break;
         case PROJECTOR_TYPE_GLMA:
             {
@@ -5109,6 +5262,13 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
                 int oh = (img->ny() / patch_size) / merge;
                 n_patches = (ow + 1) * oh + 2;
             } break;
+        case PROJECTOR_TYPE_HY_V4_FLASH:
+            {
+                int merge = hparams.n_merge;
+                int ow = (img->nx() / patch_size) / merge;
+                int oh = (img->ny() / patch_size) / merge;
+                n_patches = (ow + 1) * oh;
+            } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
         {
             // 1024 global view -> 256 query tokens + 1 view separator = 257;
@@ -5136,6 +5296,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
             } break;
         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
         case PROJECTOR_TYPE_PARAKEET:
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
             {
                 n_patches = (img->nx() + (params.subsampling_factor - 1)) / params.subsampling_factor;
             } break;
@@ -5338,6 +5499,7 @@ int mtmd_model::n_mmproj_embd() const {
             return mm_model_proj->ne[1];
         case PROJECTOR_TYPE_QWEN2A:
         case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
             return mm_fc_w->ne[1];
         case PROJECTOR_TYPE_QWEN3A:
         case PROJECTOR_TYPE_HIGGS_AUDIO:
@@ -5356,6 +5518,8 @@ int mtmd_model::n_mmproj_embd() const {
             return mm_2_w->ne[1];
         case PROJECTOR_TYPE_HUNYUANVL:
             return mm_model_proj->ne[1];
+        case PROJECTOR_TYPE_HY_V4_FLASH:
+            return mm_1_w->ne[3];
         case PROJECTOR_TYPE_COGVLM:
             return mm_4h_to_h_w->ne[1];
         case PROJECTOR_TYPE_DEEPSEEKOCR:

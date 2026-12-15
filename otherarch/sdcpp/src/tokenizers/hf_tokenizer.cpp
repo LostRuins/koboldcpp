@@ -15,6 +15,7 @@
 #include "core/regex.h"
 #include "core/util.h"
 #include "json.hpp"
+#include "kcpp_sd_extensions.h"
 #include "utf8proc.h"
 
 using TokenizerJSON = nlohmann::json;
@@ -497,9 +498,8 @@ struct HFTokenizer::Impl {
 HFTokenizer::HFTokenizer(const std::string& source)
     : impl_(new Impl) {
     TokenizerJSON config;
-    const auto first = source.find_first_not_of(" \t\r\n");
-    if (first != std::string::npos && source[first] == '{') {
-        config = TokenizerJSON::parse(source);
+    if (const auto payload = kcpp_sd::in_memory_file_get(source)) {
+        config = TokenizerJSON::parse(*payload);
     } else {
         std::ifstream stream(std::filesystem::u8path(source), std::ios::binary);
         tokenizer_require(stream.good(), "cannot open " + source);

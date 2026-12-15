@@ -182,6 +182,7 @@ static std::vector<float> logits;
 static std::vector<int> smartcontext;
 static float adaptive_p_weighted_sum = 0; //adaptive p sampling state vars
 static float adaptive_p_total_weight = 0;
+static float mirostat_mu = 0; //mirostat sampling state, reset to 2*tau at the start of each generation
 static std::vector<std::string> stop_sequence;
 static std::vector<int> special_stop_sequence; //for stop sequences that don't have a string representation
 static std::vector<std::string> banned_tokens;
@@ -230,7 +231,7 @@ static lookahead_state lookahead_st;
 static int savestate_limit = 0;
 static std::vector<savestate_data> savestates;
 static const int smartcache_rnn_lifeboat_min_prompt_tokens = 2048;
-static const int smartcache_rnn_lifeboat_percent = 65;
+static const int smartcache_rnn_lifeboat_percent = 70;
 static const int smartcache_rnn_lifeboat_extra_slot_min_user_slots = 4;
 
 extern bool kcpp_permit_any_repack;
@@ -593,7 +594,7 @@ static bool has_tensor_split(const float* ratios, int num_ratios, ggml_backend_t
 }
 
 static size_t estimate_draft_autofit_tax_mb(
-    const std::string & main_model_filename,
+    const std::vector<std::string> & main_model_paths,
     const std::string & spec_model_filename,
     const llama_model_params & base_model_params,
     const llama_context_params & base_ctx_params,
@@ -636,9 +637,8 @@ static size_t estimate_draft_autofit_tax_mb(
         draft_model_params.tensor_split = draft_gpusplit;
     }
 
-    const std::vector<std::string> estimate_model_paths = {
-        has_draft_model ? spec_model_filename : main_model_filename
-    };
+    const std::vector<std::string> estimate_model_paths = has_draft_model
+        ? std::vector<std::string>{spec_model_filename} : main_model_paths;
     bool measure_model_bytes = true;
     common_speculative_type draft_spec_type_estimate = !has_draft_model && use_mtp ? COMMON_SPECULATIVE_TYPE_DRAFT_MTP : COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
 
@@ -693,7 +693,7 @@ static size_t estimate_draft_autofit_tax_mb(
         ctx_other_model_params.no_alloc = true;
         ctx_other_model_params.load_mode = LLAMA_LOAD_MODE_NONE;
 
-        ctx_other_model = llama_model_load_from_file(main_model_filename.c_str(), ctx_other_model_params);
+        ctx_other_model = common_model_load(main_model_paths, ctx_other_model_params);
         if(ctx_other_model != nullptr)
         {
             ctx_other = llama_init_from_model(ctx_other_model, base_ctx_params);
@@ -1259,17 +1259,18 @@ static speculative_draft_result speculative_decoding_eval_chunk(llama_context * 
     dp.result = &drafted_ids;
 
     common_speculative_draft(draft_spec);
+
+    llama_tokens real_embd;
+    real_embd.reserve(drafted_ids.size() + 1);
+    real_embd.push_back(embd[0]);
     if(drafted_ids.empty())
     {
-        kcpp_flush_log_output();
-        printf("\nERROR: Draft model produced no draft tokens!\n");
-        fflush(stdout);
+        // Decode the anchor and update the draft state when the draft declines this round.
+        kcpp_embd_batch batch = kcpp_embd_batch(real_embd, n_past, use_mrope, draft_is_mtp);
+        results.draft_success = kcpp_decode_main_and_spec(main_ctx, batch.batch) == 0;
         return results;
     }
 
-    std::vector<llama_token> real_embd;
-    real_embd.reserve(drafted_ids.size() + 1);
-    real_embd.push_back(embd[0]);
     for(size_t i = 0; i < drafted_ids.size(); ++i)
     {
         real_embd.push_back(drafted_ids[i]);
@@ -2085,9 +2086,10 @@ void sample_tail_free(llama_token_data_array * cur_p, float z, size_t min_keep) 
     for (size_t i = 0; i < second_derivatives.size(); ++i) {
         cum_sum += second_derivatives[i];
 
-        // Check if the running sum is greater than z or if we have kept at least min_keep tokens
-        if (cum_sum > z && i >= min_keep) {
-            last_idx = i;
+        // second_derivatives[i] belongs to token i + 1, so the token at the cutoff is kept (matches the
+        // reference implementation, which centres the distribution around the cutoff)
+        if (cum_sum > z && i + 1 >= min_keep) {
+            last_idx = i + 1;
             break;
         }
     }
@@ -2629,7 +2631,6 @@ const std::vector<int> & think_start_seq, const std::vector<int> & think_end_seq
 
     if (mirostat == 1 || mirostat == 2)
     {
-        static float mirostat_mu = 2.0f * mirostat_tau;
         const int mirostat_m = 100;
         sample_rep_pen(n_ctx, rep_pen_range, rep_pen, rep_pen_slope, presence_penalty, &candidates_p);
         sample_temperature(&candidates_p, temp, smoothing_factor, smoothing_curve);
@@ -2732,12 +2733,81 @@ static void load_grammar(const std::string & gammarstr)
     }
 }
 
+static bool kcpp_speculative_media_enabled()
+{
+    return draft_spec && draft_ctx &&
+        (draft_spec_type_active == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+         draft_spec_type_active == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+         draft_spec_type_active == COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+}
+
+static int32_t kcpp_process_media_speculative(const mtmd_helper_embd_batch * media, void * user_data)
+{
+    auto * ctx = static_cast<llama_context *>(user_data);
+    common_batch batch(ctx);
+    for(int32_t i = 0; i < media->n_tokens; ++i)
+    {
+        llama_pos pos[4] = { 0, 0, 0, 0 };
+        for(int32_t j = 0; j < media->n_pos; ++j)
+        {
+            pos[j] = media->pos[j * media->n_tokens + i];
+        }
+        batch.add_embd({ media->embd + (size_t) i * media->n_embd, 1, (size_t) media->n_embd },
+                       pos, media->seq_id, false);
+    }
+    // Consume target features before the next target decode overwrites them.
+    return common_speculative_process(draft_spec, batch) ? 0 : 1;
+}
+
 static bool kcpp_eval_media(llama_context * ctx_llama, const media_chunk & mediachunk, int n_batch, int * n_past) {
     if (mtmd_ctx && mediachunk.mtmd_chunk) {
         llama_pos new_n_past = *n_past;
-        int32_t   result     = mtmd_helper_eval_chunk_single(mtmd_ctx, ctx_llama,
-                                                             static_cast<const mtmd_input_chunk *>(mediachunk.mtmd_chunk),
-                                                             *n_past, 0, n_batch, false, &new_n_past);
+        const auto * chunk = static_cast<const mtmd_input_chunk *>(mediachunk.mtmd_chunk);
+        int32_t result;
+        if(kcpp_speculative_media_enabled() && mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT)
+        {
+            // MTMD also emits text chunks containing image boundary tokens.
+            // Synchronize each batch before its target features are overwritten.
+            size_t n_tokens = 0;
+            const llama_token * tokens = mtmd_input_chunk_get_tokens_text(chunk, &n_tokens);
+            result = 0;
+            const size_t batch_cap = (size_t) std::max(1, n_batch);
+            for(size_t offset = 0; offset < n_tokens; offset += batch_cap)
+            {
+                const size_t count = std::min(batch_cap, n_tokens - offset);
+                common_batch batch(ctx_llama);
+                for(size_t i = 0; i < count; ++i)
+                {
+                    batch.add(tokens[offset + i], new_n_past + (llama_pos) i, 0, false);
+                }
+                result = llama_process(ctx_llama, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                if(result != 0)
+                {
+                    break;
+                }
+                if(!common_speculative_process(draft_spec, batch))
+                {
+                    result = 1;
+                    break;
+                }
+                new_n_past += (llama_pos) count;
+            }
+        }
+        else if(kcpp_speculative_media_enabled())
+        {
+            result = mtmd_encode_chunk(mtmd_ctx, chunk);
+            if(result == 0)
+            {
+                result = mtmd_helper_decode_image_chunk(mtmd_ctx, ctx_llama, chunk,
+                    mtmd_get_output_embd(mtmd_ctx), *n_past, 0, n_batch, &new_n_past,
+                    kcpp_process_media_speculative, ctx_llama);
+            }
+        }
+        else
+        {
+            result = mtmd_helper_eval_chunk_single(mtmd_ctx, ctx_llama, chunk,
+                *n_past, 0, n_batch, false, &new_n_past);
+        }
         if (result != 0) {
             fprintf(stderr, "\n%s : failed to eval mtmd media chunk, status %d\n", __func__, result);
             return false;
@@ -3511,6 +3581,21 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
     }
     else if(file_format==FileFormat::GGUF_GENERIC)
     {
+        common_params_model model_files;
+        model_files.path = kcpp_data->model_filename;
+        if(inputs.model_shards && inputs.model_shards[0])
+        {
+            try
+            {
+                model_files.shards = common_json::parse(inputs.model_shards).get<std::vector<std::string>>();
+            }
+            catch(const std::exception & e)
+            {
+                printf("Invalid GGUF shard paths: %s\n", e.what());
+                return ModelLoadResult::FAIL;
+            }
+        }
+        const auto model_paths = model_files.get_paths();
         llama_backend_init();
         int num_backends = ggml_backend_reg_count();
         printf("Number of Backends: %d\n",num_backends);
@@ -3814,7 +3899,7 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
                 try
                 {
                     size_t drafttax = estimate_draft_autofit_tax_mb(
-                        kcpp_data->model_filename,
+                        model_paths,
                         draftmodel_filename,
                         model_params,
                         llama_ctx_params,
@@ -3853,7 +3938,7 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
                 common_log_set_verbosity_thold(GGML_LOG_LEVEL_NONE);
             }
             fit_params_target[0] = taxmb*1024*1024;
-            bool success = (common_fit_params({kcpp_data->model_filename}, &model_params, &llama_ctx_params,
+            bool success = (common_fit_params(model_paths, &model_params, &llama_ctx_params,
             tensor_split_temp.data(), fit_tensor_overrides.data(), fit_params_target.data(), kcpp_data->n_ctx, nullptr,
             dospam?GGML_LOG_LEVEL_DEBUG:GGML_LOG_LEVEL_NONE, mmproj_reserves)==COMMON_PARAMS_FIT_STATUS_SUCCESS);
             if(!dospam)
@@ -3874,7 +3959,7 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
             }
         }
 
-        llama_model * llamamodel = llama_model_load_from_file(kcpp_data->model_filename.c_str(), model_params);
+        llama_model * llamamodel = common_model_load(model_paths, model_params);
         if (llamamodel == nullptr)
         {
             fprintf(stderr, "%s: error: failed to load model '%s'\n", __func__, kcpp_data->model_filename.c_str());
@@ -3909,12 +3994,12 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
         rnn_lifeboat_slot_idx = -1;
         rnn_lifeboat_hard_reserved = false;
 
-        //if RNN model AND shifting and fastforward is on, enable smartcache
-        if((llama_model_is_recurrent(llamamodel) || llama_model_is_hybrid(llamamodel)) && kcpp_data->use_fastforward && kcpp_data->use_contextshift)
+        // Honor the requested shifting flag for automatic checkpoints even when SWA disables runtime shifting.
+        if((llama_model_is_recurrent(llamamodel) || llama_model_is_hybrid(llamamodel)) && kcpp_data->use_fastforward && inputs.use_contextshift)
         {
             if(savestate_limit>0)
             {
-                printf("RNN or Hybrid model with FF and shifting flags enabled - SmartCache will be enabled with extra slots. Disable CtxShift if you do not want this.\n",savestate_limit);
+                printf("RNN or Hybrid model with Fast Forwarding and Context Shifting requested. SmartCache will be enabled with extra slots. Disable CtxShift to opt out of automatic SmartCache.\n");
                 kcpp_data->smartcache = true;
                 savestate_limit += 1;
                 rnn_reusable_slot_idx = savestate_limit - 1;
@@ -6487,6 +6572,16 @@ std::string gpttype_get_chat_template()
     return std::string(model_template.data(), model_template.size() - 1);
 }
 
+std::string gpttype_get_eos_token_text()
+{
+    if(file_format != FileFormat::GGUF_GENERIC || !llama_ctx_v4)
+    {
+        return "";
+    }
+    const auto * vocab = llama_model_get_vocab(llama_get_model(llama_ctx_v4));
+    return FileFormatTokenizeID(llama_vocab_eos(vocab), file_format, true);
+}
+
 std::string gpttype_parse_chat_tool_calls(const std::string & generated_text,
                                           const std::string & tools_json,
                                           const std::string & chat_template,
@@ -6514,7 +6609,7 @@ std::string gpttype_parse_chat_tool_calls(const std::string & generated_text,
             return "";
         }
 
-        auto tmpls = common_chat_templates_init(nullptr, tmpl_src);
+        auto tmpls = common_chat_templates_init(nullptr, tmpl_src, "", gpttype_get_eos_token_text());
 
         common_chat_msg msg;
         msg.role = "user";
@@ -6524,7 +6619,7 @@ std::string gpttype_parse_chat_tool_calls(const std::string & generated_text,
         inputs.use_jinja = true;
         inputs.messages = { msg };
         inputs.tools = common_chat_tools_parse_oaicompat(tools);
-        inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(tool_choice.empty() ? "auto" : tool_choice);
+        inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(common_json(tool_choice.empty() ? "auto" : tool_choice), inputs.tools);
         inputs.parallel_tool_calls = parallel_tool_calls;
         inputs.add_generation_prompt = true;
         // Consume reasoning (including a <think> in the generation prompt) before tools.
@@ -7421,7 +7516,7 @@ static bool smartcache_prefix_compatible(const std::vector<gpt_vocab::id> & a, c
     return true;
 }
 
-static int get_nearby_compatible_smartcache_slot()
+static int get_nearby_compatible_smartcache_slot(bool earlier_only = false)
 {
     int best_slot = -1;
     size_t best_size = (size_t)-1;
@@ -7438,6 +7533,10 @@ static int get_nearby_compatible_smartcache_slot()
             continue;
         }
         const size_t slot_size = slot_tokens.size();
+        if(earlier_only && slot_size > currctxsize)
+        {
+            continue;
+        }
         const size_t distance = slot_size > currctxsize ? slot_size - currctxsize : currctxsize - slot_size;
         if(distance > smartcache_snapshot_min_spacing)
         {
@@ -7497,7 +7596,7 @@ int smartcache_quick_snapshot(int specific_slot = -1)
     }
 }
 
-static bool smartcache_switch_slot(int slot)
+static bool smartcache_switch_slot(int slot, bool is_recurrent = false)
 {
     if(!smartcache_slot_usable(slot))
     {
@@ -7505,7 +7604,12 @@ static bool smartcache_switch_slot(int slot)
     }
     if(current_context_tokens.size() > 32)
     {
-        const int identical_slot = get_identical_existing_slot();
+        int identical_slot = get_identical_existing_slot();
+        if(identical_slot < 0 && is_recurrent)
+        {
+            // A nearby earlier prefix already preserves this branch for replay.
+            identical_slot = get_nearby_compatible_smartcache_slot(true);
+        }
         if(identical_slot >= 0)
         {
             touch_slot(identical_slot);
@@ -7773,6 +7877,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
     kcpp_data->adaptive_decay = inputs.adaptive_decay;
     kcpp_data->reasoning_budget = inputs.reasoning_budget;
 
+    mirostat_mu = 2.0f * kcpp_data->mirostat_tau;
     adaptive_p_weighted_sum = 0;
     adaptive_p_total_weight = 0;
     if(kcpp_data->adaptive_target > 0.0f && kcpp_data->adaptive_decay<1.0f)
@@ -8065,6 +8170,10 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                 int bestslot = -1;
                 int bestlen = 0;
                 int identical_slot = get_identical_existing_slot(); //see if the slot already exists
+                if(identical_slot < 0)
+                {
+                    identical_slot = get_nearby_compatible_smartcache_slot(true);
+                }
                 // printf("\n\nEMBD_INPUT: %d\n",embd_inp.size());
                 // for(int x=0;x<embd_inp.size();++x)
                 // {
@@ -8095,7 +8204,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                 }
                 if(bestslot!=-1) //found a good slot to load
                 {
-                    if(smartcache_switch_slot(bestslot) && !is_quiet)
+                    if(smartcache_switch_slot(bestslot, true) && !is_quiet)
                     {
                         printf("\n[SmartCache RNN Match of %d tokens restored from slot %d]\n",bestlen,bestslot);
                     }
@@ -8116,7 +8225,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         {
                             if(!is_quiet)
                             {
-                                printf("\n[SmartCache RNN No Match, Already saved in slot %d]\n",identical_slot);
+                                printf("\n[SmartCache RNN No Match, Context covered by slot %d]\n",identical_slot);
                             }
                             touch_slot(identical_slot);
                         }
@@ -8497,7 +8606,10 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                     }
                     guidance_n_past += 1;
                 }
-                if(embd.size()!=1 || draft_ctx==nullptr || draft_spec==nullptr || remaining_tokens<=1 || grammar!=nullptr || startedsampling==false) //for large batch, or if no draft model, PP/TG as usual
+                // An exact cache hit skips prefill, so DSpark needs a fresh anchor from a normal decode.
+                const bool dspark_needs_anchor = draft_spec_type_active == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && !firstdecodedone;
+                if(embd.size()!=1 || draft_ctx==nullptr || draft_spec==nullptr || remaining_tokens<=1 ||
+                    grammar!=nullptr || !startedsampling || dspark_needs_anchor)
                 {
                     draft_used = false;
                     kcpp_embd_batch batch = kcpp_embd_batch(embd, n_past, use_mrope, draft_is_mtp);
@@ -8572,9 +8684,9 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                     }
 
                 } else { //individual tokens AND speculative is used (generation)
-                    draft_used = true;
                     draft_results = speculative_decoding_eval_chunk(llama_ctx_v4, embd, n_past);
                     evalres = draft_results.draft_success;
+                    draft_used = evalres && draft_results.drafted_amount > 0;
                     if(debugmode==1 && !is_quiet)
                     {
                         if(!evalres)
@@ -9203,15 +9315,23 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         }
                         if(curr_media_index < (int) media_objects.size())
                         {
-                            //note: no handling for draft_ctx as we don't support vision for it
+                            // Synchronize media text with supported speculative backends.
                             if(include_media_header && introsize>0)
                             {
                                 //added at the start of everything
                                 kcpp_embd_batch batch = kcpp_embd_batch(media_intro, n_past, use_mrope, false);
-                                auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                                auto evr = kcpp_speculative_media_enabled() ? kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch) : llama_decode(llama_ctx_v4, batch.batch);
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media intro: %d\n",evr);
+                                    media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                    output.text = nullptr;
+                                    output.status = 0;
+                                    output.prompt_tokens = output.completion_tokens = 0;
+                                    last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                    output.stopreason = last_stop_reason;
+                                    generation_finished = true;
+                                    return output;
                                 }
                                 else
                                 {
@@ -9225,10 +9345,18 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                             if (start_size > 0) {
                                 //add a separator between each image
                                 kcpp_embd_batch batch = kcpp_embd_batch(media_objects[curr_media_index].chunk_start_seq, n_past, use_mrope, false);
-                                auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                                auto evr = kcpp_speculative_media_enabled() ? kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch) : llama_decode(llama_ctx_v4, batch.batch);
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media separator: %d\n",evr);
+                                    media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                    output.text = nullptr;
+                                    output.status = 0;
+                                    output.prompt_tokens = output.completion_tokens = 0;
+                                    last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                    output.stopreason = last_stop_reason;
+                                    generation_finished = true;
+                                    return output;
                                 }
                                 else
                                 {
@@ -9265,10 +9393,18 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                             if (end_size > 0) {
                                 //add a separator between each image
                                 kcpp_embd_batch batch = kcpp_embd_batch(media_objects[curr_media_index].chunk_end_seq, n_past, use_mrope, false);
-                                auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                                auto evr = kcpp_speculative_media_enabled() ? kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch) : llama_decode(llama_ctx_v4, batch.batch);
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media separator: %d\n",evr);
+                                    media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                    output.text = nullptr;
+                                    output.status = 0;
+                                    output.prompt_tokens = output.completion_tokens = 0;
+                                    last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                    output.stopreason = last_stop_reason;
+                                    generation_finished = true;
+                                    return output;
                                 }
                                 else
                                 {
@@ -9282,10 +9418,18 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         {
                             //added after all media but before prompt
                             kcpp_embd_batch batch = kcpp_embd_batch(media_outro, n_past, use_mrope, false);
-                            auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                            auto evr = kcpp_speculative_media_enabled() ? kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch) : llama_decode(llama_ctx_v4, batch.batch);
                             if(evr!=0)
                             {
                                 printf("\nError when appending media outro: %d\n",evr);
+                                media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                output.text = nullptr;
+                                output.status = 0;
+                                output.prompt_tokens = output.completion_tokens = 0;
+                                last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                output.stopreason = last_stop_reason;
+                                generation_finished = true;
+                                return output;
                             }
                             else
                             {

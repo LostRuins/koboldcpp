@@ -167,6 +167,7 @@ hipblas.dll
 koboldcpp_hipblas.so
 koboldcpp_hipblas.dll
 .tokenizer_configs
+/otherarch/sdcpp/src/api/api_templates.h
 
 bin/
 !kcpp_src/bin/

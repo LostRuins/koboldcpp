@@ -136,7 +136,7 @@ OBJS_SIMPLE += ggml-alloc.o ggml-cpu-traits.o ggml-quants_noavx2.o ggml-cpu-quan
 OBJS_SIMPLER += ggml-alloc.o ggml-cpu-traits.o ggml-quants_noavx1.o ggml-cpu-quants.o kcpp-quantmapper_noavx1.o kcpp-repackmapper_noavx1.o unicode.o unicode-common.o unicode-data.o ggml-threading.o ggml-cpu-cpp.o gguf.o sgemm_noavx1.o common.o common-json.o speculative.o llama-impl.o sampling.o budget.o kcpputils.o kcppllmutils.o mtmdaudio.o ggml-rpc.o transport.o hash.o
 OBJS_FAILSAFE += ggml-alloc.o ggml-cpu-traits.o ggml-quants_failsafe.o ggml-cpu-quants.o kcpp-quantmapper_failsafe.o kcpp-repackmapper_failsafe.o unicode.o unicode-common.o unicode-data.o ggml-threading.o ggml-cpu-cpp.o gguf.o sgemm_failsafe.o common.o common-json.o speculative.o llama-impl.o sampling.o budget.o kcpputils.o kcppllmutils.o mtmdaudio.o ggml-rpc.o transport.o hash.o
 
-MTMD_CORE_OBJS = mtmd-model.o mtmd-subcontext.o mtmd-graph.o
+MTMD_CORE_OBJS = mtmd-model.o mtmd-subcontext.o mtmd-graph.o wuffs-image.o
 
 # OS specific
 ifeq ($(UNAME_S),Linux)
@@ -336,7 +336,21 @@ AMDGPU_ARCH ?= $(or $(firstword $(if $(ROCM_CLANG_DIR),$(wildcard $(ROCM_CLANG_D
 ifeq ($(origin GPU_TARGETS),undefined)
 ROCM_DETECTED_TARGETS := $(if $(AMDGPU_ARCH),$(shell $(AMDGPU_ARCH)))
 ifdef LLAMA_PORTABLE
-GPU_TARGETS := $(sort gfx803 gfx900 gfx906 gfx908 gfx90a gfx942 gfx1010 gfx1030 gfx1031 gfx1032 gfx1100 gfx1101 gfx1102 gfx1200 gfx1201 $(ROCM_DETECTED_TARGETS))
+ROCM_RDNA1_TARGETS := gfx1010
+ROCM_RDNA2_TARGETS := gfx1030 gfx1031 gfx1032
+ROCM_RDNA4_TARGETS := gfx1200 gfx1201
+ifeq ($(LLAMA_HIP_GENERIC_TARGETS),1)
+ROCM_DETECTED_TARGETS := $(filter-out $(ROCM_RDNA1_TARGETS) $(ROCM_RDNA2_TARGETS) $(ROCM_RDNA4_TARGETS),$(ROCM_DETECTED_TARGETS))
+ROCM_RDNA1_TARGETS := gfx10-1-generic
+ROCM_RDNA2_TARGETS := gfx10-3-generic
+ROCM_RDNA4_TARGETS := gfx12-generic
+endif
+# RDNA 3 and 3.5 share a generic target but require different MMQ and MMVQ
+# launch configurations. Keep their device code specialized, as with CDNA.
+# Preserve the original portable coverage, plus gfx1151 for Radeon 8060S.
+GPU_TARGETS := $(sort gfx803 gfx900 gfx906 gfx908 gfx90a gfx942 \
+                    gfx1100 gfx1101 gfx1102 gfx1151 \
+                    $(ROCM_RDNA1_TARGETS) $(ROCM_RDNA2_TARGETS) $(ROCM_RDNA4_TARGETS) $(ROCM_DETECTED_TARGETS))
 else
 GPU_TARGETS := $(sort $(ROCM_DETECTED_TARGETS))
 endif
@@ -360,6 +374,12 @@ HIP_OBJS      += $(patsubst %.cu,%.o,$(filter-out ggml/src/ggml-cuda/ggml-cuda.c
 HIP_OBJS      += $(OBJS_CUDA_TEMP_INST)
 
 HIPFLAGS2    += $(addprefix --offload-arch=,$(GPU_TARGETS))
+ifneq ($(filter %-generic,$(GPU_TARGETS)),)
+HIPFLAGS2    += -mcode-object-version=6
+endif
+ifeq ($(LLAMA_HIP_OFFLOAD_COMPRESS),1)
+HIPFLAGS2    += --offload-compress
+endif
 
 # Order-only prerequisites run once per invocation without forcing recompiles.
 # Keep these checks out of parse-time conditionals so make clean still works.
@@ -571,7 +591,7 @@ ggml_v4_vulkan.o: ggml/src/ggml.c ggml/include/ggml.h
 ggml_v4_vulkan_noavx2.o: ggml/src/ggml.c ggml/include/ggml.h
 	$(CC)  $(CFLAGS) $(SIMPLECFLAGS) $(VULKAN_FLAGS) -c $< -o $@
 ggml_v4_vulkan_failsafe.o: ggml/src/ggml.c ggml/include/ggml.h
-	$(CC)  $(CFLAGS) $(SIMPLERCFLAGS) $(VULKAN_FLAGS) -c $< -o $@
+	$(CC)  $(CFLAGS) $(NONECFLAGS) $(VULKAN_FLAGS) -c $< -o $@
 
 # addon cpu files
 ggml-cpu.o: ggml/src/ggml-cpu/ggml-cpu.c ggml/include/ggml-cpu.h
@@ -650,7 +670,9 @@ ggml-alloc.o: ggml/src/ggml-alloc.c ggml/include/ggml.h ggml/include/ggml-alloc.
 	$(CC)  $(CFLAGS) -c $< -o $@
 mtmd.o: tools/mtmd/mtmd.cpp tools/mtmd/mtmd.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-mtmd-helper.o: tools/mtmd/mtmd-helper.cpp tools/mtmd/mtmd-helper.h
+wuffs-image.o: vendor/wuffs/wuffs-image.c vendor/wuffs/wuffs-image.h
+	$(CC) $(CFLAGS) -c $< -o $@
+mtmd-helper.o: tools/mtmd/mtmd-helper.cpp tools/mtmd/mtmd-helper.h vendor/wuffs/wuffs-image.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 mtmd-helper-gen.o: tools/mtmd/mtmd-helper-gen.cpp tools/mtmd/mtmd-helper-common.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -819,13 +841,23 @@ OBJS_SDMAIN := $(patsubst %.cpp,%.o,$(filter %.cpp,$(SOURCES_SDMAIN)))
 
 # Compiler-generated exact per-object dependencies. Objects without a .d file
 # fall back to the coarse all-headers rules until their next compilation.
-SDCPP_DEPS := $(OBJS_SDCOMMON:.o=.d) $(OBJS_SDMAIN:.o=.d) otherarch/sdcpp/sdtype_adapter.d
+SDCPP_DEPS := $(OBJS_SDCOMMON:.o=.d) $(OBJS_SDMAIN:.o=.d) otherarch/sdcpp/sdtype_adapter.d otherarch/sdcpp/kcpp_media.d
 -include $(SDCPP_DEPS)
 
 # coarse fallback: only objects without a .d file depend on all sdcpp headers
 # (.c objects never had header dependencies)
 $(patsubst %.d,%.o,$(filter-out $(wildcard $(SDCPP_COMMON_CPP_OBJS:.o=.d)),$(SDCPP_COMMON_CPP_OBJS:.o=.d))): $(HEADERS_SDCOMMON)
 $(patsubst %.d,%.o,$(filter-out $(wildcard $(OBJS_SDMAIN:.o=.d)),$(OBJS_SDMAIN:.o=.d))): $(HEADERS_SDMAIN)
+
+# api_templates.h is generated from the .dgl templates (upstream generates it
+# with CMake, which the KoboldCpp build does not use). In steady state the .d
+# files track it; generation_template.o needs it explicitly so the header
+# exists on a clean build (no .d files yet).
+SDCPP_API_TEMPLATES := $(sort $(wildcard otherarch/sdcpp/src/api/templates/*.dgl))
+otherarch/sdcpp/src/api/api_templates.h: $(SDCPP_API_TEMPLATES) otherarch/sdcpp/api_templates_gen.sh
+	sh otherarch/sdcpp/api_templates_gen.sh $@ $(SDCPP_API_TEMPLATES)
+
+otherarch/sdcpp/src/api/generation_template.o: otherarch/sdcpp/src/api/api_templates.h
 
 otherarch/sdcpp/src/%.o: otherarch/sdcpp/src/%.cpp
 	$(CXX) -DUTF8PROC_STATIC -DSD_USE_UPSTREAM_GGML -I./otherarch/sdcpp/include -I./otherarch/sdcpp/src -I./otherarch/sdcpp/src/core -I./vendor/nlohmann -I./otherarch/sdcpp/thirdparty/oniguruma -I./otherarch/sdcpp/thirdparty/utf8proc $(CXXFLAGS) -MMD -MP -c $< -o $@
@@ -840,8 +872,13 @@ otherarch/sdcpp/examples/%.o: otherarch/sdcpp/examples/%.cpp
 	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/examples -I./vendor/nlohmann $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 # header fallback for sdtype_adapter.o when no .d file exists
-SDCPP_ADAPTER_HEADERS := otherarch/sdcpp/include/stable-diffusion.h otherarch/sdcpp/src/kcpp_sd_extensions.h otherarch/sdcpp/src/conditioning/prompt_input.h kcpp_src/model_adapter.h kcpp_src/model_file_probe.h otherarch/utils.h otherarch/webp_image.h vendor/tinylibwebp/src/webp/decode.h vendor/tinylibwebp/src/webp/encode.h vendor/tinylibwebp/src/webp/mux.h
+SDCPP_ADAPTER_HEADERS := otherarch/sdcpp/include/stable-diffusion.h otherarch/sdcpp/src/kcpp_sd_extensions.h otherarch/sdcpp/src/conditioning/prompt_input.h kcpp_src/model_adapter.h kcpp_src/model_file_probe.h otherarch/sdcpp/kcpp_media.h otherarch/utils.h
 otherarch/sdcpp/sdtype_adapter.o: otherarch/sdcpp/sdtype_adapter.cpp $(if $(wildcard otherarch/sdcpp/sdtype_adapter.d),,$(SDCPP_ADAPTER_HEADERS))
+	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/src -I./vendor/nlohmann -I./vendor/tinylibwebp/src $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+# header fallback for kcpp_media.o when no .d file exists
+SDCPP_MEDIA_HEADERS := otherarch/sdcpp/kcpp_media.h otherarch/sdcpp/include/stable-diffusion.h otherarch/sdcpp/avi_writer.h otherarch/sdcpp/msf_gif.h otherarch/sdcpp/thirdparty/stb_image_write.h otherarch/sdcpp/thirdparty/stb_image_resize.h otherarch/utils.h otherarch/webp_image.h vendor/tinylibwebp/src/webp/decode.h vendor/tinylibwebp/src/webp/encode.h vendor/tinylibwebp/src/webp/mux.h
+otherarch/sdcpp/kcpp_media.o: otherarch/sdcpp/kcpp_media.cpp $(if $(wildcard otherarch/sdcpp/kcpp_media.d),,$(SDCPP_MEDIA_HEADERS))
 	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/src -I./vendor/tinylibwebp/src $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 kcpp_sdcpp_tokenizer.o: kcpp_src/sdcpp_gguf_tokenizer.cpp kcpp_src/sdcpp_gguf_tokenizer.h
@@ -853,10 +890,10 @@ kcpp_src/model_file_probe.o: kcpp_src/model_file_probe.cpp kcpp_src/model_file_p
 otherarch/sdcpp/thirdparty/zip.o: otherarch/sdcpp/thirdparty/zip.c
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-OBJS_SDTYPE := otherarch/sdcpp/sdtype_adapter.o kcpp_sdcpp_tokenizer.o $(OBJS_SDCOMMON)
+OBJS_SDTYPE := otherarch/sdcpp/sdtype_adapter.o otherarch/sdcpp/kcpp_media.o kcpp_sdcpp_tokenizer.o $(OBJS_SDCOMMON)
 LDFLAGS += -lm
 
-LLAMASERVER_SRCS := tools/server/main.cpp tools/server/server.cpp tools/server/server-schema.cpp tools/server/server-chat.cpp tools/server/server-common.cpp tools/server/server-context.cpp tools/server/server-slot-sched.cpp  tools/server/server-connect.cpp tools/server/server-realtime.cpp tools/server/server-models-sched.cpp tools/server/server-http.cpp tools/server/server-models.cpp tools/server/server-queue.cpp tools/server/server-task.cpp tools/server/server-tools.cpp tools/server/server-mcp.cpp tools/server/server-decision.cpp tools/server/ui.cpp tools/server/server-stream.cpp common/subproc.cpp
+LLAMASERVER_SRCS := tools/server/main.cpp tools/server/server.cpp tools/server/server-service.cpp tools/server/server-schema.cpp tools/server/server-chat.cpp tools/server/server-common.cpp tools/server/server-context.cpp tools/server/server-slot-sched.cpp  tools/server/server-connect.cpp tools/server/server-realtime.cpp tools/server/server-models-sched.cpp tools/server/server-http.cpp tools/server/server-models.cpp tools/server/server-queue.cpp tools/server/server-task.cpp tools/server/server-tools.cpp tools/server/server-mcp.cpp tools/server/server-decision.cpp tools/server/ui.cpp tools/server/server-stream.cpp common/subproc.cpp
 COMMON_DOWNLOAD_SRCS := common/download.cpp common/hf-cache.cpp common/file-lock.cpp vendor/cpp-httplib/httplib.cpp
 LLAMASERVER_COMMON_SRCS := common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS)
 LLAMASERVER_CXXFLAGS := -I./tools/mtmd
@@ -929,6 +966,7 @@ clean:
 	rm -vrf ggml/src/ggml-cuda/template-instances/*.o
 	rm -vrf llguidance
 	rm -vf otherarch/sdcpp/*.o otherarch/sdcpp/*/*.o otherarch/sdcpp/*/*/*.o otherarch/sdcpp/*/*/*/*.o otherarch/sdcpp/*.d otherarch/sdcpp/*/*.d otherarch/sdcpp/*/*/*.d otherarch/sdcpp/*/*/*/*.d
+	rm -vf otherarch/sdcpp/src/api/api_templates.h
 
 ifeq ($(OS),Windows_NT)
 install:
@@ -937,7 +975,7 @@ else
 install: default
 	$(INSTALL) -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/koboldcpp/embd_res" "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_adapters" "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_src"
 	$(INSTALL) -m 755 koboldcpp.py "$(DESTDIR)$(PREFIX)/share/koboldcpp/koboldcpp.py"
-	$(INSTALL) -m 644 kcpp_agent.py "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_agent.py"
+	$(INSTALL) -m 755 kcpp_agent.py "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_agent.py"
 	$(INSTALL) -m 644 kcpp_src/json_to_gbnf.py "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_src/json_to_gbnf.py"
 	$(INSTALL) -m 644 embd_res/* "$(DESTDIR)$(PREFIX)/share/koboldcpp/embd_res/"
 	$(INSTALL) -m 644 kcpp_adapters/* "$(DESTDIR)$(PREFIX)/share/koboldcpp/kcpp_adapters/"
@@ -949,6 +987,7 @@ install: default
 		if [ -f "$$lib" ]; then $(INSTALL) -m 755 "$$lib" "$(DESTDIR)$(PREFIX)/share/koboldcpp/$$lib" || exit 1; fi; \
 	done
 	ln -sf ../share/koboldcpp/koboldcpp.py "$(DESTDIR)$(PREFIX)/bin/koboldcpp"
+	ln -sf ../share/koboldcpp/kcpp_agent.py "$(DESTDIR)$(PREFIX)/bin/kcpp_agent"
 endif
 
 # useful tools
@@ -1104,7 +1143,7 @@ KOBOLDCPP_NOAVX2_VARIANT_OBJS = ggml_v4_noavx2.o ggml-cpu_v4_noavx2.o ggml-ops-n
 # and no-extension banks differ, but both old-CPU variants can share the latter.
 KOBOLDCPP_VULKAN_VARIANT_OBJS = ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3.o ggml_v2.o ggml_v1.o kcpp_backend_vulkan.o ggml-vulkan.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_DEFAULT_ISA_OBJS)
 KOBOLDCPP_VULKAN_NOAVX2_VARIANT_OBJS = ggml_v4_vulkan_noavx2.o ggml-cpu_v4_noavx2.o ggml-ops-noavx2.o ggml-vec-noavx2.o ggml_v3_noavx2.o ggml_v2_noavx2.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_NOAVX2_ISA_OBJS)
-KOBOLDCPP_VULKAN_FAILSAFE_VARIANT_OBJS = ggml_v4_vulkan_failsafe.o ggml-cpu_v4_failsafe.o ggml-ops-failsafe.o ggml-vec-failsafe.o ggml_v3_failsafe.o ggml_v2_failsafe.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_NOAVX1_ISA_OBJS)
+KOBOLDCPP_VULKAN_FAILSAFE_VARIANT_OBJS = ggml_v4_vulkan_failsafe.o ggml-cpu_v4_failsafe.o ggml-ops-failsafe.o ggml-vec-failsafe.o ggml_v3_failsafe.o ggml_v2_failsafe.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_FAILSAFE_ISA_OBJS)
 
 # Commonization currently targets the GNU/MinGW release builds.  Keep other
 # platforms on their existing monolithic layout until their loaders/package
@@ -1149,8 +1188,12 @@ koboldcpp_default_backend: $(KOBOLDCPP_DEFAULT_VARIANT_OBJS)
 	$(DLLTOOL) -d $(KCPP_BACKEND_DEF) -D $(KCPP_BACKEND_ROUTE_DLL) -l $(KCPP_BACKEND_IMPORT_LIB)
 	rm -f $(KCPP_BACKEND_DEF)
 
+# Share the Audio.cpp path prefix across its object arguments. With -l: the
+# linker looks for the exact object filename under its -L search paths.
+KCPP_COMMON_LINK_INPUTS = $(patsubst otherarch/audiocpp/upstream/%,-l:%,$(KOBOLDCPP_HIGHLEVEL_OBJS))
+
 koboldcpp_common: koboldcpp_default_backend $(KOBOLDCPP_HIGHLEVEL_OBJS)
-	$(CXX) $(CXXFLAGS) $(KOBOLDCPP_HIGHLEVEL_OBJS) $(KCPP_BACKEND_IMPORT_LIB) -shared -o koboldcpp_common.dll $(LDFLAGS)
+	$(CXX) -Lotherarch/audiocpp/upstream $(CXXFLAGS) $(KCPP_COMMON_LINK_INPUTS) $(KCPP_BACKEND_IMPORT_LIB) -shared -o koboldcpp_common.dll $(LDFLAGS)
 
 KCPP_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ -shared $(KCPP_VARIANT_EXPORT_FLAGS) -o $@.dll $(LDFLAGS)
 KCPP_VULKAN_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ $(KCPP_VULKAN_SHADER_LINK) $(VULKAN_LIB) -shared $(KCPP_VARIANT_EXPORT_FLAGS) -o $@.dll $(LDFLAGS)
@@ -1307,7 +1350,7 @@ koboldcpp_vulkan: ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3.o gg
 ifdef NOAVX2_BUILD
 koboldcpp_vulkan_noavx2: ggml_v4_vulkan_noavx2.o ggml-cpu_v4_noavx2.o ggml-ops-noavx2.o ggml-vec-noavx2.o ggml_v3_noavx2.o ggml_v2_noavx2.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-vulkan-shaders-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_SIMPLE)
 	$(VULKAN_BUILD)
-koboldcpp_vulkan_failsafe: ggml_v4_vulkan_failsafe.o ggml-cpu_v4_failsafe.o ggml-ops-failsafe.o ggml-vec-failsafe.o ggml_v3_failsafe.o ggml_v2_failsafe.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-vulkan-shaders-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_SIMPLER)
+koboldcpp_vulkan_failsafe: ggml_v4_vulkan_failsafe.o ggml-cpu_v4_failsafe.o ggml-ops-failsafe.o ggml-vec-failsafe.o ggml_v3_failsafe.o ggml_v2_failsafe.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-vulkan-shaders-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FAILSAFE)
 	$(VULKAN_BUILD)
 else
 koboldcpp_vulkan_noavx2:

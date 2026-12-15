@@ -11,6 +11,9 @@
 #include <filesystem>
 #include <fstream>
 #include <locale>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -18,6 +21,7 @@
 #include <unordered_set>
 #include <vector>
 #include "core/ggml_tensor_utils.h"
+#include "core/option_types.h"
 #include "runtime/preprocessing.hpp"
 
 #include <inttypes.h>
@@ -608,14 +612,17 @@ static void print_progress_line(int step, int steps, const std::string& speed_te
     fflush(stdout);  // for linux
 }
 
-static int show_eta      = -1;  // -1 - estimate duration, 0 - hide, 1 - show
-static float passed_time = 0.f;
-
 void pretty_progress(int step, int steps, float time) {
     if (sd_progress_cb) {
         sd_progress_cb(step, steps, time, sd_progress_cb_data);
         return;
     }
+    pretty_console_progress(step, steps, time);
+}
+
+void pretty_console_progress(int step, int steps, float time) {
+    static thread_local int show_eta      = -1;  // -1 - estimate duration, 0 - hide, 1 - show
+    static thread_local float passed_time = 0.f;
     if (step == 0) {
         show_eta    = -1;  // reinitialize for batch generations
         passed_time = 0.f;
@@ -644,8 +651,37 @@ void pretty_progress(int step, int steps, float time) {
     print_progress_line(step, steps, sd_format("%.2f%s", speed, unit), '=', true, remainder_text);
 }
 
+static thread_local void (*byte_progress_callback)(int, int, void*) = nullptr;
+static thread_local void* byte_progress_data                        = nullptr;
+static thread_local bool byte_progress_console                      = false;
+
+sd::ByteProgressConsoleScope::ByteProgressConsoleScope(bool enabled)
+    : previous_(byte_progress_console) {
+    byte_progress_console = enabled;
+}
+
+sd::ByteProgressConsoleScope::~ByteProgressConsoleScope() {
+    byte_progress_console = previous_;
+}
+
+sd::ByteProgressScope::ByteProgressScope(Callback callback, void* data)
+    : previous_callback_(byte_progress_callback), previous_data_(byte_progress_data) {
+    byte_progress_callback = callback;
+    byte_progress_data     = data;
+}
+
+sd::ByteProgressScope::~ByteProgressScope() {
+    byte_progress_callback = previous_callback_;
+    byte_progress_data     = previous_data_;
+}
+
 void pretty_bytes_progress(int step, int steps, uint64_t bytes_processed, float elapsed_seconds) {
-    if (sd_progress_cb) {
+    if (byte_progress_callback) {
+        byte_progress_callback(step, steps, byte_progress_data);
+        if (!byte_progress_console)
+            return;
+    }
+    if (!byte_progress_console && sd_progress_cb) {
         float time = elapsed_seconds / (step + 1e-6f);
         sd_progress_cb(step, steps, time, sd_progress_cb_data);
         return;
@@ -769,7 +805,7 @@ void sd_set_progress_callback(sd_progress_cb_t cb, void* data) {
     sd_progress_cb      = cb;
     sd_progress_cb_data = data;
 }
-void sd_set_preview_callback(sd_preview_cb_t cb, preview_t mode, int interval, bool denoised, bool noisy, void* data) {
+void sd_set_preview_callback_impl(sd_preview_cb_t cb, preview_t mode, int interval, bool denoised, bool noisy, void* data) {
     sd_preview_info     = {};
     sd_preview_cb       = cb;
     sd_preview_cb_data  = data;
@@ -830,7 +866,7 @@ void* sd_get_progress_callback_data() {
     return sd_progress_cb_data;
 }
 
-sd_image_t tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) {
+sd::Image tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) {
     const auto& shape = tensor.shape();
     GGML_ASSERT(shape.size() == 4 || shape.size() == 5);
     int width     = static_cast<int>(shape[0]);
@@ -847,7 +883,7 @@ sd_image_t tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) 
     };
 }
 
-sd::Tensor<float> sd_image_to_tensor(sd_image_t image,
+sd::Tensor<float> sd_image_to_tensor(sd::Image image,
                                      int target_width,
                                      int target_height,
                                      bool scale) {
@@ -1076,6 +1112,29 @@ void kcpp_sd::set_sd_log_level(int log)
     sdloglevel = log;
 }
 
+namespace {
+    struct kcpp_in_memory_file_registry {
+        std::mutex mutex;
+        std::map<std::string, std::string> payloads;
+    };
+    kcpp_in_memory_file_registry kcpp_in_memory_file;
+}
+
+void kcpp_sd::in_memory_file_set(const std::string& standin, std::string payload)
+{
+    std::lock_guard<std::mutex> lock(kcpp_in_memory_file.mutex);
+    kcpp_in_memory_file.payloads[standin] = std::move(payload);
+}
+
+std::optional<std::string_view> kcpp_sd::in_memory_file_get(const std::string& value)
+{
+    std::lock_guard<std::mutex> lock(kcpp_in_memory_file.mutex);
+    const auto found = kcpp_in_memory_file.payloads.find(value);
+    if (found == kcpp_in_memory_file.payloads.end()) {
+        return std::nullopt;
+    }
+    return std::string_view{found->second};
+}
 
 static size_t get_utf8_char_len(char c) {
     unsigned char uc = static_cast<unsigned char>(c);

@@ -13,7 +13,7 @@ Current version indicated by LITEVER below.
 <head>
 	<script id="init-config">
 	/* split: src/config/init-config.js */
-	const LITEVER = 359;
+	const LITEVER = 362;
 	const urlParams = new URLSearchParams(window.location.search);
 	var localflag = urlParams.get('local'); //this will be replaced automatically in embedded kcpp
 	const STORAGE_PREFIX = (localflag?"e_":"")+"kaihordewebui_";
@@ -3748,7 +3748,7 @@ Current version indicated by LITEVER below.
 	const defaultmodels = ["gpt4all","supercot","pygmalion-6","pygmalion-v8","pygmalion-2","hermes","airoboros","chrono","wizard","mantis","vicuna","manticore","alpaca","myth","xwin","spicyboros","mlewd","mxlewd","westlake","anubis","skyfall","llama2","llama3","llama-2","llama-3-","llama-3.","mistral","maid","mixtral","estopia","fighter","fimbul","euryale","nemo","gemma","lunaris","stheno","magnum","cydonia","qwen2.5-32b","behemoth","exaone","glm4","glm-4","tutu","deepseek","tlacuilo","rocinante","-14B","-32B","-27B","-35B"];
 	const ignoredmodels = ["tinyllama","debug-","-1b","-270m"]; //blacklisted model names
 	/* split: src/generation/thinking.js */
-	const hardcoded_think_closers = ["</think>","<channel|>","</seed:think>","<|END_THINKING|>"];
+	const hardcoded_think_closers = ["</think>","</ifm|think>","</ifm|think_fast>","</ifm|think_faster>","<channel|>","</seed:think>","<|END_THINKING|>"];
 
 	/* split: src/config/instruct-placeholders.js */
 	const instructstartplaceholder = "\n{{[INPUT]}}\n";
@@ -4445,8 +4445,8 @@ Current version indicated by LITEVER below.
 	var documentdb_provider = 0; //0 = disables, 1 = textdb, 2 = kcpp, 3 = openai embeddings
 	var documentdb_searchhistory = false;
 	var documentdb_numresults = 3;
-	var documentdb_searchrange = 300;
-	var documentdb_chunksize = 800;
+	var documentdb_searchrange = 450;
+	var documentdb_chunksize = 1600;
 	var documentdb_data = "";
 	var generateimagesinterval = 750; //if generated images is enabled, it will trigger after every 700 new characters in context.
 	var nextgeneratedimagemilestone = generateimagesinterval; //used to keep track of when to generate the next image
@@ -6839,6 +6839,187 @@ Current version indicated by LITEVER below.
 			fallbackResolveLoad();
 		}
 		});
+	}
+	function open_browser_backup_db()
+	{
+		return new Promise((resolve, reject) => {
+			const request = indexedDB.open(STORAGE_PREFIX, 1);
+			request.onsuccess = () => resolve(request.result);
+			request.onerror = () => reject(request.error || new Error("Unable to open browser storage."));
+			request.onupgradeneeded = event => {
+				const db = event.target.result;
+				if(!db.objectStoreNames.contains(STORAGE_PREFIX)) db.createObjectStore(STORAGE_PREFIX, { keyPath: "key" });
+			};
+		});
+	}
+	function replace_browser_backup_entries(db, entries)
+	{
+		return new Promise((resolve, reject) => {
+			let transaction;
+			try {
+				transaction = db.transaction(STORAGE_PREFIX, "readwrite");
+				const store = transaction.objectStore(STORAGE_PREFIX);
+				store.clear();
+				for(let i = 0; i < entries.length; i++) store.put(entries[i]);
+			} catch(error) {
+				reject(error);
+				return;
+			}
+			transaction.oncomplete = () => resolve();
+			transaction.onerror = transaction.onabort = () => reject(transaction.error || new Error("Unable to write browser storage."));
+		});
+	}
+	function replace_browser_backup_localstorage(entries)
+	{
+		const keysToRemove = [];
+		for(let i = 0; i < localStorage.length; i++)
+		{
+			const key = localStorage.key(i);
+			if(key && key.startsWith(STORAGE_PREFIX)) keysToRemove.push(key);
+		}
+		for(let i = 0; i < keysToRemove.length; i++) localStorage.removeItem(keysToRemove[i]);
+		for(let i = 0; i < entries.length; i++) localStorage.setItem(entries[i][0], entries[i][1]);
+	}
+	function export_browser_backup()
+	{
+		const backup = { format: "koboldai-lite-browser-backup", version: 1, created: new Date().toISOString(), data: {} };
+		const offloadedKeys = new Set();
+		try {
+			// Match indexeddb_load: only read IndexedDB values for localStorage offload markers.
+			for(let i = 0; i < localStorage.length; i++)
+			{
+				const key = localStorage.key(i);
+				if(key && key.startsWith(STORAGE_PREFIX))
+				{
+					const value = localStorage.getItem(key);
+					const objkey = key.slice(STORAGE_PREFIX.length);
+					if(value === "offload_to_indexeddb") offloadedKeys.add(objkey);
+					else backup.data[objkey] = value;
+				}
+			}
+			const save_backup_file = () => {
+				const blob = new Blob([JSON.stringify(backup)], { type: "application/json" });
+				const url = URL.createObjectURL(blob);
+				const link = document.createElement("a");
+				link.href = url;
+				link.download = "koboldai-lite-backup-" + new Date().toISOString().slice(0, 10) + ".json";
+				document.body.appendChild(link);
+				link.click();
+				document.body.removeChild(link);
+				setTimeout(() => URL.revokeObjectURL(url), 1000);
+			};
+			if(!window.indexedDB) { save_backup_file(); return; }
+			open_browser_backup_db().then(db => {
+				const request = db.transaction(STORAGE_PREFIX, "readonly").objectStore(STORAGE_PREFIX).getAll();
+				request.onsuccess = () => {
+					const entries = request.result || [];
+					for(let i = 0; i < entries.length; i++)
+						if(entries[i] && offloadedKeys.has(entries[i].key) && typeof entries[i].value === "string") backup.data[entries[i].key] = entries[i].value;
+					db.close();
+					save_backup_file();
+				};
+				request.onerror = () => { db.close(); msgbox("Unable to read browser storage.", "Backup Failed"); };
+			}).catch(error => msgbox(error.message || "Unable to read browser storage.", "Backup Failed"));
+		} catch(error) {
+			msgbox(error.message || "Unable to create a backup file.", "Backup Failed");
+		}
+	}
+	function restore_browser_backup(input)
+	{
+		const file = input.files && input.files[0];
+		input.value = "";
+		if(!file) return;
+		const reader = new FileReader();
+		reader.onerror = () => msgbox("Unable to read this backup file.", "Backup Restore Failed");
+		reader.onload = () => {
+			let backup;
+			try {
+				backup = JSON.parse(reader.result);
+				if(!backup || backup.format !== "koboldai-lite-browser-backup" || !backup.data || typeof backup.data !== "object" || Array.isArray(backup.data))
+					throw new Error("This file is not a valid KoboldAI Lite browser backup.");
+				const keys = Object.keys(backup.data);
+				for(let i = 0; i < keys.length; i++)
+					if(!keys[i] || typeof backup.data[keys[i]] !== "string") throw new Error("The backup contains invalid saved data.");
+			} catch(error) {
+				msgbox(error.message || "Unable to read this backup file.", "Backup Restore Failed");
+				return;
+			}
+			if(!confirm("Restore this backup? WARNING: Restoring a backup is permanent and destructive. It will replace ALL KoboldAI Lite data saved in this browser, including settings, autosaves, and save slots. This cannot be undone.")) return;
+			const oldLocalStorage = [];
+			try {
+				for(let i = 0; i < localStorage.length; i++)
+				{
+					const key = localStorage.key(i);
+					if(key && key.startsWith(STORAGE_PREFIX)) oldLocalStorage.push([key, localStorage.getItem(key)]);
+				}
+			} catch(error) {
+				msgbox(error.message || "Unable to read current browser storage.", "Backup Restore Failed");
+				return;
+			}
+			const finish_restore = () => {
+				warn_unsaved = false;
+				alert("Backup restored. KoboldAI Lite will now reload.");
+				window.location.reload();
+			};
+			const fail_restore = error => msgbox(error.message || "Unable to restore this backup. Check that the browser has enough storage space.", "Backup Restore Failed");
+			if(!window.indexedDB)
+			{
+				try {
+					const keys = Object.keys(backup.data);
+					const newLocalStorage = [];
+					for(let i = 0; i < keys.length; i++) newLocalStorage.push([STORAGE_PREFIX + keys[i], backup.data[keys[i]]]);
+					replace_browser_backup_localstorage(newLocalStorage);
+					finish_restore();
+				} catch(error) {
+					try { replace_browser_backup_localstorage(oldLocalStorage); }
+					catch(rollbackError) { fail_restore(new Error((error.message || "Restore failed.") + " The previous data could not be fully recovered.")); return; }
+					fail_restore(error);
+				}
+				return;
+			}
+			open_browser_backup_db().then(db => {
+				return new Promise((resolve, reject) => {
+					try {
+						const readTransaction = db.transaction(STORAGE_PREFIX, "readonly");
+						const request = readTransaction.objectStore(STORAGE_PREFIX).getAll();
+						request.onerror = () => { db.close(); reject(request.error || new Error("Unable to read current browser storage.")); };
+						request.onsuccess = () => {
+							const oldEntries = request.result || [];
+							const keys = Object.keys(backup.data);
+							const newEntries = [];
+							const newLocalStorage = [];
+							for(let i = 0; i < keys.length; i++)
+							{
+								newEntries.push({ key: keys[i], value: backup.data[keys[i]] });
+								newLocalStorage.push([STORAGE_PREFIX + keys[i], "offload_to_indexeddb"]);
+							}
+							replace_browser_backup_entries(db, newEntries).then(() => {
+								try {
+									replace_browser_backup_localstorage(newLocalStorage);
+									db.close();
+									resolve();
+								} catch(error) {
+									replace_browser_backup_entries(db, oldEntries).then(() => {
+										try {
+											replace_browser_backup_localstorage(oldLocalStorage);
+											db.close();
+											reject(error);
+										} catch(rollbackError) {
+											db.close();
+											reject(new Error((error.message || "Restore failed.") + " The previous data could not be fully recovered."));
+										}
+									}).catch(() => {
+										db.close();
+										reject(new Error((error.message || "Restore failed.") + " The previous data could not be fully recovered."));
+									});
+								}
+							}).catch(error => { db.close(); reject(error); });
+						};
+					} catch(error) { db.close(); reject(error); }
+				});
+			}).then(finish_restore).catch(fail_restore);
+		};
+		reader.readAsText(file);
 	}
 	/* split: src/import/tavern.js */
 	function readTavernPngFromBlob(blob, onDone) // File loading and import functionality
@@ -11310,7 +11491,7 @@ Current version indicated by LITEVER below.
 			let userinput = getInputBoxValue().trim();
 			if(userinput!="")
 			{
-				import_compressed_story(userinput, false);
+				confirm_load_unsaved(() => import_compressed_story(userinput, false));
 			}
 		},false,true);
 	}
@@ -11746,8 +11927,12 @@ Current version indicated by LITEVER below.
 	};
 
 	//attempt to load a file from disk. could be any format, even images
-	function load_selected_file(selectedFile, to_groupchat=false)
+	function load_selected_file(selectedFile, to_groupchat=false, load_confirmed=false)
 	{
+		if (!to_groupchat && !load_confirmed) {
+			confirm_load_unsaved(() => load_selected_file(selectedFile, to_groupchat, true));
+			return;
+		}
 		var selectedFilename = "";
 		if(selectedFile)
 		{
@@ -11896,6 +12081,16 @@ Current version indicated by LITEVER below.
 
 		};
 		reader.readAsText(selectedFile);
+	}
+
+	function confirm_load_unsaved(onProceed)
+	{
+		let input = document.getElementById("input_text");
+		if (!localsettings.no_warn_unsaved && (warn_unsaved || (input && input.value !== ""))) {
+			msgboxYesNo("Unsaved changes will be lost, proceed?", "Confirm Load", onProceed, null);
+		} else {
+			onProceed();
+		}
 	}
 
 	function safe_to_overwrite()
@@ -13309,8 +13504,12 @@ Current version indicated by LITEVER below.
 			confirm_scenario();
 		}
 	}
-	function confirm_scenario()
+	function confirm_scenario(load_confirmed=false)
 	{
+		if (temp_scenario!=null && !load_confirmed) {
+			confirm_load_unsaved(() => confirm_scenario(true));
+			return;
+		}
 		mainmenu_untab(false);
 		if(temp_scenario!=null)
 		{
@@ -17578,14 +17777,7 @@ Current version indicated by LITEVER below.
 				});
 			}
 		}
-		if (!safe_to_overwrite() && warn_unsaved) {
-			msgboxYesNo("Unsaved changes will be lost, proceed?", "Confirm Load", () => {
-				proceed_load_from_slot();
-			}, null);
-		}
-		else {
-			proceed_load_from_slot();
-		}
+		confirm_load_unsaved(proceed_load_from_slot);
 	}
 	function download_from_slot(slot,islocal,isscenario)
 	{
@@ -18530,13 +18722,10 @@ Current version indicated by LITEVER below.
 		update_preset_btns();
 		edit_instruct_tag_format();
 
-		let wbvoices = "";
+		let voices = [];
 		if ('speechSynthesis' in window) {
-			let voices = window.speechSynthesis.getVoices();
+			voices = window.speechSynthesis.getVoices();
 			console.log("speech synth available: " + voices.length);
-			for (var i = 0; i < voices.length; ++i) {
-				wbvoices += `<option value="${i}">${voices[i].name}</option>`;
-			}
 		} else {
 			console.log("No speech synth available");
 		}
@@ -18544,10 +18733,23 @@ Current version indicated by LITEVER below.
 		document.getElementById("kcpp_tts_voice").value = localsettings.kcpp_tts_voice;
 		document.getElementById("oai_tts_model").value = localsettings.oai_tts_model;
 		document.getElementById("oai_tts_voice").value = localsettings.oai_tts_voice;
-		if(wbvoices)
+		if(voices.length)
 		{
-			document.getElementById("wb_tts_choice").innerHTML = wbvoices;
-			document.getElementById("wb_tts_choice").value = localsettings.wb_tts_choice;
+			const voiceSelect = document.getElementById("wb_tts_choice");
+			const options = voiceSelect.options;
+			if (options.length === voices.length && voices.every((voice, i) => voice.name === options[i].textContent)) {
+				voiceSelect.value = localsettings.wb_tts_choice;
+			} else {
+				// Swap the select to avoid Firefox reprocessing the remaining options on each removal.
+				const newSelect = voiceSelect.cloneNode(false);
+				const newOptions = document.createDocumentFragment();
+				voices.forEach((voice, i) => newOptions.append(new Option(voice.name, i)));
+				newSelect.append(newOptions);
+				newSelect.value = localsettings.wb_tts_choice;
+				const wasFocused = document.activeElement === voiceSelect;
+				voiceSelect.replaceWith(newSelect);
+				if (wasFocused) newSelect.focus({ preventScroll: true });
+			}
 		}
 		kcpp_tts_json = localsettings.kcpp_tts_json;
 		toggle_tts_mode();
@@ -20083,9 +20285,9 @@ Current version indicated by LITEVER below.
 		documentdb_numresults = parseInt(documentdb_numresults);
 		documentdb_numresults = cleannum(documentdb_numresults,1,10);
 		documentdb_searchrange = parseInt(documentdb_searchrange);
-		documentdb_searchrange = cleannum(documentdb_searchrange,0,1024);
+		documentdb_searchrange = cleannum(documentdb_searchrange,0,2048);
 		documentdb_chunksize = parseInt(documentdb_chunksize);
-		documentdb_chunksize = cleannum(documentdb_chunksize,32,2048);
+		documentdb_chunksize = cleannum(documentdb_chunksize,32,4096);
 	}
 
 	function set_personal_notes()
@@ -20679,8 +20881,8 @@ Current version indicated by LITEVER below.
 			documentdb_provider = 0; //disabled
 			documentdb_searchhistory = false;
 			documentdb_numresults = 3;
-			documentdb_searchrange = 300;
-			documentdb_chunksize = 800;
+			documentdb_searchrange = 450;
+			documentdb_chunksize = 1600;
 			documentdb_data = "";
 			newlineaftermemory = true;
 			localsettings.groupchat_data = {};
@@ -21024,7 +21226,6 @@ Current version indicated by LITEVER below.
 	{
 		if(warn_unsaved && !localsettings.no_warn_unsaved)
 		{
-			warn_unsaved = false;
 			return "Unsaved changes will be lost!"; //the actual message will not be shown in new browsers
 		}
 		return undefined;
@@ -22680,7 +22881,7 @@ Current version indicated by LITEVER below.
 		return newgen;
 	}
 
-	function prepare_submit_generation() //wrap websearch into this
+	function prepare_submit_generation(onSubmitted = null) //wrap websearch into this
 	{
 		if(is_corpo_ui() && corpo_editing_turn != -1)
 		{
@@ -22708,6 +22909,10 @@ Current version indicated by LITEVER below.
 		document.getElementById("input_text").value = "";
 		PerformWebsearch(senttext,(res)=>{
 			submit_generation(senttext);
+			if(onSubmitted)
+			{
+				onSubmitted();
+			}
 		});
 	}
 
@@ -23615,11 +23820,11 @@ Current version indicated by LITEVER below.
 		}
 		if (localsettings.opmode == 3) //stop on selfname found
 		{
-			seqs = [get_my_multiplayer_chatname() + "\:",("\n" + get_my_multiplayer_chatname() + " ")];
+			// Speaker names only end a reply when they start a new line.
+			seqs = ["\n" + get_my_multiplayer_chatname() + "\:"];
 			if(get_my_multiplayer_chatname()!=localsettings.chatname)
 			{
-				seqs.push(localsettings.chatname + "\:");
-				seqs.push("\n" + localsettings.chatname + " ");
+				seqs.push("\n" + localsettings.chatname + "\:");
 			}
 
 			//for multichat, everyone else becomes a stopper token
@@ -23628,7 +23833,7 @@ Current version indicated by LITEVER below.
 				coarr = coarr.filter(x => (x && x != ""));
 				coarr = coarr.map(x => x.trim());
 				for (let n = 0; n < coarr.length; ++n) {
-					seqs.push(coarr[n] + "\:");
+					seqs.push("\n" + coarr[n] + "\:");
 				}
 			}
 			else
@@ -23660,7 +23865,7 @@ Current version indicated by LITEVER below.
 			{
 				if(me!="")
 				{
-					seqs.push(me + "\:");
+					seqs.push("\n" + me + "\:");
 				}
 				//NOTE: we do not add our opponents name as a stop sequence
 				//the model just gets too confused and is likely to repeat the tag.
@@ -26010,10 +26215,8 @@ Current version indicated by LITEVER below.
 			{
 				gentxt = gentxt.substring(oppomatch.length);
 			}
-			let foundMyName = gentxt.indexOf(mychatname + "\:");
-			let foundMyName2 = gentxt.indexOf("\n" + mychatname + " ");
-			var foundAltYouName = new RegExp("\nYou [A-Z\"\'*] ", "gi");
-			var foundAltYouNameRes = gentxt.match(foundAltYouName);
+			let mynamestop = "\n" + mychatname + "\:";
+			let foundMyName = gentxt.startsWith(mychatname + "\:") ? 0 : gentxt.indexOf(mynamestop);
 			let splitresponse = [];
 
 			let prune_multiliners = function(input_arr)
@@ -26036,14 +26239,7 @@ Current version indicated by LITEVER below.
 
 			if (foundMyName != -1)
 			{
-				splitresponse = gentxt.split(mychatname + "\:");
-				splitresponse = prune_multiliners(splitresponse);
-			}
-			else if (foundMyName2 != -1 &&
-			(mychatname!="User" ||
-			(foundAltYouNameRes!=null && foundAltYouNameRes.length>0))) //added by henky request, trigger even without colon
-			{
-				splitresponse = gentxt.split("\n" + mychatname + " ");
+				splitresponse = [gentxt.substring(0, foundMyName)];
 				splitresponse = prune_multiliners(splitresponse);
 			}
 			else if (foundOppoNameWithNL > 0) //split by oppo name
@@ -26142,11 +26338,11 @@ Current version indicated by LITEVER below.
 					if(found == 0)
 					{
 						gentxt = gentxt.slice(st2.length);
-						found = gentxt.indexOf(st2);
 					}
+					found = gentxt.indexOf("\n" + st2);
 					if (found != -1) //if found, truncate to it
 					{
-						splitresponse = gentxt.split(st2);
+						splitresponse = gentxt.split("\n" + st2);
 						gentxt = splitresponse[0];
 					}
 				}
@@ -30948,24 +31144,20 @@ Current version indicated by LITEVER below.
 			let boxtextstash = document.getElementById("input_text").value;
 			document.getElementById("input_text").value = "";
 			let temp = gametext_arr[gametext_arr.length-1];
-			redo_prev_text = [];
-			let erased_last = false;
-			if(!retry_preserve_last)
+			let erased_last = !retry_preserve_last;
+			let history = retry_prev_text;
+			if(erased_last)
 			{
-				gametext_arr.pop();
-				erased_last = true;
+				// The existing abort handler pops this reply back onto the story.
+				history.push(gametext_arr.pop());
+				retry_in_progress = true;
+				retry_preserve_last = true;
 			}
-			retry_preserve_last = false;
-			let last_retry_stack_temp = retry_prev_text;
-			prepare_submit_generation();
-			retry_in_progress = erased_last;
-			retry_prev_text = last_retry_stack_temp;
-			retry_prev_text.push(temp);
-			if(retry_prev_text.length > 3) //undo limit for retries
-			{
-				retry_prev_text.shift();
-			}
-			redo_arr = [];
+			prepare_submit_generation(()=>{
+				if(!erased_last) history.push(temp);
+				retry_in_progress = erased_last;
+				retry_prev_text = history.slice(-3);
+			});
 			document.getElementById("input_text").value = boxtextstash;
 		}
 	}
@@ -33558,11 +33750,11 @@ Current version indicated by LITEVER below.
 						<input title="Extra Text For Search" inputmode="numeric" class="justifyright" style="margin-left:3px" id="documentdb_searchrange" oninput="
 						document.getElementById('documentdb_searchrange_slide').value = this.value;">
 					</div>
-					<div><input title="Extra Text For Search Slider" type="range" min="50" max="500" step="10" id="documentdb_searchrange_slide" oninput="
+					<div><input title="Extra Text For Search Slider" type="range" min="50" max="1000" step="10" id="documentdb_searchrange_slide" oninput="
 						document.getElementById('documentdb_searchrange').value = this.value;"></div>
 					<div class="settingminmax">
 						<div class="justifyleft">50</div>
-						<div class="justifyright">500</div>
+						<div class="justifyright">1000</div>
 					</div>
 				</div>
 
@@ -33572,11 +33764,11 @@ Current version indicated by LITEVER below.
 						<input title="Snippet Size" inputmode="numeric" class="justifyright" style="margin-left:3px" id="documentdb_chunksize" oninput="
 						document.getElementById('documentdb_chunksize_slide').value = this.value; estimate_and_show_textDB_usage();">
 					</div>
-					<div><input title="Snippet Size Slider" type="range" min="100" max="3000" step="50" id="documentdb_chunksize_slide" oninput="
+					<div><input title="Snippet Size Slider" type="range" min="100" max="4000" step="50" id="documentdb_chunksize_slide" oninput="
 						document.getElementById('documentdb_chunksize').value = this.value; estimate_and_show_textDB_usage();"></div>
 					<div class="settingminmax">
 						<div class="justifyleft">100</div>
-						<div class="justifyright">3000</div>
+						<div class="justifyright">4000</div>
 					</div>
 				</div>
 
@@ -35252,6 +35444,14 @@ Current version indicated by LITEVER below.
 						</div>
 					</div>
 
+					<div class="settingitem wide">
+						<div class="settingssep"></div>
+						<h3>Browser Backup</h3>
+						<p class="settingsdesctxt">Export your saved data to move it to another browser, or restore a backup file. Restoring replaces this browser's KoboldAI Lite data. The backup may contain saved API credentials; keep it private.</p>
+						<button type="button" class="btn btn-primary" onclick="export_browser_backup()">Download Backup</button>
+						<button type="button" class="btn btn-primary" onclick="document.getElementById('browser_backup_file').click()">Restore Backup</button>
+						<input id="browser_backup_file" type="file" accept=".json,application/json" style="display:none" onchange="restore_browser_backup(this)">
+					</div>
 					<div class="settingitem wide">
 						<div class="settingssep"></div>
 						<button title="Reset All Settings" id="resetallsettings" type="button" class="btn btn-primary bg_red" onclick="reset_all_settings()">Reset ALL Settings</button>
