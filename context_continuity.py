@@ -209,7 +209,46 @@ def validate_raw_ledger(raw: Mapping[str, Any], config: ContinuityCompactionConf
             raise ContinuityError(f"Task {task_id} prior response summary must be an object")
         previous_response_obj = dict(previous_response or {})
         task_state = str(item.get("task_state") or "unassessed")[:48]
-        normalized.append({
+        execution_raw = item.get("execution")
+        execution = None
+        if execution_raw is not None:
+            if not isinstance(execution_raw, Mapping):
+                raise ContinuityError(f"Task {task_id} execution state must be an object")
+            mode = str(execution_raw.get("mode") or "")
+            status = str(execution_raw.get("status") or "")
+            if mode != "autonomous":
+                raise ContinuityError(f"Task {task_id} has unsupported execution mode {mode!r}")
+            if status not in {"active", "paused_for_compaction", "completed", "superseded"}:
+                raise ContinuityError(f"Task {task_id} has invalid autonomous execution status {status!r}")
+
+            def _bounded_seconds(field: str, *, allow_zero: bool) -> int:
+                raw_value = execution_raw.get(field)
+                if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+                    raise ContinuityError(f"Task {task_id} execution.{field} must be a number")
+                value = float(raw_value)
+                if not (value >= 0 if allow_zero else value > 0) or value > 30 * 86400:
+                    raise ContinuityError(f"Task {task_id} execution.{field} is outside the supported range")
+                return int(value)
+
+            requested_duration = _bounded_seconds("requested_duration_seconds", allow_zero=False)
+            remaining_duration = _bounded_seconds("remaining_seconds", allow_zero=True)
+            resume_count_raw = execution_raw.get("resume_count", 0)
+            if isinstance(resume_count_raw, bool) or not isinstance(resume_count_raw, int) or resume_count_raw < 0:
+                raise ContinuityError(f"Task {task_id} execution.resume_count must be a non-negative integer")
+            execution = {
+                "mode": mode,
+                "status": status,
+                "requested_duration_seconds": requested_duration,
+                "remaining_seconds": remaining_duration,
+                "started_at": str(execution_raw.get("started_at") or "")[:80],
+                "active_started_at": str(execution_raw.get("active_started_at") or "")[:80],
+                "paused_at": str(execution_raw.get("paused_at") or "")[:80],
+                "last_activity_at": str(execution_raw.get("last_activity_at") or "")[:80],
+                "last_resumed_at": str(execution_raw.get("last_resumed_at") or "")[:80],
+                "resume_count": resume_count_raw,
+                "detection": str(execution_raw.get("detection") or "")[:96],
+            }
+        normalized_task = {
             "task_id": task_id,
             "created_at": str(item.get("created_at") or ""),
             "updated_at": str(item.get("updated_at") or ""),
@@ -223,7 +262,10 @@ def validate_raw_ledger(raw: Mapping[str, Any], config: ContinuityCompactionConf
             "prior_response": previous_response_obj,
             "events": events,
             "related_task_ids": [str(x) for x in item.get("related_task_ids", []) if isinstance(x, (str, int))],
-        })
+        }
+        if execution is not None:
+            normalized_task["execution"] = execution
+        normalized.append(normalized_task)
 
     active_task_id = str(raw.get("active_task_id") or "").strip()
     if active_task_id and active_task_id not in seen:
@@ -493,7 +535,7 @@ def compact_continuity_ledger(
                 "representation": str(prior.get("representation") or "summarized"),
             }
 
-        task_outputs.append({
+        task_output = {
             "task_id": task_id,
             "created_at": task["created_at"],
             "updated_at": task["updated_at"],
@@ -505,7 +547,12 @@ def compact_continuity_ledger(
             "request": request_out,
             "response": response_out,
             "related_task_ids": task["related_task_ids"],
-        })
+        }
+        # Autonomous execution control is application-owned metadata, not an
+        # LLM-inferred task status. Preserve it verbatim through compaction.
+        if task.get("execution") is not None:
+            task_output["execution"] = dict(task["execution"])
+        task_outputs.append(task_output)
 
     compacted = {
         "schema_version": 1,
