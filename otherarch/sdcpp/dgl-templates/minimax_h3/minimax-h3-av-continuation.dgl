@@ -4,15 +4,17 @@
 
 var {
     # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
-    model_path = "models/diffusion_models/minimax_h3_fl2va-Q4_K_M.gguf"
+    model_path = "models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"
     # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
     # @input {"type":"model","label":"VAE","category":"vae"}
-    vae_path = "models/vae/minimax_h3_video_vae_fp16.safetensors"
+    vae_path = "models/vae/minimax_h3_video_vae_int8_convrot.safetensors"
     # @input {"type":"model","label":"Audio VAE","category":"vae"}
     audio_vae_path = "models/vae/minimax_h3_audio_vae_fp32.safetensors"
-    # @input {"type":"text","label":"VAE backend"}
-    vae_backend = "default"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @output {"label":"Output video A"}
     output_a_path = "output/minimax-h3-av-continuation-part-a_%05d.avi"
@@ -116,10 +118,12 @@ fn save_segment(path, vae, audio_vae, latent, channels, audio_shape, audio_scale
 }
 
 fn main() {
-    model = load_dit(model_path, family = "minimax_h3", params_backend = "cpu")
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "minimax_h3", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
     text = load_text_encoder(text_path, family = "minimax_h3", params_backend = "cpu")
-    vae = load_vae(vae_path, family = "minimax_h3", backend = vae_backend, params_backend = "cpu")
-    audio_vae = load_audio_vae(audio_vae_path, family = "minimax_h3", backend = vae_backend, params_backend = "cpu")
+    vae = load_vae(vae_path, family = "minimax_h3", params_backend = "cpu")
+    audio_vae = load_audio_vae(audio_vae_path, family = "minimax_h3", params_backend = "cpu")
 
     fps = 24
     requested_frames = 5 + (frames - math::min(frames, 5))

@@ -250,7 +250,7 @@ namespace sd::dgl {
         nlohmann::json files    = nlohmann::json::object();
         nlohmann::json bindings = nlohmann::json::array();
         for (const auto& binding : loras->bindings)
-            bindings.push_back({file_key(binding.file->path, files), binding.weight});
+            bindings.push_back({file_key(binding.file->path, files), binding.weight, binding.require_match});
         auto lora_revision = files.dump();
         ResourceKey identity{source.key, nlohmann::json::array({int(loras->mode), std::move(bindings)}).dump()};
 

@@ -37,7 +37,7 @@ Select optional components when required by your checkpoint or task.
 | Example | Description |
 | --- | --- |
 | [Text to image](../../dgl-templates/qwen_image_2.1/qwen-image-2-1-txt2img.dgl) | Generate an image from a prompt. |
-| [Image editing](../../dgl-templates/qwen_image_2.1/qwen-image-2-1-edit.dgl) | Edit a reference image; inputs are aligned automatically. |
+| [Image editing](../../dgl-templates/qwen_image_2.1/qwen-image-2-1-edit.dgl) | Edit with one or more reference images; inputs are aligned automatically. |
 
 #### Run a script
 

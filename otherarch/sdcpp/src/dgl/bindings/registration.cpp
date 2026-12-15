@@ -83,6 +83,9 @@ namespace sd::dgl {
         registry["list::replace"] = make_operation(
             {list_argument("items", Kind::Any), integer("index", 0, INT64_MAX), required("value", Kind::Any)},
             {Kind::List}, execute_list_replace);
+        registry["list::concat"] = make_operation(
+            {list_argument("first", Kind::Any), list_argument("second", Kind::Any)},
+            {Kind::List}, execute_list_concat);
         registry["math::product"] = make_operation(
             {int_vector_argument("items")}, {Kind::Integer}, execute_math_product);
         registry["math::ceil_div"] = make_operation(
@@ -436,7 +439,8 @@ namespace sd::dgl {
     }
 
     static void register_lora_operations(Registry& registry) {
-        registry["load_lora"] = make_resource_operation({model_path("path")}, {Kind::Lora}, load_lora);
+        registry["load_lora"]  = make_resource_operation({model_path("path")}, {Kind::Lora}, load_lora);
+        registry["load_loras"] = make_resource_operation({list_argument("paths", Kind::String)}, {{Kind::List, Kind::Lora}}, load_loras);
         OutputSignature output{Kind::Model};
         output.same_type_as    = "model";
         auto mode              = choice("mode", {"auto", "merge", "forward", "immediately", "at_runtime"});
@@ -444,6 +448,14 @@ namespace sd::dgl {
         registry["apply_lora"] = make_operation(
             {required("model", Kind::Model), required("lora", Kind::Lora), optional("weight", Kind::Number, 1.0), std::move(mode)},
             std::move(output), apply_lora);
+        OutputSignature list_output{Kind::Model};
+        list_output.same_type_as = "model";
+        auto list_mode           = choice("mode", {"auto", "merge", "forward", "immediately", "at_runtime"});
+        list_mode.required       = false;
+        registry["apply_loras"]  = make_operation(
+            {required("model", Kind::Model), list_argument("loras", Kind::Lora), list_argument("weights", Kind::Number), std::move(list_mode),
+             optional("require_match", Kind::Boolean, true)},
+            std::move(list_output), apply_loras);
     }
 
     static void register_component_operations(Registry& registry) {
@@ -788,7 +800,7 @@ namespace sd::dgl {
         register_video_restoration_operations(registry);
         register_detailer_operations(registry);
         for (const auto* name : {"latent_shape", "audio_latent_shape", "make_sigmas", "t_to_sigma", "denoiser_scalings", "relayvsr::latent_shape",
-                                 "add_noise", "vae_to_dit_latents", "dit_to_vae_latents", "list::replace", "zero_out"})
+                                 "add_noise", "vae_to_dit_latents", "dit_to_vae_latents", "list::replace", "list::concat", "zero_out"})
             if (auto found = registry.find(name); found != registry.end())
                 found->second.model_use = Operation::ModelUse::Metadata;
         for (const auto* name : {"controlnet::apply", "ip_adapter::apply", "pulid::apply"})

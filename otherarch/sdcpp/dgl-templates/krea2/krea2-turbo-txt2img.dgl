@@ -1,48 +1,48 @@
 # version: 0.0.0
-# docs/models/flux.md — Flux-dev q8_0 with LoRA
+# docs/models/krea2.md — Krea2 Turbo
 
 var {
     # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
-    model_path = "models/diffusion_models/flux1-dev-q8_0.gguf"
-    # @input {"type":"model","label":"CLIP-L","category":"text_encoders"}
-    clip_l_path = "models/text_encoders/clip_l.safetensors"
-    # @input {"type":"model","label":"T5","category":"text_encoders"}
-    t5_path = "models/text_encoders/t5xxl_fp16.safetensors"
+    model_path = "models/diffusion_models/krea2_turbo_int8_convrot.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/Qwen3-VL-4B-Instruct-Q4_K_M.gguf"
     # @input {"type":"model","label":"VAE","category":"vae"}
-    vae_path = "models/vae/ae.sft"
-    # @input {"type":"text","label":"LoRA 1"}
-    lora_0_path = "models/loras/realism_lora_comfy_converted.safetensors"
+    vae_path = "models/vae/wan_2.1_vae.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @output {"label":"Output image"}
-    output_path = "output/flux1-dev-lora_%05d.png"
+    output_path = "output/krea2-turbo-txt2img_%05d.png"
 
     # @input {"type":"textarea","label":"Prompt"}
-    prompt = "a lovely cat holding a sign says 'flux.cpp'"
+    prompt = "a lovely cat holding a sign says 'krea2.cpp'"
 
     # @input {"type":"integer","label":"Seed"}
     seed = 42
     # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cuda"
     # @input {"type":"integer","label":"Width"}
-    width = 512
+    width = 1024
     # @input {"type":"integer","label":"Height"}
-    height = 512
+    height = 1024
 
     # @input {"type":"integer","label":"Steps","min":1}
-    steps = 20
+    steps = 8
     # @input {"type":"sampler","label":"Method"}
     method = "euler"
     # @input {"type":"scheduler","label":"Scheduler"}
-    scheduler = "flux"
+    scheduler = "discrete"
 }
 
 fn main() {
-    base_model = load_dit(model_path, family = "flux")
-    text = load_text_encoder(clip_l_path, backend = "cpu", clip_l_path = clip_l_path, family = "flux", t5_path = t5_path)
-    vae = load_vae(vae_path, family = "flux")
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "krea2", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
+    text = load_text_encoder(text_path, family = "krea2", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "krea2", params_backend = "cpu")
 
-    lora_0 = load_lora(lora_0_path)
-    model = apply_lora(base_model, lora_0)
     base = tensor::zeros(latent_shape(vae, width = width, height = height))
     condition = encode_prompt(text, prompt, width = width, height = height)
     predict = predictor(model, condition)

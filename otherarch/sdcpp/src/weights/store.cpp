@@ -37,13 +37,15 @@ namespace sd::weights {
         return added;
     }
 
-    void WeightStore::adopt_storage(ggml_backend_buffer_t buffer, const LoadedTensors& tensors) {
+    void WeightStore::adopt_storage(ggml_backend_buffer_t buffer, const LoadedTensors& tensors, HostPin* pin) {
         auto storage = std::make_unique<ParamsStorageBlock>();
         storage->states.reserve(tensors.size());
         for (const auto& [state, _] : tensors)
             storage->states.push_back(state);
         auto* block = add_storage(std::move(storage));
         block->buffer = buffer;
+        if (pin)
+            block->pin = std::move(*pin);
         ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         for (const auto& [state, source] : tensors) {
             state->tensor->buffer = source->buffer;
@@ -88,6 +90,7 @@ namespace sd::weights {
     void WeightStore::replace_storage_buffer(ParamsStorageBlock& block, ggml_backend_buffer_t buffer, ggml_backend_t location) {
         for (auto* state : block.states)
             state->move_to(location);
+        block.pin = {};
         ggml_backend_buffer_free(block.buffer);
         block.buffer = buffer;
     }
@@ -237,6 +240,7 @@ namespace sd::weights {
                       ggml_backend_buffer_get_size(block.buffer) / (1024.0 * 1024.0),
                       ggml_backend_buffer_is_host(block.buffer) ? "RAM" : "VRAM",
                       block.states.size(), ggml_backend_buffer_name(block.buffer));
+            block.pin = {};
             ggml_backend_buffer_free(block.buffer);
             block.buffer = nullptr;
         }

@@ -92,6 +92,7 @@ namespace sd::weights {
     struct PrefetchJob::HostBatch {
         std::unique_ptr<ggml_context, decltype(&ggml_free)> context{nullptr, ggml_free};
         std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
+        HostPin pin;
         std::unique_ptr<ggml_context, decltype(&ggml_free)> read_ahead_context{nullptr, ggml_free};
         std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> read_ahead_buffer{nullptr, ggml_backend_buffer_free};
         PrefetchReservations::Reservation memory;
@@ -185,6 +186,7 @@ namespace sd::weights {
     }
 
     void PrefetchJob::HostBatch::reset_buffers() {
+        pin = {};
         buffer.reset();
         read_ahead_buffer.reset();
         // Failed multi-buffer allocation can leave tensor bindings to freed buffers.
@@ -303,14 +305,16 @@ namespace sd::weights {
             group->buffers.push_back(std::move(staging));
             first = last;
         }
-        if (sd_backend_is(backend, "Vulkan")) {
+        if (sd_backend_is(backend, "Vulkan") || sd_backend_uses_host_registration(backend)) {
             const auto pinned = sd_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
             for (auto* state : states) {
                 const auto& entry = entries_.at(state);
-                if (WeightTransfer::needs_vulkan_staging(entry.merged ? entry.merged->tensor : *state->tensor, pinned)) {
+                const auto& source = entry.merged ? entry.merged->tensor : *state->tensor;
+                auto* pin = state->host_pin(entry.merged.get());
+                if (pin)
+                    policy.pin_host(*state, source.buffer, *pin);
+                if (WeightTransfer::needs_host_staging(source, pinned, pin && pin->registered_for(backend)))
                     group->phase = UploadPhase::AfterCompute;
-                    break;
-                }
             }
         }
         uploads_.push_back(std::move(group));
@@ -360,7 +364,8 @@ namespace sd::weights {
         const auto pinned = sd_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
         const auto cpu = ggml_backend_cpu_buffer_type();
         const auto scratch = plan.file_scratch;
-        const bool use_pinned = pinned && (storage ? storage_type == pinned : !upload.empty());
+        const bool dynamic_pin = sd_backend_uses_host_registration(backend);
+        const bool use_pinned = !dynamic_pin && pinned && (storage ? storage_type == pinned : !upload.empty());
         const auto separate_bytes = context_bytes(cpu, host->read_ahead_context.get());
 
         if (resources.model) {
@@ -398,13 +403,15 @@ namespace sd::weights {
             return;
         }
 
+        if (dynamic_pin && !upload.empty())
+            policy.pin_host(*upload.front(), host->buffer.get(), host->pin);
         size_t bytes = 0, pageable = 0;
         for (auto* buffer : {host->buffer.get(), host->read_ahead_buffer.get()}) {
             if (!buffer)
                 continue;
             const auto size = ggml_backend_buffer_get_size(buffer);
             bytes += size;
-            if (ggml_backend_buffer_get_type(buffer) == cpu)
+            if (ggml_backend_buffer_get_type(buffer) == cpu && (buffer != host->buffer.get() || !host->pin.registration))
                 pageable += size;
         }
         // Separate reservations let an adopted buffer leave the count while read-ahead copies stay.
@@ -412,11 +419,11 @@ namespace sd::weights {
         if (host->read_ahead_buffer)
             host->read_ahead_memory = resources.reservations.reserve_host(ggml_backend_buffer_get_size(host->read_ahead_buffer.get()));
         host->reading_memory = resources.reservations.reserve_read(scratch, pageable);
-        if (ggml_backend_buffer_get_type(host->buffer.get()) != pinned)
+        if (!dynamic_pin && ggml_backend_buffer_get_type(host->buffer.get()) != pinned)
             upload.clear();
 
         host_ = std::move(host);
-        host_->read = resources.reader.enqueue([this, read = std::move(read), bytes, count, stats = segment_transfer_stats()] {
+        host_->read = resources.reader.enqueue([this, &uploader = resources.file_transfers, read = std::move(read), bytes, count, stats = segment_transfer_stats()] {
             const SegmentTransferScope scope(stats);
             const auto start = ggml_time_us();
             auto memory = std::move(host_->reading_memory);
@@ -431,7 +438,7 @@ namespace sd::weights {
                 host_->ready = true;
                 for (const auto& group : uploads_) {
                     if (group->source == PrefetchSource::File) {
-                        WeightTransfer::submit_direct(group->transfer, upload_copies(*group));
+                        uploader.submit(group->transfer, upload_copies(*group));
                         for (const auto& staging : group->buffers)
                             submitted += staging.block->staged_tensors.size();
                     }
@@ -485,7 +492,7 @@ namespace sd::weights {
             // Keep the lock inside the callback so drop_host() can join the reader on failure.
             std::lock_guard<std::mutex> lock(upload_mutex_);
             if (host_->ready)
-                WeightTransfer::submit_direct(group->transfer, upload_copies(*group));
+                resources.file_transfers.submit(group->transfer, upload_copies(*group));
             uploads_.push_back(std::move(group));
         });
     }
@@ -496,12 +503,13 @@ namespace sd::weights {
             for (const auto& [state, destination] : staging.block->staged_tensors) {
                 auto& entry = entries_.at(state);
                 if (group.source == PrefetchSource::File) {
-                    copies.push_back({entry.host, nullptr, destination});
+                    copies.push_back({entry.host, nullptr, destination, host_->pin.registered_for(group.backend)});
                 } else {
                     const auto* source = entry.merged ? &entry.merged->tensor : state->tensor;
                     entry.expected.epoch = entry.merged ? entry.merged->lora_epoch
                                                         : (state->loaded() ? state->storage_epoch() : UINT64_MAX);
-                    copies.push_back({source, state->params_backend(), destination});
+                    const auto* pin = state->host_pin(entry.merged.get());
+                    copies.push_back({source, state->params_backend(), destination, pin && pin->registered_for(group.backend)});
                 }
             }
         }
@@ -562,7 +570,7 @@ namespace sd::weights {
                        !pair.first->tensor->data && pair.second->buffer == buffer;
             }))
             return false;
-        store.adopt_storage(buffer, tensors);
+        store.adopt_storage(buffer, tensors, host_ && host_->buffer.get() == buffer ? &host_->pin : nullptr);
         return true;
     }
 

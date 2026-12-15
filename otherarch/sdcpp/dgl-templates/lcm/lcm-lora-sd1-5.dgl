@@ -4,8 +4,10 @@
 var {
     # @input {"type":"model","label":"Checkpoint","category":"checkpoints"}
     model_path = "models/checkpoints/v1-5-pruned-emaonly.safetensors"
-    # @input {"type":"text","label":"LoRA 1"}
-    lora_0_path = "models/loras/lcm-lora-sdv1-5.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = ["models/loras/lcm-lora-sdv1-5.safetensors"]
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = [1.0]
 
     # @output {"label":"Output image"}
     output_path = "output/lcm-lora-sd1-5_%05d.png"
@@ -35,8 +37,7 @@ fn main() {
     text = load_text_encoder(model_path, family = "sd1")
     vae = load_vae(model_path, family = "sd1")
 
-    lora_0 = load_lora(lora_0_path)
-    model = apply_lora(base_model, lora_0)
+    model = apply_loras(base_model, load_loras(lora_paths), weights = lora_strengths)
     base = tensor::zeros(latent_shape(vae, width = width, height = height))
     condition = encode_prompt(text, prompt, width = width, height = height)
     predict = predictor(model, condition)

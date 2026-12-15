@@ -10,6 +10,9 @@ Krea2 uses a Krea2 diffusion transformer, the Wan2.1 VAE, and Qwen3-VL 4B as the
 | Krea2 Turbo | [Safetensors](https://huggingface.co/krea/Krea-2-Turbo/tree/main)<br>[GGUF](https://huggingface.co/realrebelai/KREA-2_GGUFs/tree/main/TURBO) | `--diffusion-model` | Choose matching variant |
 | vae | [Safetensors](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/blob/main/split_files/vae/wan_2.1_vae.safetensors) | `--vae` | Use matching VAE |
 | Qwen3-VL 4B | [Safetensors](https://huggingface.co/Comfy-Org/Krea-2/tree/main/text_encoders)<br>[GGUF](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/tree/main) | `--llm` | Use matching text encoder |
+| Qwen3-VL 4B vision projector | [GGUF](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/tree/main) | `--llm_vision` | Required for editing when the text encoder omits vision weights |
+| Ostris Style Reference LoRA | [Safetensors](https://huggingface.co/ostris/krea2_turbo_style_reference) | `--lora-model-dir` | Default LoRA for the Turbo Style Reference template |
+| Identity Edit v1.1 LoRA | [Safetensors](https://huggingface.co/conradlocke/krea2-identity-edit/blob/main/krea2_identity_edit_v1_1.safetensors) | DGL `lora_paths` | Use `krea2_identity_edit_v1_1.safetensors` with the Turbo Identity Edit template |
 
 ## Usage
 
@@ -42,6 +45,33 @@ automatically.
 | Example | Description |
 | --- | --- |
 | [Text to image](../../dgl-templates/krea2/krea2-raw-txt2img.dgl) | Krea2 Raw. |
+| [Turbo text to image](../../dgl-templates/krea2/krea2-turbo-txt2img.dgl) | Krea2 Turbo with INT8 convrot weights, 8 steps without CFG. |
+| [Turbo Style Reference](../../dgl-templates/krea2/krea2-turbo-style-reference.dgl) | Generate in the style of one or two reference images with the Ostris Style Reference LoRA. |
+| [Turbo Identity Edit](../../dgl-templates/krea2/krea2-turbo-identity-edit.dgl) | Place a person in a new setting with Identity Edit v1.1. Optionally supply a scene image. |
+
+Both reference templates look for LoRAs in `models/loras/krea2/`. Set
+`vision_path` to the matching Qwen3-VL projector or an empty string if the
+text encoder includes vision weights.
+
+**Turbo Style Reference** uses the same conditioning as CLI `--ref-image`.
+Set `reference_paths` to one or two images and describe the desired subject
+in `prompt`. The encoder adds the numbered picture labels and sizes each
+image for a 384 × 384 pixel budget. The template uses a separate 1024 × 1024
+pixel budget for the VAE and keeps reference tokens at timestep zero.
+
+**Turbo Identity Edit** uses the current denoising timestep for the clean
+reference tokens. Keep the image markers at the start of `prompt` so Qwen3-VL
+sees the images in the same order as the VAE.
+
+| `reference_paths` order | Example `prompt` |
+| --- | --- |
+| Subject | `<image:subject>Show this person reading on a park bench.` |
+| Scene, then subject | `<image:scene><image:subject>Place the person from the second photo in the first scene.` |
+
+`grounding_px` defaults to 768 pixels on the longest side for Qwen3-VL.
+The VAE input is center-cropped to the output aspect ratio and resized to
+the target resolution. Choose a matching aspect ratio to keep the full
+subject in frame.
 
 #### Run a script
 

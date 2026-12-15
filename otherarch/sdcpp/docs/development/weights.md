@@ -214,8 +214,19 @@ Device order:
 RAM order: merged caches oldest first, then weights needed later, then shared
 compute copies, then least recently used.
 
-An evicted merged compute copy is saved to a RAM cache in the compute device's
-pinned host memory when it fits. Segment prefetch uploads a current cache
+CUDA and HIP register CPU allocations on demand. Each storage block or merged
+cache owns one registration across all its aliases. A prefetched file batch
+transfers its registration to the store on adoption. The execution thread
+registers the buffer before an early upload can be queued by the reader.
+An out-of-memory result runs the RAM planner over registrations in the same
+backend. The current component, components needed as soon or sooner, leased
+weights and outstanding prefetch sources stay registered. Unregistration
+preserves addresses, contents and RAM accounting. After reclaim the runner
+retries once. A failed block stays pageable for the rest of the phase to avoid
+repeating registration on each sampling step.
+
+An evicted merged compute copy is saved to a RAM cache when it fits.
+Segment prefetch uploads a current cache
 asynchronously, like an offloaded original, and the uploaded copy keeps the
 cache's LoRA version. An INT8 weight is prefetched from its cache only together
 with its scale; otherwise it stages synchronously. An upload of an original
@@ -307,7 +318,7 @@ for CUDA params. It can queue a new upload from a ready CPU block as device
 capacity becomes available.
 
 When a batch reaches the next segment, the execution thread can allocate
-its device destination if the host buffer is pinned and capacity permits.
+its device destination if the upload path supports the host buffer and capacity permits.
 If the read has finished, the execution thread queues the upload. Otherwise
 the reader queues it when the read completes, then starts the next read.
 Reclaim can release a speculative device allocation while keeping its host
