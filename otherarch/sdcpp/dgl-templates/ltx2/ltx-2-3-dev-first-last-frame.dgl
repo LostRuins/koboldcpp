@@ -12,6 +12,10 @@ var {
     vae_path = "models/vae/ltx-2.3-22b-dev_video_vae.safetensors"
     # @input {"type":"model","label":"Audio VAE","category":"vae"}
     audio_vae_path = "models/vae/ltx-2.3-22b-dev_audio_vae.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @input {"type":"image","label":"First frame"}
     first_frame_path = "input/start_image.png"
@@ -86,7 +90,9 @@ fn main() {
     first_frame = image::load(first_frame_path)
     last_frame = image::load(last_frame_path)
 
-    model = load_dit(model_path, family = "ltxav", params_backend = "cpu")
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "ltxav", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
     text = load_text_encoder(text_path, connectors_path = connectors_path, family = "ltxav", params_backend = "cpu", projection_path = model_path)
     vae = load_vae(vae_path, family = "ltxav", params_backend = "cpu")
 

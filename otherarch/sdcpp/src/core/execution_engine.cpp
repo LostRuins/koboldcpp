@@ -499,7 +499,7 @@ namespace sd {
         ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
 #endif
         if (status == GGML_STATUS_SUCCESS) {
-            // Vulkan's pageable uploads fill host staging buffers on this thread.
+            // Pageable uploads fill host staging buffers on this thread.
             weights.submit_queued(sd::weights::UploadPhase::AfterCompute);
             if (model_prefetch && !sd_backend_is_cpu(session_.backend_))
                 manager_->residency().prefetch_next_model();

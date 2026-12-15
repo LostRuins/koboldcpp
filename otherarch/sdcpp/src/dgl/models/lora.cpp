@@ -87,7 +87,10 @@ namespace sd::dgl::models {
         if (ready_)
             return true;
         std::vector<ModelManager::LoraSpec> specs;
+        std::set<std::string> optional_paths;
+        std::set<std::string> strict_paths;
         for (const auto& binding : config.bindings) {
+            (binding.require_match ? strict_paths : optional_paths).insert(binding.file->path);
             ModelManager::LoraSpec spec;
             spec.path       = binding.file->path;
             spec.multiplier = binding.weight;
@@ -106,6 +109,7 @@ namespace sd::dgl::models {
         const auto names     = weights->tensor_names();
         std::vector<std::shared_ptr<LoraModel>> models;
         std::set<std::string> targets;
+        std::vector<ModelManager::LoraSpec> matched;
         for (auto& spec : specs) {
             auto model = std::make_shared<LoraModel>(spec.path, backend, params_backend, weights, spec.file_id,
                                                      version, residency, backends.params_backend_follows_runtime(module));
@@ -127,13 +131,18 @@ namespace sd::dgl::models {
                     }
                 }
             }
-            if (!matches)
-                throw std::runtime_error("LoRA '" + spec.path + "' has no matching model weights");
+            if (!matches) {
+                if (!optional_paths.count(spec.path) || strict_paths.count(spec.path))
+                    throw std::runtime_error("LoRA '" + spec.path + "' has no matching model weights");
+                LOG_INFO("LoRA '%s' has no weights for %s, skipping", spec.path.c_str(), sd_backend_module_name(module));
+                continue;
+            }
             model->multiplier = spec.multiplier;
             spec.prepared     = model;
+            matched.push_back(spec);
             models.push_back(std::move(model));
         }
-        if (!weights->set_loras(merge_weights ? std::move(specs) : std::vector<ModelManager::LoraSpec>{},
+        if (!weights->set_loras(merge_weights ? std::move(matched) : std::vector<ModelManager::LoraSpec>{},
                                 version, merge_weights ? std::move(targets) : std::set<std::string>{}))
             return false;
         if (!merge_weights && !models.empty())

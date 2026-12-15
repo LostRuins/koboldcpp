@@ -6,6 +6,10 @@ var {
     model_path = "models/Ideogram-4.6-dev/transformer/diffusion_pytorch_model.safetensors.index.json"
     # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
     # @input {"type":"text","label":"VAE"}
     vae_path = "models/Ideogram-4.6-dev/vae/diffusion_pytorch_model.safetensors"
     # @input {"type":"image","label":"Reference"}
@@ -26,7 +30,9 @@ var {
 }
 
 fn main() {
-    model = load_dit(model_path, family = "ideogram4_6", params_backend = "cpu")
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "ideogram4_6", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
     text = load_text_encoder(text_path, family = "ideogram4_6", params_backend = "cpu")
     vae = load_vae(vae_path, family = "ideogram4_6", params_backend = "cpu")
 

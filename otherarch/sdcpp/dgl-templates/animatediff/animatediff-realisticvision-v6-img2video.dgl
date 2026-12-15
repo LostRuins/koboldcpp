@@ -6,9 +6,13 @@ var {
     weights = "models/checkpoints/realisticVisionV60B1.safetensors"
     # @input {"type":"model","label":"Motion module","category":"motion_modules"}
     model_path = "models/motion_modules/mm_sd15_v3.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @input {"type":"image","label":"Input image"}
-    input_path = "output/init.png"
+    input_path = "input/cat_with_sd_cpp_42.png"
     # @output {"label":"Output video"}
     output_path = "output/animatediff-realisticvision-v6-img2video_%05d.avi"
 
@@ -41,10 +45,13 @@ var {
 }
 
 fn main() {
-    base_unet = load_unet(weights)
+    loras = load_loras(lora_paths)
+    original_unet = load_unet(weights)
+    base_unet = apply_loras(original_unet, loras, weights = lora_strengths)
     motion = animatediff::load(model_path)
     unet = animatediff::apply(base_unet, motion)
-    text = load_text_encoder(weights)
+    base_text = load_text_encoder(weights)
+    text = apply_loras(base_text, loras, weights = lora_strengths, require_match = false)
     vae = load_vae(weights)
     source = tensor::interpolate(image::load(input_path), size = [width, height], axes = [1, 2])
     encode_rng = make_rng("cuda", seed = seed)

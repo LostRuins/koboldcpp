@@ -18,7 +18,7 @@
 namespace sd::weights {
     using HostWeightCopies = WeightCopies;
 
-    Snapshot Residency::residency_snapshot(const Request& plan, ggml_backend_t backend) const {
+    Snapshot Residency::residency_snapshot(const Request& plan, ggml_backend_t backend, const HostPins* pins) const {
         using namespace sd::weights;
         const auto tier = plan.tier;
         Snapshot snapshot;
@@ -52,7 +52,7 @@ namespace sd::weights {
             return copy;
         };
         for (const auto& block : store_.compute_blocks()) {
-            if (!in_tier(block->buffer) || block->staged_tensors.empty())
+            if (pins || !in_tier(block->buffer) || block->staged_tensors.empty())
                 continue;
             Allocation allocation{reinterpret_cast<uintptr_t>(block->buffer), tier, AllocationKind::Compute,
                                   ggml_backend_buffer_get_size(block->buffer)};
@@ -66,10 +66,10 @@ namespace sd::weights {
             snapshot.allocations.push_back(std::move(allocation));
         }
         for (const auto& block : store_.storage_blocks()) {
-            if (!in_tier(block->buffer) || block->states.empty())
+            const auto id = reinterpret_cast<uintptr_t>(block->buffer);
+            if (!in_tier(block->buffer) || block->states.empty() || (pins && !pins->count(id)))
                 continue;
-            Allocation allocation{reinterpret_cast<uintptr_t>(block->buffer), tier, AllocationKind::Storage,
-                                  ggml_backend_buffer_get_size(block->buffer)};
+            Allocation allocation{id, tier, AllocationKind::Storage, ggml_backend_buffer_get_size(block->buffer)};
             // Loader-retained mappings cannot be reclaimed by freeing a device block.
             allocation.fixed = !host && !block->mmap_tensor_stores.empty();
             // A block still being filled holds no copy yet; it stays until its read completes or rolls back.
@@ -78,6 +78,11 @@ namespace sd::weights {
             for (auto* state : block->states) {
                 if (!state)
                     continue;
+                // Unregistration preserves in-place merges that cannot be reloaded from disk.
+                if (pins) {
+                    allocation.copies.push_back(copy_of(state));
+                    continue;
+                }
                 auto copy    = copy_of(state);
                 copy.movable = !state->sources.empty() && !state->tensor->view_src &&
                                (host || (!state->split_buffer_type && state->usage_op != GGML_OP_CUSTOM));
@@ -109,22 +114,89 @@ namespace sd::weights {
                 if (!state->cached_lora())
                     continue;
                 const auto buffer = state->cached_lora()->tensor.buffer;
+                const auto id     = reinterpret_cast<uintptr_t>(buffer);
+                if (pins && !pins->count(id))
+                    continue;
                 auto& allocation  = caches[buffer];
-                allocation.id     = reinterpret_cast<uintptr_t>(buffer);
+                allocation.id     = id;
                 allocation.tier   = Tier::Host;
                 allocation.kind   = AllocationKind::MergedCache;
                 allocation.bytes  = ggml_backend_buffer_get_size(buffer);
-                allocation.fixed |= lora_batch_spills_ && lora_batch_spills_->count(state.get());
                 auto copy = copy_of(state.get());
-                // A staged weight already holds its merged copy on the device.
-                copy.superseded = state->staged();
-                copy.leased     = false;
+                if (!pins) {
+                    allocation.fixed |= lora_batch_spills_ && lora_batch_spills_->count(state.get());
+                    // A staged weight already holds its merged copy on the device.
+                    copy.superseded = state->staged();
+                    copy.leased     = false;
+                }
                 allocation.copies.push_back(copy);
             }
             for (auto& entry : caches)
                 snapshot.allocations.push_back(std::move(entry.second));
         }
         return snapshot;
+    }
+
+    size_t Residency::reclaim_pins(const TensorState& state, size_t bytes) {
+        HostPins pins;
+        for (const auto& block : store_.storage_blocks()) {
+            if (block->pin.registered_for(state.compute_backend))
+                pins.emplace(reinterpret_cast<uintptr_t>(block->buffer), &block->pin);
+        }
+        for (const auto& other : store_.tensor_states()) {
+            const auto& cached = other->cached_lora();
+            if (cached && cached->pin && cached->pin->registered_for(state.compute_backend))
+                pins.emplace(reinterpret_cast<uintptr_t>(cached->tensor.buffer), cached->pin);
+        }
+        if (pins.empty())
+            return 0;
+
+        Request request;
+        request.tier = Tier::Host;
+        const auto next = next_weight_use(state);
+        request.filter = [&](const Allocation& allocation) {
+            for (const auto& copy : allocation.copies) {
+                if (copy.resource == reinterpret_cast<ResourceId>(state.resource) ||
+                    (!planned_next_use_.empty() && copy.next_use <= next))
+                    return false;
+            }
+            return true;
+        };
+        size_t released = 0;
+        for (const auto& action : sd::weights::plan_reclaim(residency_snapshot(request, nullptr, &pins), request)) {
+            auto& pin = *pins.at(action.allocation);
+            if (!pin.registration->release())
+                continue;
+            pin = {};
+            released += action.bytes;
+            if (released >= bytes)
+                break;
+        }
+        return released;
+    }
+
+    void Residency::pin_host(const TensorState& state, ggml_backend_buffer_t buffer, HostPin& pin) {
+        // Don't retry a pageable block at every denoising step under sustained pressure.
+        if (pin.registration || pin.attempt == pin_epoch_ || !buffer ||
+            ggml_backend_buffer_get_type(buffer) != ggml_backend_cpu_buffer_type() ||
+            !sd_backend_uses_host_registration(state.compute_backend))
+            return;
+        pin.attempt = pin_epoch_;
+        auto registration = std::make_unique<SDHostRegistration>();
+        const auto bytes = ggml_backend_buffer_get_size(buffer);
+        auto status = registration->acquire(state.compute_backend, buffer);
+        if (status == SDHostRegistration::Result::OutOfMemory) {
+            const auto released = reclaim_pins(state, bytes);
+            if (released) {
+                LOG_VERBOSE("weight residency unregistered %.2f MiB of idle host weights for %.2f MiB on %s",
+                            released / (1024.0 * 1024.0), bytes / (1024.0 * 1024.0), ggml_backend_name(state.compute_backend));
+                status = registration->acquire(state.compute_backend, buffer);
+            }
+        }
+        if (status == SDHostRegistration::Result::Success)
+            pin.registration = std::move(registration);
+        else
+            LOG_DEBUG("weight residency kept %.2f MiB pageable on %s", bytes / (1024.0 * 1024.0), ggml_backend_name(state.compute_backend));
     }
 
     bool Residency::evict_host_weight_block(const std::unordered_set<TensorState*>& protected_states,
@@ -293,6 +365,8 @@ namespace sd::weights {
     }
 
     void Residency::evict_session_copies(const std::vector<ggml_tensor*>& tensors) {
+        if (planned_next_use_.empty())
+            ++pin_epoch_;
         std::unordered_set<TensorState*> targets;
         std::set<ggml_backend_t> backends;
         // Session cleanup may follow unregistration, after tensor metadata has been freed.

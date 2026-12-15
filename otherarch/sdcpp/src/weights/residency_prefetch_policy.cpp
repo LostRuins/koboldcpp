@@ -147,7 +147,8 @@ namespace sd::weights {
             file_budget = std::min(file_budget, MAX_WEIGHT_BLOCK_BYTES);
         else
             file_budget = 0;
-        auto info = plan_prefetch_batch(candidates, file_budget);
+        auto info = plan_prefetch_batch(candidates, file_budget,
+                                        sd_backend_uses_host_registration(compute_backend) ? HOST_WEIGHT_BLOCK_BYTES : SIZE_MAX);
         for (auto& entry : info.entries) {
             if (entry.source != PrefetchSource::File)
                 continue;
