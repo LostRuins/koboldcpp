@@ -648,7 +648,7 @@ struct LLMEmbedder : public Conditioner {
                                       const ConditionerParams& params) override {
         ConditionerParams conditioner_params = params;
         sd::PromptInput prompt_with_references;
-        if (version == VERSION_MOSS_IMAGE && params.ref_images && !params.ref_images->empty()) {
+        if ((version == VERSION_MOSS_IMAGE || sd_version_is_krea2(version)) && params.ref_images && !params.ref_images->empty()) {
             for (size_t i = 0; i < params.ref_images->size(); ++i) {
                 const auto& source = (*params.ref_images)[i];
                 const auto width = source.shape()[0], height = source.shape()[1];
@@ -1104,44 +1104,6 @@ struct LLMEmbedder : public Conditioner {
             out_layers                       = {2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35};
 
             prompt = system_prefix("<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n");
-            if (llm->enable_vision && conditioner_params.ref_images != nullptr && !conditioner_params.ref_images->empty()) {
-                std::string img_prompt        = "";
-                const std::string placeholder = "<|image_pad|>";
-                for (int i = 0; i < conditioner_params.ref_images->size(); i++) {
-                    const auto& image = (*conditioner_params.ref_images)[i];
-                    const int factor  = llm->config.vision.patch_size * llm->config.vision.spatial_merge_size;
-                    int height        = static_cast<int>(image.shape()[1]);
-                    int width         = static_cast<int>(image.shape()[0]);
-
-                    int h_bar = std::max(factor,
-                                         static_cast<int>(std::round(static_cast<double>(height) / factor)) * factor);
-                    int w_bar = std::max(factor,
-                                         static_cast<int>(std::round(static_cast<double>(width) / factor)) * factor);
-
-                    LOG_VERBOSE("resize conditioner ref image %d from %dx%d to %dx%d", i, height, width, h_bar, w_bar);
-
-                    auto resized_image = clip_preprocess(image, w_bar, h_bar);
-                    auto image_embed   = llm->encode_image(n_threads, resized_image, false);
-                    if (image_embed.empty())
-                        return {};
-
-                    std::string image_prefix = prompt + img_prompt + "Picture " + std::to_string(i + 1) + ": <|vision_start|>";
-                    std::vector<int> prefix_tokens;
-                    if (!tokenizer->encode(image_prefix, prefix_tokens, nullptr)) {
-                        return {};
-                    }
-                    int image_embed_idx = static_cast<int>(prefix_tokens.size());
-                    for (const auto& previous_image : image_embeds) {
-                        image_embed_idx += static_cast<int>(previous_image.second.shape()[1]) - 1;
-                    }
-                    image_embeds.emplace_back(image_embed_idx, image_embed);
-
-                    img_prompt += "Picture " + std::to_string(i + 1) + ": <|vision_start|>";
-                    img_prompt += placeholder;
-                    img_prompt += "<|vision_end|>";
-                }
-                prompt += img_prompt;
-            }
 
             prompt_attn_range.first = static_cast<int>(prompt.size());
             prompt += conditioner_params.text;

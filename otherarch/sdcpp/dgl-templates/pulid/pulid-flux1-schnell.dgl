@@ -7,11 +7,15 @@ var {
     # @input {"type":"model","label":"PuLID","category":"pulid"}
     pulid_path = "models/pulid/pulid_flux_v0.9.1.safetensors"
     # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
-    encoder_path = "models/text_encoders/t5xxl_fp16.safetensors"
+    encoder_path = "models/clip/t5xxl_fp16.safetensors"
     # @input {"type":"model","label":"CLIP-L","category":"text_encoders"}
-    clip_l_path = "models/text_encoders/clip_l.safetensors"
+    clip_l_path = "models/clip/clip_l.safetensors"
     # @input {"type":"model","label":"VAE","category":"vae"}
-    vae_path = "models/vae/ae.safetensors"
+    vae_path = "models/vae/ae.sft"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @input {"type":"text","label":"Identity"}
     identity_path = "input/source.npy"
@@ -37,9 +41,11 @@ var {
 }
 
 fn main() {
-    dit = load_dit(dit_path)
+    loras = load_loras(lora_paths)
+    base_dit = load_dit(dit_path)
+    dit = apply_loras(base_dit, loras, weights = lora_strengths)
     pulid = pulid::load(pulid_path)
-    text = load_text_encoder(encoder_path, family = "flux", clip_l_path = clip_l_path, backend = "cpu")
+    text = load_text_encoder(encoder_path, family = "flux", clip_l_path = clip_l_path)
     vae = load_vae(vae_path, family = "flux")
     identity = tensor::load(identity_path)
     condition = pulid::apply(encode_prompt(text, prompt), pulid, identity, strength = 1.0)

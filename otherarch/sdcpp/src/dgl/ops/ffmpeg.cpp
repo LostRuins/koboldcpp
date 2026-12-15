@@ -198,11 +198,22 @@ namespace sd::dgl::ops {
                 const auto filter = "fps=" + std::to_string(fps_num) + "/" + std::to_string(fps_den) + ":round=up:start_time=0";
                 output.insert(output.end(), {"-vf", filter});
             }
-            output.insert(output.end(), {"-vsync", "1"});
+            const auto sync_option = output.size();
+            output.insert(output.end(), {"-fps_mode", "cfr"});
             if (max_frames)
                 output.insert(output.end(), {"-frames:v", std::to_string(max_frames)});
             output.insert(output.end(), {"-f", "avi", "pipe:1"});
-            const auto converted = convert_input(input, output, media_decode_limit * 2);
+            FFmpegOutput converted;
+            try {
+                converted = convert_input(input, output, media_decode_limit * 2);
+            } catch (const std::runtime_error& e) {
+                // FFmpeg before 5.1 lacks -fps_mode. AVI defaults to variable frame rate.
+                if (!std::strstr(e.what(), "Unrecognized option 'fps_mode'"))
+                    throw;
+                output[sync_option]     = "-vsync";
+                output[sync_option + 1] = "1";
+                converted               = convert_input(input, output, media_decode_limit * 2);
+            }
             if (!converted.available)
                 throw;
             MediaInput avi(converted.bytes);
