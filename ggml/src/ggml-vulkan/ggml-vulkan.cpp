@@ -2794,6 +2794,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         bool create_aligned = true, bool pin_subgroup_to_warp = false, bool create_aligned_k_tail = false
     ) {
         GGML_ASSERT(!key.stream_k || (!key.mul_mat_id && param_count == 3 && push_constant_size == sizeof(vk_mat_mat_push_constants) && create_aligned));
+        // Legacy AMD GCN drivers can fail to compile aligned IQ4_XS matmul shaders.
+        if (!key.stream_k && key.type_a == GGML_TYPE_IQ4_XS && device->architecture == AMD_GCN && !device->fp16) {
+            create_aligned = false;
+        }
         // Non-ID matmul shaders declare the Stream-K scratch binding in all specializations.
         if (!key.mul_mat_id) {
             ++param_count;
