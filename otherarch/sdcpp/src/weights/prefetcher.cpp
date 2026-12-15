@@ -158,13 +158,12 @@ namespace sd::weights {
     }
 
     void WeightPrefetcher::schedule_model(size_t phase, uint64_t resource, size_t budget, std::vector<PrefetchCandidate> candidates) {
-        constexpr size_t batch_bytes = 512ULL * 1024 * 1024;
         if (candidates.empty() || !budget || planned(phase, resource))
             return;
         ModelReadPlan window{budget, {}};
         PrefetchResources resources{reservations_, transfers_, file_transfers_, reader_, &window};
         while (!candidates.empty() && window.remaining) {
-            auto plan = plan_prefetch_batch(candidates, std::min(window.remaining, MAX_WEIGHT_BLOCK_BYTES), batch_bytes);
+            auto plan = plan_prefetch_batch(candidates, std::min(window.remaining, MAX_WEIGHT_BLOCK_BYTES), HOST_WEIGHT_BLOCK_BYTES);
             if (plan.entries.empty())
                 break;
             auto job = std::make_unique<PrefetchJob>();
@@ -377,5 +376,7 @@ namespace sd::weights {
         next_model_.finish();
         while (!jobs_.empty())
             jobs_.erase(std::prev(jobs_.end()));
+        transfers_.release();
+        file_transfers_.release();
     }
 }

@@ -6,6 +6,10 @@ var {
     model_path = "models/diffusion_models/model-1k-merge.safetensors"
     # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/qwen_3_4b.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @output {"label":"Output image"}
     output_path = "output/z-image-l2p-txt2img_%05d.png"
@@ -35,7 +39,9 @@ var {
 }
 
 fn main() {
-    model = load_dit(model_path, family = "z_image_l2p", wtype = "bf16")
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "z_image_l2p", wtype = "bf16")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
     text = load_text_encoder(text_path, family = "z_image_l2p", wtype = "bf16")
     vae = load_vae(model_path, family = "z_image_l2p", wtype = "bf16")
 

@@ -36,7 +36,7 @@ Select optional components when required by your checkpoint or task.
 | Example | Description |
 | --- | --- |
 | [Klein: text to image](../../dgl-templates/flux3/flux3-image-klein-txt2img.dgl) | Distilled checkpoint. |
-| [Klein: image editing](../../dgl-templates/flux3/flux3-image-klein-edit.dgl) | Edit a reference image. |
+| [Klein: image editing](../../dgl-templates/flux3/flux3-image-klein-edit.dgl) | Edit with up to 10 reference images. |
 | [Klein Base: text to image](../../dgl-templates/flux3/flux3-image-klein-base-txt2img.dgl) | Base checkpoint. |
 
 #### Run a script

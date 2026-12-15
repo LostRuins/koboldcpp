@@ -7,6 +7,10 @@ var {
     encoder_path = "models/text_encoders/Qwen3-VL-4B-Instruct.gguf"
     # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/flux2_ae.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @output {"label":"Output image"}
     output_path = "output/sefi-image-5b-rl_%05d.png"
@@ -28,7 +32,9 @@ var {
 }
 
 fn main() {
-    dit = load_dit(dit_path)
+    loras = load_loras(lora_paths)
+    base_dit = load_dit(dit_path)
+    dit = apply_loras(base_dit, loras, weights = lora_strengths)
     text = load_text_encoder(encoder_path, family = "sefi_image")
     vae = load_vae(vae_path, family = "sefi_image")
     base = tensor::zeros(latent_shape(vae, width = width, height = height))

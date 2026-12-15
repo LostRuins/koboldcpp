@@ -19,29 +19,39 @@ See [Web UI guide](../../examples/server/README.md#web-ui) for the shared workfl
 
 ### DGL
 
-| Example | Description |
-| --- | --- |
-| [SD 1.5 with LoRA](../../dgl-templates/lora/sd1-5-lora.dgl) | Apply the same LoRA to the UNet and text encoder. |
+Generation scripts in [`dgl-templates`](../dgl/README.md) have empty
+`lora_paths` and `lora_strengths` lists. Add a path and a strength to each
+list to apply a LoRA. SD 1.x, SD 2.x and SDXL scripts apply the LoRAs to the
+UNet and text encoder, skipping a LoRA that has no text encoder weights;
+other scripts apply them to the diffusion model. Wan 2.2
+A14B scripts have separate `high_lora_paths` and `high_lora_strengths` lists
+for the high-noise expert.
 
 #### Run a script
 
-Edit paths, prompts and settings in the script's `var` block, then run from
-the repository root. Paths inside the script resolve from the working directory.
+Edit the lists in the script's `var` block:
+
+```text
+lora_paths = ["models/loras/marblesh.safetensors"]
+lora_strengths = [1.0]
+```
+
+Then run from the repository root. Paths inside the script resolve from the
+working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\lora\sd1-5-lora.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd\sd1-5-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./build/bin/sd-cli -M dgl --script dgl-templates/lora/sd1-5-lora.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl
 ```
 
-Choose another script from the table to run a different task. Add `--check`
-to validate syntax and types without loading weights. See the
+Add `--check` to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
 

@@ -7,14 +7,14 @@ Ideogram 4.6 dev also edits with one or more reference images and runs at CFG sc
 
 | Component | Weights and downloads | CLI option | Requirement |
 | --- | --- | --- | --- |
-| Ideogram4 | [Safetensors](https://huggingface.co/ideogram-ai/ideogram-4-fp8/tree/main/transformer) | `--diffusion-model` | Required |
-| Ideogram4 uncond | [Safetensors](https://huggingface.co/ideogram-ai/ideogram-4-fp8/tree/main/unconditional_transformer) | `--uncond-diffusion-model` | Required |
-| vae | [Safetensors](https://huggingface.co/black-forest-labs/FLUX.2-dev/tree/main) | `--vae` | Use matching VAE |
-| Qwen3-VL-8B-Instruct | [GGUF](https://huggingface.co/unsloth/Qwen3-VL-8B-Instruct-GGUF/tree/main) | `--llm` | Use matching text encoder |
+| Ideogram4 | [Safetensors](https://huggingface.co/ideogram-ai/ideogram-4-fp8/tree/main/transformer) | `--diffusion-model` | Required for Ideogram4|
+| Ideogram4 uncond | [Safetensors](https://huggingface.co/ideogram-ai/ideogram-4-fp8/tree/main/unconditional_transformer) | `--uncond-diffusion-model` | Required for Ideogram4|
 | Ideogram 4.6 dev | [GGUF](https://huggingface.co/leejet/Ideogram-4.6-dev-GGUF), [INT8 ConvRot](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy), [BF16](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev), or [FP8](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-fp8) | `--diffusion-model` | Required for 4.6. For sharded weights, pass the transformer `.safetensors.index.json` and keep its shards beside it. |
-| Ideogram 4.6 VAE | [FLUX.2 VAE](https://huggingface.co/black-forest-labs/FLUX.2-dev/tree/main) as `flux2_ae.safetensors`, or `vae/diffusion_pytorch_model.safetensors` from the 4.6 model repository | `--vae` | Choose one compatible VAE |
+| VAE | [FLUX.2 VAE](https://huggingface.co/black-forest-labs/FLUX.2-dev/tree/main) as `flux2_ae.safetensors`, or `vae/diffusion_pytorch_model.safetensors` from the 4.6 model repository | `--vae` | Choose one compatible VAE |
+| Qwen3-VL-8B-Instruct | [GGUF](https://huggingface.co/unsloth/Qwen3-VL-8B-Instruct-GGUF/tree/main) | `--llm` | Use matching text encoder |
 
-Ideogram 4.6 uses the same Qwen3-VL-8B-Instruct text encoder. Accept the access terms on Hugging Face to download the official weights.
+
+Ideogram 4.6 uses the same VAE and Qwen3-VL-8B-Instruct text encoder as Ideogram4. Accept the access terms on Hugging Face to download the official weights.
 
 ### Use original FP8 weights
 

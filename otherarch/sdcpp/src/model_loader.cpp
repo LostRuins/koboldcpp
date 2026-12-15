@@ -1016,6 +1016,22 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
     model_files_processed = true;
 }
 
+// Alignment a tensor's file offset needs to be read in place from the mapping.
+// A CPU buffer reads the element type, so its size is enough (4 for block types).
+// A GPU device buffer over the mapping (Metal) is read by kernels that load F16 and BF16
+// weights as half4/half4x4 and bfloat4/bfloat4x4 and F32 weights as float4/float4x4, which
+// Metal wants aligned to 8 and 16 bytes (Metal Shading Language specification 4.1,
+// tables 2.3 and 2.5).
+static size_t mmap_required_alignment(ggml_type type, bool device_buffer) {
+    if (device_buffer && (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16)) {
+        return 8;
+    }
+    if (device_buffer && type == GGML_TYPE_F32) {
+        return 16;
+    }
+    return ggml_is_quantized(type) ? 4 : ggml_type_size(type);
+}
+
 std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
                                                        std::set<std::string> ignore_tensors,
                                                        bool writable_mmap,
@@ -1078,6 +1094,7 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
 
         size_t file_mapped_bytes   = 0;
         size_t file_mapped_tensors = 0;
+        size_t misaligned_tensors  = 0;
 
         for (const auto& tensor_storage : file_tensors) {
             const std::string& name = tensor_storage.name;
@@ -1123,6 +1140,14 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
                 continue;
             }
 
+            // Safetensors only aligns the header to 8 bytes and sets no alignment per tensor.
+            // A tensor below the alignment its readers need is left to load_tensors, which copies it.
+            size_t required_align = mmap_required_alignment(tensor_storage.type, device != nullptr);
+            if (required_align > 1 && tensor_offset % required_align != 0) {
+                misaligned_tensors++;
+                continue;
+            }
+
             ggml_backend_buffer_t buf_mmap = buffer_for_file();
             if (buf_mmap == nullptr) {
                 break;
@@ -1133,6 +1158,11 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
 
             file_mapped_bytes += tensor_size;
             file_mapped_tensors++;
+        }
+
+        if (misaligned_tensors > 0) {
+            LOG_WARN("mmap: %zu tensors of '%s' are not aligned for in-place reads, they are copied instead of mapped",
+                     misaligned_tensors, fdata.path.c_str());
         }
 
         if (file_mapped_bytes > 0) {

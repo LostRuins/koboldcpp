@@ -102,7 +102,7 @@ For example:
 .\bin\Release\sd-cli.exe `
   --diffusion-model ..\models\diffusion_models\chroma-unlocked-v40-q8_0.gguf `
   --vae ..\models\vae\ae.sft `
-  --t5xxl ..\models\text_encoders\t5xxl_fp16.safetensors `
+  --t5xxl ..\models\clip\t5xxl_fp16.safetensors `
   --model-args chroma_use_dit_mask=false `
   -p "a lovely cat holding a sign says 'chroma.cpp'" `
   --cfg-scale 4.0 `
@@ -117,7 +117,7 @@ For example:
 ./bin/sd-cli \
   --diffusion-model ../models/diffusion_models/chroma-unlocked-v40-q8_0.gguf \
   --vae ../models/vae/ae.sft \
-  --t5xxl ../models/text_encoders/t5xxl_fp16.safetensors \
+  --t5xxl ../models/clip/t5xxl_fp16.safetensors \
   --model-args chroma_use_dit_mask=false \
   -p "a lovely cat holding a sign says 'chroma.cpp'" \
   --cfg-scale 4.0 \

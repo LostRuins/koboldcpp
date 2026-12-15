@@ -10,6 +10,10 @@ var {
     vision_path = "models/text_encoders/mmproj-Qwen3VL-8B-Instruct-F16.gguf"
     # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/ae.sft"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @input {"type":"image","label":"Reference image"}
     reference_0_path = "input/flux/flux1-dev-q8_0.png"
@@ -57,7 +61,9 @@ fn main() {
     width = tensor::shape(reference_0)[1]
     height = tensor::shape(reference_0)[2]
 
-    model = load_dit(model_path, family = "boogu_image", params_backend = "cpu")
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "boogu_image", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
     text = load_text_encoder(text_path, family = "boogu_image", params_backend = "cpu", vision_path = vision_path)
     vae = load_vae(vae_path, family = "boogu_image", params_backend = "cpu")
 

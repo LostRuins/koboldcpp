@@ -4,6 +4,10 @@
 var {
     # @input {"type":"model","label":"Checkpoint","category":"checkpoints"}
     model_path = "models/checkpoints/sdxs.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @output {"label":"Output image"}
     output_path = "output/sdxs-512-dreamshaper-txt2img_%05d.png"
@@ -29,8 +33,11 @@ var {
 }
 
 fn main() {
-    model = load_unet(model_path, family = "sdxs_512_ds")
-    text = load_text_encoder(model_path, family = "sdxs_512_ds")
+    loras = load_loras(lora_paths)
+    base_model = load_unet(model_path, family = "sdxs_512_ds")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
+    base_text = load_text_encoder(model_path, family = "sdxs_512_ds")
+    text = apply_loras(base_text, loras, weights = lora_strengths, require_match = false)
     vae = load_vae(model_path, family = "sdxs_512_ds")
 
     base = tensor::zeros(latent_shape(vae, width = width, height = height))

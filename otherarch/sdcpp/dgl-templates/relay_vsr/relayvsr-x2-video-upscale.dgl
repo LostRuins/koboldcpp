@@ -9,7 +9,7 @@ var {
 
     # @input {"type":"video","label":"Input video"}
     input_path = "input/input.avi"
-    # @output {"label":"Output video"}
+    # @output {"label":"Output video","compare":"input_path"}
     output_path = "output/relayvsr-x2-video-upscale_%05d.avi"
 
     # @input {"type":"integer","label":"Seed"}

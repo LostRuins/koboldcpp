@@ -21,7 +21,8 @@ namespace sd::dgl::models {
 
     struct LoraBinding {
         std::shared_ptr<const LoraFile> file;
-        float weight = 1.0f;
+        float weight       = 1.0f;
+        bool require_match = true;
     };
 
     struct LoraConfig {

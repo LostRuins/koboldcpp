@@ -34,8 +34,8 @@ Select optional components when required by your checkpoint or task.
 | Example | Description |
 | --- | --- |
 | [Qwen Image Edit](../../dgl-templates/qwen_image_edit/qwen-image-edit.dgl) | Edit a reference image. |
-| [Qwen Image Edit 2509](../../dgl-templates/qwen_image_edit/qwen-image-edit-2509.dgl) | Use the 2509 checkpoint. |
-| [Qwen Image Edit 2511](../../dgl-templates/qwen_image_edit/qwen-image-edit-2511.dgl) | Use the 2511 checkpoint. |
+| [Qwen Image Edit 2509](../../dgl-templates/qwen_image_edit/qwen-image-edit-2509.dgl) | Use the 2509 checkpoint with one or more reference images. |
+| [Qwen Image Edit 2511](../../dgl-templates/qwen_image_edit/qwen-image-edit-2511.dgl) | Use the 2511 checkpoint with one or more reference images. |
 
 #### Run a script
 

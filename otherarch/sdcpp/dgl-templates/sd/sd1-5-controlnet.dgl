@@ -5,6 +5,10 @@ var {
     weights = "models/checkpoints/sd15.safetensors"
     # @input {"type":"model","label":"ControlNet","category":"controlnet"}
     model_path = "models/controlnet/control_openpose-fp16.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @input {"type":"image","label":"Input image"}
     input_path = "input/pose.png"
@@ -32,8 +36,11 @@ var {
 }
 
 fn main() {
-    unet = load_unet(weights)
-    text = load_text_encoder(weights)
+    loras = load_loras(lora_paths)
+    base_unet = load_unet(weights)
+    unet = apply_loras(base_unet, loras, weights = lora_strengths)
+    base_text = load_text_encoder(weights)
+    text = apply_loras(base_text, loras, weights = lora_strengths, require_match = false)
     vae = load_vae(weights)
     control = controlnet::load(model_path, family = "sd1")
     pose = tensor::interpolate(image::load(input_path), size = [width, height], axes = [1, 2])

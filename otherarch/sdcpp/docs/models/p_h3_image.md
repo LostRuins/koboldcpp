@@ -58,7 +58,7 @@ Select optional components when required by your checkpoint or task.
 | Example | Description |
 | --- | --- |
 | [Text to image](../../dgl-templates/p_h3_image/p-h3-image-txt2img.dgl) | P-H3-Image generation. |
-| [Image editing](../../dgl-templates/p_h3_image/p-h3-image-edit.dgl) | Edit a reference image. |
+| [Image editing](../../dgl-templates/p_h3_image/p-h3-image-edit.dgl) | Edit with one or more reference images. |
 
 #### Run a script
 

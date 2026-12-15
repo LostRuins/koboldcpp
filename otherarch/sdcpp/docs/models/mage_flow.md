@@ -34,7 +34,7 @@ Select optional components when required by your checkpoint or task.
 | Example | Description |
 | --- | --- |
 | [Text to image](../../dgl-templates/mage_flow/mage-flow-turbo-txt2img.dgl) | Mage-Flow Turbo. |
-| [Image editing](../../dgl-templates/mage_flow/mage-flow-edit.dgl) | Mage-Flow Edit. |
+| [Image editing](../../dgl-templates/mage_flow/mage-flow-edit.dgl) | Mage-Flow Edit with one or more reference images. |
 
 #### Run a script
 

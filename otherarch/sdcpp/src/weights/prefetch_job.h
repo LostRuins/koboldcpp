@@ -14,6 +14,7 @@ struct PrefetchBuffer;
 
 namespace sd::weights {
     constexpr size_t MAX_WEIGHT_BLOCK_BYTES = 1024ULL * 1024ULL * 1024ULL;
+    constexpr size_t HOST_WEIGHT_BLOCK_BYTES = 512ULL * 1024 * 1024;
 
     enum class UploadPhase { BeforeCompute, AfterCompute };
     // How a prefetched copy becomes a residency copy once its segment runs.
@@ -69,6 +70,7 @@ namespace sd::weights {
         virtual PrefetchPlan plan_prefetch(const std::vector<ggml_tensor*>& tensors, bool files_only) const = 0;
         virtual bool admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states = nullptr) = 0;
         virtual bool admit_device(const DeviceAdmission& device) = 0;
+        virtual void pin_host(const TensorState& state, ggml_backend_buffer_t buffer, HostPin& pin) = 0;
         virtual bool still_current(const TensorState& state, const PrefetchExpectation& expected) const = 0;
     };
 

@@ -43,7 +43,7 @@ var {
 fn main() {
     base_unet = load_unet(weights)
     text = load_text_encoder(weights)
-    vae = load_vae(vae_path, conv_scale = 0.03125, backend = "cpu")
+    vae = load_vae(vae_path, conv_scale = 0.03125)
     photomaker = photomaker::load(model_path, family = "sdxl")
     images = image::load_dir(image_dir)
     identity = tensor::load(embedding_path)

@@ -216,12 +216,21 @@ See [backend selection](./backend.md) for full syntax.
 
 `--offload-to-cpu` keeps the source parameters in system RAM and creates compute-side GPU replicas on demand. Unpinned replicas remain resident for reuse, but automatic graph-cut execution evicts them from the last segment backward when the next weight or compute allocation needs space. Disk-backed parameters follow the same policy without retaining a RAM source copy.
 
+On CUDA and HIP, the runner registers CPU weight buffers for asynchronous
+transfer when it needs them. If registration runs out of memory, the runner
+unregisters idle weights from lower-priority components and retries. Their
+data stays in RAM for reuse. There is no fixed percentage of RAM reserved for
+registration. `--max-ram` counts registered and pageable weights alike.
+
 On AMD Vulkan devices, CPU-offloaded weights use pageable system RAM. Other
 Vulkan devices try to store offloaded weight blocks in `Vulkan_Host` and fall
-back to pageable RAM if pinned memory is unavailable. Prefetch submits a batch
-directly before compute when all its sources can upload without host staging.
-For batches with pageable weights, it submits after compute is queued and uses
-two reusable host staging slots of up to 64 MiB each per device when available.
+back to pageable RAM if pinned memory is unavailable.
+
+On these backends, prefetch can upload pageable weights through two reusable
+host staging slots of up to 64 MiB each per transfer queue. This adds a CPU
+copy. The runner queues the current segment's computation before filling the
+slots for the next segment. If it cannot allocate staging memory, uploads
+from pageable RAM may block.
 
 When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute. On devices that support asynchronous transfer, the runner can upload weights for the next segment with parameters while the current segment computes. No opt-in streaming flag is required.
 

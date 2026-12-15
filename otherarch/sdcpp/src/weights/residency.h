@@ -8,6 +8,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -83,7 +84,10 @@ namespace sd::weights {
         void set_split_devices(ggml_backend_buffer_type_t type, const std::vector<std::pair<ggml_backend_t, size_t>>& devices) {
             split_buffer_devices_[type] = devices;
         }
-        void set_weight_use_priorities(std::map<std::string, size_t> priorities) { planned_next_use_ = std::move(priorities); }
+        void set_weight_use_priorities(std::map<std::string, size_t> priorities) {
+            planned_next_use_ = std::move(priorities);
+            ++pin_epoch_;
+        }
         void set_runtime_memory(std::weak_ptr<RuntimeMemory> memory) { runtime_memory_ = std::move(memory); }
         // A graph runs; sources and LoRA configuration cannot change.
         bool executing() const { return !runtime_owners_.empty(); }
@@ -197,6 +201,8 @@ namespace sd::weights {
         PrefetchPublication file_publication(const TensorState& state) const;
         bool admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states) override;
         bool admit_device(const DeviceAdmission& device) override;
+        void pin_host(const TensorState& state, ggml_backend_buffer_t buffer, HostPin& pin) override;
+        size_t reclaim_pins(const TensorState& state, size_t bytes);
         bool still_current(const TensorState& state, const PrefetchExpectation& expected) const override;
         void protect_prefetched_states(std::unordered_set<TensorState*>& states) const;
 
@@ -268,8 +274,9 @@ namespace sd::weights {
         size_t host_weight_bytes() const;
         // Executes the first RAM reclaim action the planner allows.
         bool evict_host_weight_block(const std::unordered_set<TensorState*>& protected_states, const PriorityLimit* limit);
-        // reload: weights whose device reload size the plan needs, i.e. the request's weights.
-        Snapshot residency_snapshot(const Request& plan, ggml_backend_t backend) const;
+        using HostPins = std::unordered_map<uintptr_t, HostPin*>;
+        // With pins, the planner ranks only these registrations and leaves the RAM copies in place.
+        Snapshot residency_snapshot(const Request& plan, ggml_backend_t backend, const HostPins* pins = nullptr) const;
         bool fits_host_capacity(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) const;
         bool fits_host_capacity_after_prefetch_reclaim(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available);
         bool ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation = true, size_t pending_device_commit = 0, HostCapacityPolicy policy = HostCapacityPolicy::Advisory, const PriorityLimit* limit = nullptr);
@@ -304,6 +311,7 @@ namespace sd::weights {
         // Resources other than the default one that share weights under each key.
         std::map<std::string, size_t> shared_weight_resources_;
         std::map<std::string, size_t> planned_next_use_;
+        uint64_t pin_epoch_ = 1;
         mutable MaxVramAssignment max_vram_;
         size_t max_ram_bytes_ = 0;
         std::string host_memory_error_;

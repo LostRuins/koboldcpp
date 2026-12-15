@@ -6,6 +6,10 @@ var {
     model_path = "models/diffusion_models/Chroma1-Radiance-v0.4-Q8_0.gguf"
     # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/clip/t5xxl_fp16.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @output {"label":"Output image"}
     output_path = "output/chroma1-radiance-v0-4-txt2img_%05d.png"
@@ -35,7 +39,9 @@ var {
 }
 
 fn main() {
-    model = load_dit(model_path, family = "chroma_radiance")
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "chroma_radiance")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
     text = load_text_encoder(text_path, family = "chroma_radiance", t5_path = text_path)
     vae = load_vae(model_path, family = "chroma_radiance")
 

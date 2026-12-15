@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "core/ggml_extend_backend.h"
 #include "ggml-backend.h"
 #include "model_component.h"
 #include "model_loader.h"
@@ -25,10 +26,20 @@ namespace sd::weights {
         ModelFile,
     };
 
+    struct HostPin {
+        std::unique_ptr<SDHostRegistration> registration;
+        uint64_t attempt = 0;
+
+        bool registered_for(ggml_backend_t backend) const {
+            return registration && registration->registered_for(backend);
+        }
+    };
+
     struct CachedLoraWeight {
         ggml_tensor tensor;
         ggml_backend_t compute_backend;
         uint64_t lora_epoch;
+        HostPin* pin = nullptr;
     };
 
     struct ParamsStorageBlock;
@@ -79,6 +90,7 @@ namespace sd::weights {
         bool loaded() const { return storage_copy_ != nullptr; }
         bool staged() const { return compute_copy_ != nullptr; }
         const ParamsStorageBlock* storage_copy() const { return storage_copy_; }
+        HostPin* host_pin(const CachedLoraWeight* merged = nullptr) const;
         const ComputeStagingBlock* compute_copy() const { return compute_copy_; }
         // LoRA epoch of the copy the graph reads; UINT64_MAX means no merge.
         uint64_t applied_epoch() const { return compute_copy_ ? compute_epoch_ : storage_epoch_; }
@@ -127,7 +139,12 @@ namespace sd::weights {
         std::vector<MmapTensorStore> mmap_tensor_stores;
         std::vector<TensorState*> states;
         bool shared = false;
+        HostPin pin;
     };
+
+    inline HostPin* TensorState::host_pin(const CachedLoraWeight* merged) const {
+        return merged ? merged->pin : storage_copy_ && storage_copy_->buffer ? &storage_copy_->pin : nullptr;
+    }
 
     struct ComputeStagingBlock {
         ggml_backend_t compute_backend = nullptr;
@@ -160,7 +177,7 @@ namespace sd::weights {
 
         // A block joins residency when added; its weights bind once their data is loaded.
         ParamsStorageBlock* add_storage(std::unique_ptr<ParamsStorageBlock> block);
-        void adopt_storage(ggml_backend_buffer_t buffer, const LoadedTensors& tensors);
+        void adopt_storage(ggml_backend_buffer_t buffer, const LoadedTensors& tensors, HostPin* pin = nullptr);
         void bind_loaded(const std::vector<TensorState*>& states);
         void bind_loaded(ParamsStorageBlock& block);
         // Binds a sibling to an existing copy of the same weight.

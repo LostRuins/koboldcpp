@@ -71,9 +71,9 @@ For example:
 ```powershell
 .\bin\Release\sd-cli.exe `
   -m ..\models\checkpoints\sd3.5_large.safetensors `
-  --clip_l ..\models\text_encoders\clip_l.safetensors `
-  --clip_g ..\models\text_encoders\clip_g.safetensors `
-  --t5xxl ..\models\text_encoders\t5xxl_fp16.safetensors `
+  --clip_l ..\models\clip\clip_l.safetensors `
+  --clip_g ..\models\clip\clip_g.safetensors `
+  --t5xxl ..\models\clip\t5xxl_fp16.safetensors `
   -p "a lovely cat holding a sign says \`"Stable diffusion 3.5 Large\`"" `
   --cfg-scale 4.5 `
   --sampling-method euler `
@@ -88,9 +88,9 @@ For example:
 ```sh
 ./bin/sd-cli \
   -m ../models/checkpoints/sd3.5_large.safetensors \
-  --clip_l ../models/text_encoders/clip_l.safetensors \
-  --clip_g ../models/text_encoders/clip_g.safetensors \
-  --t5xxl ../models/text_encoders/t5xxl_fp16.safetensors \
+  --clip_l ../models/clip/clip_l.safetensors \
+  --clip_g ../models/clip/clip_g.safetensors \
+  --t5xxl ../models/clip/t5xxl_fp16.safetensors \
   -p "a lovely cat holding a sign says \\\"Stable diffusion 3.5 Large\\\"" \
   --cfg-scale 4.5 \
   --sampling-method euler \
