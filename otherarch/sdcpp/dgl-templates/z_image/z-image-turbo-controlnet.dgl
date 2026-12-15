@@ -9,6 +9,10 @@ var {
     vae_path = "models/vae/ae.sft"
     # @input {"type":"model","label":"ControlNet","category":"controlnet"}
     controlnet_path = "models/controlnet/z-image-control.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
 
     # @input {"type":"image","label":"Input image"}
     input_path = "input/pose.png"
@@ -36,7 +40,9 @@ fn z_image_control_hint(vae, image, rng) {
 }
 
 fn main() {
-    dit = load_dit(dit_path, family = "z_image")
+    loras = load_loras(lora_paths)
+    base_dit = load_dit(dit_path, family = "z_image")
+    dit = apply_loras(base_dit, loras, weights = lora_strengths)
     text = load_text_encoder(encoder_path, family = "z_image")
     vae = load_vae(vae_path, family = "z_image")
     control = controlnet::load(controlnet_path, family = "z_image")

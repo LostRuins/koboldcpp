@@ -74,7 +74,7 @@ Select optional components when required by your checkpoint or task.
 | Example | Description |
 | --- | --- |
 | [Text to image](../../dgl-templates/minimax_h3_image/minimax-h3-image-txt2img.dgl) | MiniMax-H3-Image generation. |
-| [Image editing](../../dgl-templates/minimax_h3_image/minimax-h3-image-edit.dgl) | Edit a reference image. |
+| [Image editing](../../dgl-templates/minimax_h3_image/minimax-h3-image-edit.dgl) | Edit with up to 16 reference images. |
 
 #### Run a script
 
