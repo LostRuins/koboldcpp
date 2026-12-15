@@ -3141,7 +3141,7 @@ def gendefaults_parse_meta_field(value):
         'cache-option': 'cache_options',
         'cache_option': 'cache_options',
         'extra-sample-args': 'extra_sample_args',
-        'ref-image-args': 'ref_image_args',
+        'img2img-fallback': 'img2img_fallback',
     }
     parsed = parse_json_object(value, 'gendefaults') or {}
     result = {}
@@ -3282,9 +3282,6 @@ def sdcpp_native_to_genparams(request):
     sample = sample if isinstance(sample, dict) else {}
     guidance = sample.get('guidance') or {}
     guidance = guidance if isinstance(guidance, dict) else {}
-    ref_image_args = request.get('ref_image_args') or ''
-    if request.get('increase_ref_index'):
-        ref_image_args = ','.join(x for x in (ref_image_args, 'ref_index_mode=increase') if x)
     return {
         'prompt': str(request.get('prompt') or ''),
         'negative_prompt': str(request.get('negative_prompt') or ''),
@@ -3297,7 +3294,7 @@ def sdcpp_native_to_genparams(request):
         'mask': request.get('mask_image') or '',
         'extra_images': request.get('ref_images') or [],
         'lora': request.get('lora') or [],
-        'ref_image_args': ref_image_args,
+        'img2img_fallback': request.get('img2img_fallback', True),
         'sampler_name': sample.get('sample_method', 'default'),
         'scheduler': sample.get('scheduler', 'default'),
         'steps': sample.get('sample_steps', 20),
@@ -3406,7 +3403,7 @@ def sd_build_gen_payload(genparams):
     scheduler = (genparams.get("scheduler") or "default").lower()
     custom_sigmas = genparams.get("custom_sigmas") or cached_sd_custom_sigmas.get(scheduler)
     extra_sample_args = str(genparams.get("extra_sample_args") or "")
-    ref_image_args = str(genparams.get("ref_image_args") or "").strip()
+    img2img_fallback = tryparseint(genparams.get("img2img_fallback", True), 1)
     clip_skip = tryparseint(genparams.get("clip_skip", None), None)
     if clip_skip is not None and clip_skip <= 0:
         clip_skip = None # 0/-1 mean "not set": omit the key
@@ -3477,7 +3474,7 @@ def sd_build_gen_payload(genparams):
         "scheduler": scheduler if scheduler != "default" else None,
         "eta": eta,
         "extra_sample_args": extra_sample_args,
-        "ref_image_args": ref_image_args,
+        "img2img_fallback": bool(img2img_fallback),
         "clip_skip": clip_skip,
         "vid_req_frames": vid_req_frames,
         "vid_fps": vid_fps,
