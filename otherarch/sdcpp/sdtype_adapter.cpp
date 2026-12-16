@@ -2307,18 +2307,26 @@ static std::string dgl_load_vars(const dgl_components& c, const SDLoadParams& lp
 
 static std::string dgl_generation_vars(const SDLoadParams& lp, const SDGenParams& gp) {
     int timestep_limit = sd_field_value_or(gp.shifted_timestep, 0);
+    float cfg_scale = sd_field_value_or(gp.cfg_scale, 7.0f);
+    std::string method = sd_field_value_or(gp.sample_method, std::string{"euler"});
+    // CFG++ samplers (euler_cfg_pp, euler_a_cfg_pp) require a negative branch
+    bool is_cfg_pp = (method == "euler_cfg_pp" || method == "euler_a_cfg_pp");
+    bool use_cfg = (cfg_scale != 1.0f) || is_cfg_pp;
     return std::string{}
         + dgl_var("prompt", sd_field_value_or(gp.prompt, std::string{" "}))
+        + dgl_var("negative_prompt", sd_field_value_or(gp.negative_prompt, std::string{""}))
         + dgl_var("seed",   sd_field_value_or(gp.seed, int64_t(42)))
         + dgl_var("width",  sd_field_value_or(gp.width, 512))
         + dgl_var("height", sd_field_value_or(gp.height, 512))
         + dgl_var("steps",  sd_field_value_or(gp.sample_steps, 20))
-        + dgl_var("method", sd_field_value_or(gp.sample_method, std::string{"euler"}))
+        + dgl_var("method", method)
         + dgl_var("scheduler",          sd_field_value_or(gp.scheduler, std::string{"discrete"}))
         + dgl_var("use_custom_sigmas",  (gp.custom_sigmas.size() >= 2))
         + dgl_var("custom_sigmas",      gp.custom_sigmas)
         + dgl_var("eta",                sd_field_value_or(gp.eta, 1.0f))
         + dgl_var("clip_skip",          sd_field_value_or(gp.clip_skip, -1))
+        + dgl_var("cfg_scale",          cfg_scale)
+        + dgl_var("use_cfg",            use_cfg)
         + dgl_var("use_vae_tiling",     gp.dotile)
         + dgl_var("use_vae_tile_size",  bool(gp.vae_tile_size > 0))
         + dgl_var("tile_size_w",        std::max(gp.vae_tile_size, 0)) // 0 -> default
@@ -2433,7 +2441,18 @@ static constexpr char dgl_generation_block[] = R"(
     base  = tensor::zeros(shape)
     rng   = make_rng(rng_type, seed = seed)
     pos_text = encode_prompt(text, prompt, width = width, height = height, clip_skip = clip_skip)
-    sampling_predict = predictor(unet, pos_text)
+    neg_text = if use_cfg {
+        encode_prompt(text, negative_prompt, width = width, height = height, clip_skip = clip_skip)
+    } else {
+        pos_text
+    }
+    pos_predict = predictor(unet, pos_text)
+    neg_predict = predictor(unet, neg_text)
+    sampling_predict = if use_cfg {
+        cfg(pos_predict, neg_predict, scale = cfg_scale)
+    } else {
+        pos_predict
+    }
     sigmas = if use_custom_sigmas { tensor::vector(custom_sigmas) }
              else {make_sigmas(sampling_predict, latent = base, steps = steps, scheduler = scheduler)}
     start  = add_noise(sampling_predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
@@ -2441,7 +2460,7 @@ static constexpr char dgl_generation_block[] = R"(
         args = { predict = sampling_predict, timestep_limit = timestep_limit }
         predictor(unet, pos_text, transform = nitrofusion_step, transform_args = args)
     } else {
-        predictor(unet, pos_text)
+        sampling_predict
     }
     latent = sample(start, sigmas, predict = predict, method = method, rng = rng, eta = eta)
     tiling = tiling(enabled = use_vae_tiling, tile_size_w = tile_size_w, tile_size_h = tile_size_h)
