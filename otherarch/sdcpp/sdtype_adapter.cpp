@@ -385,7 +385,7 @@ static bool sdjson_get_images(KcppImages& out, const char* key, const nlohmann::
 
 typedef enum {
     DGL_DISABLED,
-    DGL_SHIFTED_TIMESTEP
+    DGL_SDXL
 } dgl_mode_t;
 
 // local intermediate representation of the model loading parameters.
@@ -565,6 +565,8 @@ struct SDGenParams {
     // (default true); doesn't make much sense as a generation parameter, but
     // it's usually set through gendefaults
     int img2img_fallback = SD_UNSET_I32;
+    // force DGL path for SDXL
+    int dgl_sdxl = SD_UNSET_I32;
 
     // request kind and routing, settled by kcpp_resolve_generation_parameters
     // before the upstream sd_*_gen_params structs are built
@@ -2306,10 +2308,10 @@ static std::string dgl_load_vars(const dgl_components& c, const SDLoadParams& lp
 static std::string dgl_generation_vars(const SDLoadParams& lp, const SDGenParams& gp) {
     int timestep_limit = sd_field_value_or(gp.shifted_timestep, 0);
     return std::string{}
-        + dgl_var("prompt", gp.prompt)
-        + dgl_var("seed",   gp.seed)
-        + dgl_var("width",  gp.width)
-        + dgl_var("height", gp.height)
+        + dgl_var("prompt", sd_field_value_or(gp.prompt, std::string{" "}))
+        + dgl_var("seed",   sd_field_value_or(gp.seed, int64_t(42)))
+        + dgl_var("width",  sd_field_value_or(gp.width, 512))
+        + dgl_var("height", sd_field_value_or(gp.height, 512))
         + dgl_var("steps",  sd_field_value_or(gp.sample_steps, 20))
         + dgl_var("method", sd_field_value_or(gp.sample_method, std::string{"euler"}))
         + dgl_var("scheduler",          sd_field_value_or(gp.scheduler, std::string{"discrete"}))
@@ -2493,11 +2495,7 @@ static bool check_dgl_scripts() {
     SDLoadParams lp;
     lp.model_path = "/model.safetensors";
     SDGenParams gp;
-    gp.prompt = "test prompt";
-    gp.seed = 0;
-    gp.width = 1024;
-    gp.height = 1024;
-    gp.sample_steps = 20;
+    // this just validates syntax, so we do not need to check every possible branch
     for (const std::string& script : {dgl_preload_script(lp, VERSION_SDXL), dgl_generation_script(lp, gp, VERSION_SDXL)}) {
         if (sd_dgl_check(script.c_str(), false) != SD_STATUS_OK) {
             printf("KCPP SD: DGL script check failed:\n%s", add_line_numbers(script).c_str());
@@ -3387,6 +3385,7 @@ static const GenBool gen_bool[] = {
     {"remove_limits",     nullptr,                               &SDGenParams::remove_limits},
     {"preview_enabled",   nullptr,                               &SDGenParams::preview_enabled},
     {"img2img_fallback",  nullptr,                               &SDGenParams::img2img_fallback},
+    {"dgl_sdxl",          nullptr,                               &SDGenParams::dgl_sdxl},
 };
 static const GenVecStr gen_vec_str[] = {
     {"ref_audios",        nullptr,                               &SDGenParams::vid_ref_audios},
@@ -3562,21 +3561,12 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
             sd_field_reset(gp.shifted_timestep);
         }
     }
-    gp.dgl_mode = sd_field_is_set(gp.shifted_timestep) ? DGL_SHIFTED_TIMESTEP : DGL_DISABLED;
-    if (gp.dgl_mode == DGL_SHIFTED_TIMESTEP) {
-        if (sample_method == sample_method_t::SAMPLE_METHOD_COUNT) {
-            sample_method = EULER_A_SAMPLE_METHOD;
-        }
+    if (sd_field_is_set(gp.shifted_timestep)) {
         if (scheduler == scheduler_t::SCHEDULER_COUNT) {
             if (gp.custom_sigmas.size() == 0) {
                 scheduler = SGM_UNIFORM_SCHEDULER;
             }
         }
-        // the C API resolves an unset eta per method (src/api/generation_program.cpp),
-        // but the DGL builtin default is a flat 1 (src/dgl/bindings/registration.cpp):
-        // resolve it like sd.cpp, and always pass it, so it is reported
-        // correctly in the generation metadata
-        gp.eta = sd_field_value_or(gp.eta, get_default_eta(sample_method));
         // a custom sigma list already settled the step count (len - 1) and
         // cleared the scheduler in the block above; the recipe step clamp
         // applies to make_sigmas schedules only
@@ -3589,11 +3579,32 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
                 gp.sample_steps = std::clamp(gp.sample_steps, 1, 2);
             }
         }
-        // just for consistency: the script doesn't even support cfg
         if (sd_field_value_or(gp.cfg_scale, 1.0f) != 1.0f) {
             debugprintf("shifted timestep model: forcing cfg to 1");
         }
         gp.cfg_scale = 1.0f;
+    }
+
+    gp.dgl_mode = DGL_DISABLED;
+    const char* dgl_name = nullptr;
+    if (sd_field_is_set(gp.shifted_timestep)) {
+        gp.dgl_mode = DGL_SDXL;
+        dgl_name = "shifted-timestep mode";
+    } else if (sd_field_value_or(gp.dgl_sdxl, 0)) {
+        gp.dgl_mode = DGL_SDXL;
+        dgl_name = "dgl mode";
+    }
+    if (gp.dgl_mode == DGL_SDXL) {
+        // the DGL script has no per-model defaults: settle the sampler the way
+        // the normal path does (SDXL models default to euler_a)
+        if (sample_method == sample_method_t::SAMPLE_METHOD_COUNT) {
+            sample_method = EULER_A_SAMPLE_METHOD;
+        }
+        // the C API resolves an unset eta per method (src/api/generation_program.cpp),
+        // but the DGL builtin default is a flat 1 (src/dgl/bindings/registration.cpp):
+        // resolve it like sd.cpp, and always pass it, so it is reported
+        // correctly in the generation metadata
+        gp.eta = sd_field_value_or(gp.eta, get_default_eta(sample_method));
     }
 
     // drop parameters that are known to have no effect on this model
@@ -3893,16 +3904,18 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         return "KCPP SD: load image from memory failed!";
     }
 
-    if (!gp.is_passthrough && gp.dgl_mode == DGL_SHIFTED_TIMESTEP) {
+    if (!gp.is_passthrough && gp.dgl_mode != DGL_DISABLED) {
+        // check current limitations of the dgl mode
+
         // text-to-image only: media inputs were a viable path pre-DGL, so reject them
         if (gp.is_img2img || gp.img_init_image.valid() || gp.img_mask.valid() ||
                 gp.img_extra_images.size() > 0 ||
                 gp.vid_start_frame.valid() || gp.vid_end_frame.valid()) {
-            return "KCPP SD: shifted-timestep mode is currently supported in text-to-image only";
+            return sd_format("KCPP SD: %s is currently supported in text-to-image only", dgl_name);
         }
         // LoRAs are unsupported in the DGL path
         if (gp.lora_map.items.size() > 0) {
-            return "KCPP SD: LoRAs are currently not supported with shifted-timestep mode";
+            return sd_format("KCPP SD: LoRAs are currently not supported with %s", dgl_name);
         }
     }
 
@@ -4073,12 +4086,16 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         printf("\n[%s] No generation triggered, passthrough mode.\n", get_timestamp_str().c_str());
         fflush(stdout);
     }
-    else if (gp.dgl_mode == DGL_SHIFTED_TIMESTEP)
+    else if (gp.dgl_mode == DGL_SDXL)
     {
 
         std::string ts = get_timestamp_str();
         if (!sd_is_quiet) {
-            printf("\n[%s] Generating Image (DGL shifted-timestep)\n", ts.c_str());
+            if (sd_field_is_set(gp.shifted_timestep)) {
+                printf("\n[%s] Generating Image (DGL shifted-timestep)\n", ts.c_str());
+            } else {
+                printf("\n[%s] Generating Image (DGL)\n", ts.c_str());
+            }
         }
         fflush(stdout);
 
@@ -4102,7 +4119,9 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                 // the extractor does not know about the timestep shift (and,
                 // for a TAE, it sees no load_vae call); fill both in
                 if (jsonresult.is_object()) {
-                    jsonresult["shifted_timestep"] = gp.shifted_timestep;
+                    if (sd_field_is_set(gp.shifted_timestep)) {
+                        jsonresult["shifted_timestep"] = gp.shifted_timestep;
+                    }
                     const std::string& taesd = sd_params->load_params.taesd_path;
                     if (!taesd.empty()) {
                         jsonresult["vae_path"] = friendly_model_name(taesd);
