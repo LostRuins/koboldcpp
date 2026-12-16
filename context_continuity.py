@@ -1,0 +1,636 @@
+"""Backend-independent request/response continuity ledger for Automatic Context Management.
+
+The ledger preserves each explicit user request independently from the assistant's
+results. The browser owns capture and persistence; this module validates and compacts
+the structured ledger without making any particular storage, search, or knowledge-base
+system mandatory.
+
+ContextVault is intentionally not imported or required. Future adapters can implement
+the provider protocols below to index requests and research topics across sessions.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
+
+
+class ContinuityError(RuntimeError):
+    """Continuity data could not be safely normalized or compacted."""
+
+
+SummaryGenerator = Callable[[str, str, str, int], dict[str, Any]]
+TokenCounter = Callable[[str], int]
+
+
+@runtime_checkable
+class ContinuityLedgerProvider(Protocol):
+    """Provider contract for durable ledger storage (IndexedDB is Lite's default)."""
+
+    def load_ledger(self, conversation_id: str) -> Mapping[str, Any] | None:
+        """Load the latest ledger for a logical conversation."""
+        ...
+
+    def save_ledger(self, conversation_id: str, ledger: Mapping[str, Any]) -> str:
+        """Persist a ledger revision and return a stable provider reference."""
+        ...
+
+
+@runtime_checkable
+class ContinuityKnowledgeProvider(Protocol):
+    """Optional cross-session search/index interface for future knowledge adapters.
+
+    A ContextVault adapter can implement these operations in a later integration.
+    ACM's upstream core does not instantiate this protocol or depend on it.
+    """
+
+    def index_request(self, task_id: str, request: Mapping[str, Any], metadata: Mapping[str, Any]) -> None:
+        ...
+
+    def index_result(self, task_id: str, result: Mapping[str, Any], metadata: Mapping[str, Any]) -> None:
+        ...
+
+    def upsert_research_topic(self, topic_id: str, topic: Mapping[str, Any]) -> None:
+        ...
+
+    def search_requests(self, query: str, limit: int = 10) -> Sequence[Mapping[str, Any]]:
+        ...
+
+    def search_research_topics(self, query: str, limit: int = 10) -> Sequence[Mapping[str, Any]]:
+        ...
+
+    def get_task(self, task_id: str) -> Mapping[str, Any] | None:
+        ...
+
+
+@dataclass(frozen=True)
+class ContinuityCompactionConfig:
+    """Bounds for preserving the request/result ledger inside the maintenance reserve."""
+
+    ledger_token_budget: int
+    request_verbatim_max_tokens: int = 512
+    request_summary_output_tokens: int = 320
+    response_summary_output_tokens: int = 448
+    response_chunk_target_tokens: int = 1800
+    request_chunk_target_tokens: int = 1800
+    response_verbatim_max_tokens: int = 128
+    max_tasks: int = 512
+    max_events_per_task: int = 4096
+
+    def validate(self) -> None:
+        if self.ledger_token_budget < 256:
+            raise ContinuityError("Continuity-ledger token budget is too small")
+        if self.request_verbatim_max_tokens < 0:
+            raise ContinuityError("Request verbatim token threshold cannot be negative")
+        if self.request_summary_output_tokens < 64 or self.response_summary_output_tokens < 64:
+            raise ContinuityError("Continuity summary output allowance must be at least 64 tokens")
+        if self.response_chunk_target_tokens < 256 or self.request_chunk_target_tokens < 256:
+            raise ContinuityError("Continuity request/response chunk target is too small")
+        if self.response_verbatim_max_tokens < 0:
+            raise ContinuityError("Response verbatim threshold cannot be negative")
+        if self.max_tasks < 1 or self.max_events_per_task < 1:
+            raise ContinuityError("Continuity record limits must be positive")
+
+
+def _json_text(value: Any, label: str) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise ContinuityError(f"{label} must be JSON-serializable") from exc
+
+
+def _as_text(value: Any, label: str) -> str:
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list, int, float, bool)):
+        return _json_text(value, label)
+    raise ContinuityError(f"{label} must be text or JSON data")
+
+
+def _split_by_tokens(text: str, max_tokens: int, token_count: TokenCounter) -> list[str]:
+    if token_count(text) <= max_tokens:
+        return [text]
+    output: list[str] = []
+    remaining = text
+    while remaining:
+        if token_count(remaining) <= max_tokens:
+            output.append(remaining)
+            break
+        lo, hi, best = 1, len(remaining), 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if token_count(remaining[:mid]) <= max_tokens:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best <= 0:
+            raise ContinuityError("Tokenizer could not split continuity content within its budget")
+        boundary = max(
+            remaining.rfind("\n\n", 0, best),
+            remaining.rfind("\n", 0, best),
+            remaining.rfind(" ", 0, best),
+        )
+        if boundary >= int(best * 0.65):
+            best = boundary
+        piece = remaining[:best].strip()
+        if piece:
+            output.append(piece)
+        remaining = remaining[best:].lstrip()
+    return output
+
+
+def validate_raw_ledger(raw: Mapping[str, Any], config: ContinuityCompactionConfig) -> dict[str, Any]:
+    """Validate the browser-captured schema without interpreting task completion."""
+    if not isinstance(raw, Mapping):
+        raise ContinuityError("continuity_ledger must be an object")
+    schema_version = int(raw.get("schema_version", 1))
+    if schema_version != 1:
+        raise ContinuityError(f"Unsupported continuity ledger schema version: {schema_version}")
+    conversation_id = str(raw.get("conversation_id") or raw.get("ledger_id") or "").strip()
+    if not conversation_id:
+        raise ContinuityError("continuity ledger is missing conversation_id")
+    tasks = raw.get("tasks")
+    if not isinstance(tasks, list):
+        raise ContinuityError("continuity ledger tasks must be an array")
+    if len(tasks) > config.max_tasks:
+        raise ContinuityError(f"Continuity ledger contains {len(tasks)} tasks; limit is {config.max_tasks}")
+
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, item in enumerate(tasks):
+        if not isinstance(item, Mapping):
+            raise ContinuityError(f"continuity_ledger.tasks[{index}] must be an object")
+        task_id = str(item.get("task_id") or "").strip()
+        if not task_id:
+            raise ContinuityError(f"continuity_ledger.tasks[{index}] is missing task_id")
+        if task_id in seen:
+            raise ContinuityError(f"Duplicate continuity task_id: {task_id}")
+        seen.add(task_id)
+
+        request_raw = item.get("request")
+        if isinstance(request_raw, str):
+            request_text = request_raw
+            request_ref = str(item.get("request_ref") or f"{task_id}.REQUEST")
+            request_representation = "verbatim"
+            original_token_count = None
+        elif isinstance(request_raw, Mapping):
+            request_text = _as_text(request_raw.get("content", request_raw.get("text", "")), f"task {task_id} request")
+            request_ref = str(request_raw.get("archive_ref") or request_raw.get("original_ref") or f"{task_id}.REQUEST")
+            request_representation = str(request_raw.get("representation") or "verbatim")
+            original_token_count = request_raw.get("original_token_count")
+        else:
+            raise ContinuityError(f"Task {task_id} request must be an object or string")
+        if not request_text.strip():
+            raise ContinuityError(f"Task {task_id} has an empty request; refusing to create an unqueryable task record")
+
+        events_raw = item.get("events", item.get("response_events", []))
+        if events_raw is None:
+            events_raw = []
+        if not isinstance(events_raw, list):
+            raise ContinuityError(f"Task {task_id} events must be an array")
+        if len(events_raw) > config.max_events_per_task:
+            raise ContinuityError(f"Task {task_id} exceeds the event limit")
+        events: list[dict[str, str]] = []
+        for event_index, event in enumerate(events_raw):
+            if not isinstance(event, Mapping):
+                raise ContinuityError(f"Task {task_id} event {event_index} must be an object")
+            kind = str(event.get("kind") or event.get("type") or "response").strip()[:64]
+            event_id = str(event.get("event_id") or f"{task_id}.EVENT.{event_index + 1}")
+            content_value = event.get("content", event.get("data", ""))
+            content = _as_text(content_value, f"task {task_id} event {event_index} content")
+            if content.strip():
+                events.append({"event_id": event_id, "kind": kind, "content": content})
+
+        previous_response = item.get("response")
+        if previous_response is not None and not isinstance(previous_response, Mapping):
+            raise ContinuityError(f"Task {task_id} prior response summary must be an object")
+        previous_response_obj = dict(previous_response or {})
+        task_state = str(item.get("task_state") or "unassessed")[:48]
+        execution_raw = item.get("execution")
+        execution = None
+        if execution_raw is not None:
+            if not isinstance(execution_raw, Mapping):
+                raise ContinuityError(f"Task {task_id} execution state must be an object")
+            mode = str(execution_raw.get("mode") or "")
+            status = str(execution_raw.get("status") or "")
+            if mode != "autonomous":
+                raise ContinuityError(f"Task {task_id} has unsupported execution mode {mode!r}")
+            if status not in {"active", "paused_for_compaction", "completed", "superseded"}:
+                raise ContinuityError(f"Task {task_id} has invalid autonomous execution status {status!r}")
+
+            def _bounded_seconds(field: str, *, allow_zero: bool) -> int:
+                raw_value = execution_raw.get(field)
+                if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+                    raise ContinuityError(f"Task {task_id} execution.{field} must be a number")
+                value = float(raw_value)
+                if not (value >= 0 if allow_zero else value > 0) or value > 30 * 86400:
+                    raise ContinuityError(f"Task {task_id} execution.{field} is outside the supported range")
+                return int(value)
+
+            requested_duration = _bounded_seconds("requested_duration_seconds", allow_zero=False)
+            remaining_duration = _bounded_seconds("remaining_seconds", allow_zero=True)
+            resume_count_raw = execution_raw.get("resume_count", 0)
+            if isinstance(resume_count_raw, bool) or not isinstance(resume_count_raw, int) or resume_count_raw < 0:
+                raise ContinuityError(f"Task {task_id} execution.resume_count must be a non-negative integer")
+            execution = {
+                "mode": mode,
+                "status": status,
+                "requested_duration_seconds": requested_duration,
+                "remaining_seconds": remaining_duration,
+                "started_at": str(execution_raw.get("started_at") or "")[:80],
+                "active_started_at": str(execution_raw.get("active_started_at") or "")[:80],
+                "paused_at": str(execution_raw.get("paused_at") or "")[:80],
+                "last_activity_at": str(execution_raw.get("last_activity_at") or "")[:80],
+                "last_resumed_at": str(execution_raw.get("last_resumed_at") or "")[:80],
+                "resume_count": resume_count_raw,
+                "detection": str(execution_raw.get("detection") or "")[:96],
+            }
+        normalized_task = {
+            "task_id": task_id,
+            "created_at": str(item.get("created_at") or ""),
+            "updated_at": str(item.get("updated_at") or ""),
+            "task_state": task_state,
+            "request": {
+                "representation": request_representation,
+                "content": request_text,
+                "archive_ref": request_ref,
+                "original_token_count": original_token_count,
+            },
+            "prior_response": previous_response_obj,
+            "events": events,
+            "related_task_ids": [str(x) for x in item.get("related_task_ids", []) if isinstance(x, (str, int))],
+        }
+        if execution is not None:
+            normalized_task["execution"] = execution
+        normalized.append(normalized_task)
+
+    active_task_id = str(raw.get("active_task_id") or "").strip()
+    if active_task_id and active_task_id not in seen:
+        # An active id must refer to a record. Do not silently clear a broken link.
+        raise ContinuityError(f"active_task_id {active_task_id!r} does not reference a ledger task")
+    topics = raw.get("topics", [])
+    if not isinstance(topics, list):
+        raise ContinuityError("continuity ledger topics must be an array")
+    _json_text(topics, "continuity ledger topics")
+    return {
+        "schema_version": 1,
+        "conversation_id": conversation_id,
+        "revision": max(0, int(raw.get("revision", 0) or 0)),
+        "active_task_id": active_task_id,
+        "tasks": normalized,
+        "topics": topics,
+    }
+
+
+def _response_source(events: list[dict[str, str]], prior: Mapping[str, Any]) -> tuple[str, list[str]]:
+    chunks: list[str] = []
+    refs: list[str] = []
+    prior_summary = str(prior.get("summary") or "").strip()
+    if prior_summary or prior:
+        chunks.append(
+            "[PREVIOUS COMPACTED RESULT RECORD — preserve its conclusions and evidence; "
+            "integrate only new information from subsequent events]\n" +
+            _json_text(dict(prior), "previous task response")
+        )
+        refs.extend(str(x) for x in prior.get("source_event_refs", []) if isinstance(x, str))
+    for event in events:
+        refs.append(event["event_id"])
+        chunks.append(f"[EVENT {event['event_id']} KIND={event['kind']}]\n{event['content']}")
+    return "\n\n".join(chunks), refs
+
+
+def _bounded_items(value: Any, *, max_items: int = 24) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value[:max_items] if isinstance(item, (str, int, float))]
+
+
+def _compact_optional_ledger_fields(compacted: dict[str, Any], *, omit_reference_index: bool = False) -> int:
+    """Omit only empty or mechanically derivable fields; never remove task data.
+
+    Per-task request_ref/result_ref remain present. The top-level references
+    array is a duplicate index and may be omitted as a last-resort, lossless
+    size optimization because both references are derivable from each task_id.
+    """
+    omitted = 0
+    empty_response_lists = (
+        "facts", "conclusions", "open_questions", "pending_tasks",
+        "completed_tasks", "evidence_refs", "tool_results", "warnings",
+        "source_event_refs",
+    )
+    for task in compacted.get("tasks", []):
+        if not isinstance(task, dict):
+            continue
+        for key in ("created_at", "updated_at", "related_task_ids"):
+            value = task.get(key)
+            if value == "" or value == [] or value is None:
+                task.pop(key, None)
+                omitted += 1
+        response = task.get("response")
+        if isinstance(response, dict):
+            for key in empty_response_lists:
+                if response.get(key) == []:
+                    response.pop(key, None)
+                    omitted += 1
+            if response.get("source_event_count") == 0:
+                response.pop("source_event_count", None)
+                omitted += 1
+    if compacted.get("topics") == []:
+        compacted.pop("topics", None)
+        omitted += 1
+    if omit_reference_index and isinstance(compacted.get("references"), list):
+        # This index duplicates request_ref/result_ref stored on every task.
+        compacted.pop("references", None)
+        omitted += 1
+        compacted.setdefault("compaction", {})["redundant_reference_index_omitted"] = True
+    return omitted
+
+
+def compact_continuity_ledger(
+    raw_ledger: Mapping[str, Any],
+    token_count: TokenCounter,
+    summarize: SummaryGenerator,
+    config: ContinuityCompactionConfig,
+) -> dict[str, Any]:
+    """Produce independent request and result entries for every captured task.
+
+    Requests below the verbatim threshold remain exact. Larger requests are
+    summarized independently from their associated result. Result events are
+    summarized separately and never merged with request text. Task lifecycle
+    state is copied from the application ledger and is never model-inferred.
+    """
+    config.validate()
+    ledger = validate_raw_ledger(raw_ledger, config)
+    task_outputs: list[dict[str, Any]] = []
+    summarized_requests = 0
+    summarized_results = 0
+    verbatim_results = 0
+    reused_results = 0
+
+    for task in ledger["tasks"]:
+        task_id = task["task_id"]
+        request_text = task["request"]["content"]
+        request_tokens = token_count(request_text)
+        already_summarized = task["request"].get("representation") == "summarized"
+        stored_original_tokens = task["request"].get("original_token_count")
+        if request_tokens <= config.request_verbatim_max_tokens and not already_summarized:
+            request_out = {
+                "representation": "verbatim",
+                "content": request_text,
+                "original_token_count": request_tokens,
+                "original_ref": task["request"]["archive_ref"],
+            }
+        elif already_summarized:
+            request_out = {
+                "representation": "summarized",
+                "content": request_text,
+                "original_token_count": int(stored_original_tokens or request_tokens),
+                "original_ref": task["request"]["archive_ref"],
+            }
+        else:
+            request_parts = _split_by_tokens(request_text, config.request_chunk_target_tokens, token_count)
+            request_summaries: list[dict[str, Any]] = []
+            for part_no, part in enumerate(request_parts, 1):
+                phase = "REQUEST" if len(request_parts) == 1 else "REQUEST-MAP"
+                request_summaries.append(summarize(
+                    part,
+                    f"task {task_id} original user request part {part_no}/{len(request_parts)}",
+                    phase,
+                    config.request_summary_output_tokens,
+                ))
+            level = 0
+            while len(request_summaries) > 1:
+                level += 1
+                if level > 8:
+                    raise ContinuityError(f"Task {task_id} request summaries exceed maximum reduce depth")
+                reduced_request = summarize(
+                    _json_text(request_summaries, f"task {task_id} request summary group"),
+                    f"task {task_id} request summaries",
+                    f"REQUEST-REDUCE-{level}",
+                    config.request_summary_output_tokens,
+                )
+                request_summaries = [reduced_request]
+            request_out = {
+                "representation": "summarized",
+                "content": request_summaries[0]["summary"],
+                "original_token_count": request_tokens,
+                "original_ref": task["request"]["archive_ref"],
+            }
+            summarized_requests += 1
+
+        prior = task["prior_response"]
+        response_text, event_refs = _response_source(task["events"], prior)
+        if not task["events"] and prior:
+            # The prior response is already a compacted task result. Reuse it
+            # unchanged when there are no new events instead of paying for a
+            # redundant model call on every maintenance cycle.
+            response_out = {
+                "summary": str(prior.get("summary") or ""),
+                "facts": _bounded_items(prior.get("facts")),
+                "conclusions": _bounded_items(prior.get("conclusions")),
+                "open_questions": _bounded_items(prior.get("open_questions")),
+                "pending_tasks": _bounded_items(prior.get("pending_tasks")),
+                "completed_tasks": _bounded_items(prior.get("completed_tasks")),
+                "evidence_refs": _bounded_items(prior.get("evidence_refs")),
+                "tool_results": _bounded_items(prior.get("tool_results")),
+                "warnings": _bounded_items(prior.get("warnings")),
+                "source_event_refs": list(dict.fromkeys(
+                    [x for x in prior.get("source_event_refs", []) if isinstance(x, str)]
+                )),
+                "source_event_count": int(prior.get("source_event_count", 0) or 0),
+                "representation": str(prior.get("representation") or "summarized"),
+            }
+            reused_results += 1
+        elif response_text.strip() and token_count(response_text) <= config.response_verbatim_max_tokens:
+            # Tiny assistant/tool responses are already compact. Preserve them
+            # exactly instead of invoking the model for a no-op summary.
+            response_out = {
+                "summary": response_text,
+                "facts": [],
+                "conclusions": [],
+                "open_questions": [],
+                "pending_tasks": [],
+                "completed_tasks": [],
+                "evidence_refs": [],
+                "tool_results": [],
+                "warnings": [],
+                "source_event_refs": list(dict.fromkeys(event_refs)),
+                "source_event_count": len(task["events"]),
+                "representation": "verbatim",
+            }
+            verbatim_results += 1
+        elif response_text.strip():
+            chunks = _split_by_tokens(response_text, config.response_chunk_target_tokens, token_count)
+            response_summaries: list[dict[str, Any]] = []
+            for part_no, part in enumerate(chunks, 1):
+                response_summaries.append(summarize(
+                    part,
+                    f"task {task_id} assistant results and tool evidence part {part_no}/{len(chunks)}",
+                    "TASK-RESULT-MAP",
+                    config.response_summary_output_tokens,
+                ))
+            level = 0
+            while len(response_summaries) > 1:
+                level += 1
+                if level > 8:
+                    raise ContinuityError(f"Task {task_id} result summaries exceed maximum reduce depth")
+                reduced: list[dict[str, Any]] = []
+                group: list[dict[str, Any]] = []
+                group_tokens = 0
+                for summary in response_summaries:
+                    text = _json_text(summary, f"task {task_id} response summary")
+                    count = token_count(text)
+                    if group and group_tokens + count > config.response_chunk_target_tokens:
+                        reduced.append(summarize(
+                            _json_text(group, f"task {task_id} response reduce group"),
+                            f"task {task_id} response summaries",
+                            f"TASK-RESULT-REDUCE-{level}",
+                            config.response_summary_output_tokens,
+                        ))
+                        group, group_tokens = [], 0
+                    group.append(summary)
+                    group_tokens += count
+                if group:
+                    reduced.append(summarize(
+                        _json_text(group, f"task {task_id} response reduce group"),
+                        f"task {task_id} response summaries",
+                        f"TASK-RESULT-REDUCE-{level}",
+                        config.response_summary_output_tokens,
+                    ))
+                if len(reduced) >= len(response_summaries):
+                    raise ContinuityError(f"Task {task_id} result reduction did not shrink")
+                response_summaries = reduced
+            result = response_summaries[0]
+            response_out = {
+                "summary": result["summary"],
+                "facts": _bounded_items(result.get("facts")),
+                "conclusions": _bounded_items(result.get("decisions")),
+                "open_questions": _bounded_items(result.get("open_questions")),
+                "pending_tasks": _bounded_items(result.get("pending_tasks")),
+                "completed_tasks": _bounded_items(result.get("completed_tasks")),
+                "evidence_refs": _bounded_items(result.get("evidence_refs")),
+                "tool_results": _bounded_items(result.get("tool_results")),
+                "warnings": _bounded_items(result.get("warnings")),
+                "source_event_refs": list(dict.fromkeys(event_refs)),
+                "source_event_count": int(prior.get("source_event_count", 0) or 0) + len(task["events"]),
+                "representation": "summarized",
+            }
+            summarized_results += 1
+        else:
+            response_out = {
+                "summary": str(prior.get("summary") or ""),
+                "facts": _bounded_items(prior.get("facts")),
+                "conclusions": _bounded_items(prior.get("conclusions")),
+                "open_questions": _bounded_items(prior.get("open_questions")),
+                "pending_tasks": _bounded_items(prior.get("pending_tasks")),
+                "completed_tasks": _bounded_items(prior.get("completed_tasks")),
+                "evidence_refs": _bounded_items(prior.get("evidence_refs")),
+                "tool_results": _bounded_items(prior.get("tool_results")),
+                "warnings": _bounded_items(prior.get("warnings")),
+                "source_event_refs": _bounded_items(prior.get("source_event_refs")),
+                "source_event_count": int(prior.get("source_event_count", 0) or 0),
+                "representation": str(prior.get("representation") or "summarized"),
+            }
+
+        task_output = {
+            "task_id": task_id,
+            "created_at": task["created_at"],
+            "updated_at": task["updated_at"],
+            # This is application-provided bookkeeping. The summarizer cannot
+            # declare a task completed or change its lifecycle state.
+            "task_state": task["task_state"],
+            "request_ref": f"{task_id}.REQUEST",
+            "result_ref": f"{task_id}.RESULT",
+            "request": request_out,
+            "response": response_out,
+            "related_task_ids": task["related_task_ids"],
+        }
+        # Autonomous execution control is application-owned metadata, not an
+        # LLM-inferred task status. Preserve it verbatim through compaction.
+        if task.get("execution") is not None:
+            task_output["execution"] = dict(task["execution"])
+        task_outputs.append(task_output)
+
+    compacted = {
+        "schema_version": 1,
+        "conversation_id": ledger["conversation_id"],
+        "revision": ledger["revision"],
+        "active_task_id": ledger["active_task_id"],
+        "usage_instructions": [
+            "Each task is an independent request/result pair identified by task_id.",
+            "Use task_id.REQUEST to retrieve only the user's request representation.",
+            "Use task_id.RESULT to retrieve only the corresponding assistant conclusions and evidence.",
+            "If request.representation is summarized, the original wording remains in the immutable session archive at original_ref.",
+            "Do not infer task completion from the summary; task_state is application-owned.",
+            "Do not merge requests or results from different task_ids unless the user explicitly asks for a cross-task synthesis.",
+            "Missing optional arrays mean empty; per-task request_ref/result_ref remain canonical if the top-level references index is omitted."
+        ],
+        "tasks": task_outputs,
+        "topics": ledger["topics"],
+        "references": [
+            {"ref": task["task_id"] + ".REQUEST", "task_id": task["task_id"], "kind": "request"}
+            for task in task_outputs
+        ] + [
+            {"ref": task["task_id"] + ".RESULT", "task_id": task["task_id"], "kind": "result"}
+            for task in task_outputs
+        ],
+        "compaction": {
+            "request_representation": "verbatim-or-independent-summary",
+            "result_representation": "independent-summary",
+            "task_count": len(task_outputs),
+            "summarized_request_count": summarized_requests,
+            "summarized_result_count": summarized_results,
+            "verbatim_result_count": verbatim_results,
+            "reused_result_count": reused_results,
+            "request_chunk_target_tokens": config.request_chunk_target_tokens,
+            "response_chunk_target_tokens": config.response_chunk_target_tokens,
+            "response_verbatim_max_tokens": config.response_verbatim_max_tokens,
+            "ledger_token_budget": config.ledger_token_budget,
+            "task_state_is_model_inferred": False,
+            "original_transcript_archived": True,
+        },
+    }
+    # First remove only empty optional fields. This is lossless: omitted list
+    # fields mean an empty list, and omitted empty timestamps/relationships carry
+    # no information. Keep per-task request_ref/result_ref intact.
+    omitted_optional_fields = _compact_optional_ledger_fields(compacted)
+    if omitted_optional_fields:
+        compacted["compaction"]["empty_optional_fields_omitted"] = omitted_optional_fields
+
+    encoded = _json_text(compacted, "compacted continuity ledger")
+    used_tokens = token_count(encoded)
+
+    # If still over budget, omit the top-level reference index. It is fully
+    # derivable from each task's task_id, request_ref and result_ref; no task,
+    # source-event reference, request, response, or task state is discarded.
+    if used_tokens > config.ledger_token_budget:
+        _compact_optional_ledger_fields(compacted, omit_reference_index=True)
+        encoded = _json_text(compacted, "compacted continuity ledger")
+        used_tokens = token_count(encoded)
+
+    if used_tokens > config.ledger_token_budget:
+        over_by = used_tokens - config.ledger_token_budget
+        raise ContinuityError(
+            f"Compacted continuity ledger requires {used_tokens} tokens, exceeding its "
+            f"{config.ledger_token_budget}-token budget by {over_by} tokens, even after "
+            "lossless removal of empty optional fields and the redundant top-level reference index. "
+            "No task records or non-empty request/result content were dropped; increase the "
+            "maintenance reserve or reduce the main transcript summary."
+        )
+    return compacted
+
+
+def create_empty_ledger(conversation_id: str) -> dict[str, Any]:
+    if not conversation_id:
+        raise ContinuityError("conversation_id is required")
+    return {
+        "schema_version": 1,
+        "conversation_id": conversation_id,
+        "revision": 0,
+        "active_task_id": "",
+        "tasks": [],
+        "topics": [],
+    }

@@ -1,0 +1,521 @@
+"""KoboldCpp adapter with backend-owned asynchronous compaction jobs.
+
+This replaces the prior synchronous adapter. It preserves the existing runtime
+protocol for configure/begin/archive/checkpoint/complete/rollover and moves only
+POST /compact into a durable background operation. Interactive generation is
+not moved to a background job.
+
+The KoboldCpp integration must pass its existing model-busy lock at construction:
+    context_management = KoboldCppContextManagement(model_lock=modelbusy)
+"""
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import re
+import threading
+from typing import Any, Callable, Mapping, Optional
+from urllib.parse import unquote
+
+from context_management_runtime import ContextManagementRuntime
+from context_management_api import ContextManagementHTTPError
+from context_management_jobs import ContextManagementJobs, JobCancelled, JobError
+
+
+class KoboldCppContextManagement:
+    BASE = "/api/extra/context-management"
+
+    def __init__(
+        self,
+        runtime: Optional[ContextManagementRuntime] = None,
+        *,
+        model_lock: Any = None,
+        job_manager: Optional[ContextManagementJobs] = None,
+        context_vault_tools_provider: Optional[Callable[[], Any]] = None,
+        context_vault_tool_call: Optional[Callable[[str, dict[str, Any]], Any]] = None,
+    ):
+        self.runtime = runtime or ContextManagementRuntime()
+        self.model_lock = model_lock
+        self.jobs = job_manager or ContextManagementJobs()
+        self.context_vault = None
+        if context_vault_tools_provider is not None and context_vault_tool_call is not None:
+            from contextvault_integration import ContextVaultIntegration
+            self.context_vault = ContextVaultIntegration(
+                context_vault_tools_provider,
+                context_vault_tool_call,
+            )
+
+    @staticmethod
+    def session_id(headers: Mapping[str, Any]) -> Optional[str]:
+        value = headers.get(ContextManagementRuntime.SESSION_HEADER)
+        return str(value).strip() if value else None
+
+    @staticmethod
+    def _body_object(body: Any) -> dict[str, Any]:
+        import json
+        if isinstance(body, bytes):
+            body = body.decode("utf-8")
+        if isinstance(body, str):
+            body = json.loads(body or "{}")
+        if body is None:
+            return {}
+        if not isinstance(body, dict):
+            raise ContextManagementHTTPError(400, "Request body must be a JSON object", "invalid_body")
+        return body
+
+    @staticmethod
+    def _raise_job_error(error: JobError) -> None:
+        raise ContextManagementHTTPError(error.status_code, str(error), error.code) from error
+
+    def get(
+        self,
+        path: str,
+        headers: Mapping[str, Any],
+        *,
+        parallelrequests: int = 1,
+    ) -> dict[str, Any]:
+        sid = self.session_id(headers)
+        if path == f"{self.BASE}/artifacts/settings":
+            return self.jobs.get_artifact_policy()
+        if path == f"{self.BASE}/artifacts":
+            return self.jobs.list_artifacts()
+        artifact_read_prefix = self.BASE + "/artifacts/read/"
+        if path.startswith(artifact_read_prefix):
+            parts = [unquote(part) for part in path[len(artifact_read_prefix):].strip("/").split("/")]
+            if len(parts) != 3 or not parts[0] or not parts[1] or len(parts[2]) != 64:
+                raise ContextManagementHTTPError(404, "Unknown artifact read route", "not_found")
+            try:
+                return self.jobs.read_artifact_record(parts[0], parts[1], parts[2])
+            except JobError as error:
+                self._raise_job_error(error)
+        operations_prefix = self.BASE + "/operations/"
+        if path.startswith(operations_prefix):
+            operation_id = unquote(path[len(operations_prefix):].strip("/"))
+            if not operation_id or "/" in operation_id:
+                raise ContextManagementHTTPError(404, "Unknown maintenance operation route", "not_found")
+            try:
+                return self.jobs.get(operation_id, sid or "")
+            except JobError as error:
+                self._raise_job_error(error)
+        result = self.runtime.get(path, sid)
+        if path == f"{self.BASE}/capabilities":
+            result["supports_parallel_compaction"] = False
+            result["supports_async_compaction_jobs"] = True
+            if int(parallelrequests) > 1:
+                result["supported"] = False
+                result["disabled_reason"] = (
+                    "Automatic context compaction is not enabled with continuous batching "
+                    "in this initial implementation. Set parallel requests to 1."
+                )
+        return result
+
+    def _acquire_model_lock(self, cancel_event: threading.Event, report: Callable[[dict[str, Any]], None]) -> None:
+        if self.model_lock is None:
+            raise JobError(
+                "Backend-owned compaction requires the KoboldCpp model-busy lock. "
+                "Initialize KoboldCppContextManagement(model_lock=modelbusy).",
+                "model_lock_unavailable",
+                501,
+            )
+        report({"phase": "waiting_for_model_lock", "completed_model_calls": 0})
+        while not cancel_event.is_set():
+            try:
+                acquired = self.model_lock.acquire(timeout=0.25)
+            except TypeError:
+                # Some lock implementations do not accept a timeout. Do not use
+                # an indefinite wait because queued jobs must remain cancellable.
+                acquired = self.model_lock.acquire(False)
+                if not acquired:
+                    cancel_event.wait(0.25)
+            if acquired:
+                return
+        raise JobCancelled("Compaction cancelled while waiting for the model lock")
+
+    def _create_job_runner(
+        self,
+        session_id: str,
+        body: dict[str, Any],
+        token_count: Callable[[str], int],
+        generate: Callable[..., Any],
+    ) -> Callable[[threading.Event, Callable[[dict[str, Any]], None]], dict[str, Any]]:
+        try:
+            parameters = inspect.signature(generate).parameters.values()
+            generate_accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+            generate_accepts_attempt = generate_accepts_kwargs or any(p.name == "attempt" for p in parameters)
+        except (TypeError, ValueError):
+            generate_accepts_attempt = False
+
+        def runner(
+            cancel_event: threading.Event,
+            report: Callable[[dict[str, Any]], None],
+            *,
+            artifact_store: Any = None,
+        ) -> dict[str, Any]:
+            # Lite has already verified its local full-session archive before it
+            # submits this job. Export that snapshot to ContextVault before model
+            # compaction; ingestion does not need the model/GPU lock.
+            archive_result: dict[str, Any] = {"status": "not_configured"}
+            if self.context_vault is not None:
+                if cancel_event.is_set():
+                    raise JobCancelled("Compaction cancelled before ContextVault archive ingestion")
+                report({"phase": "contextvault_archive", "completed_model_calls": 0})
+                archive_result = self.context_vault.archive_snapshot(
+                    body.get("snapshot"),
+                    session_id,
+                    str(body.get("ticket", "")),
+                    project_id=body.get("context_vault_project_id"),
+                )
+                if archive_result.get("status") != "verified" and self.context_vault.require_archive:
+                    raise JobError(
+                        "ContextVault source archive was not verified: " + str(archive_result),
+                        "contextvault_archive_failed",
+                        503,
+                    )
+                phase = "contextvault_archive_verified" if archive_result.get("status") == "verified" else "contextvault_archive_deferred"
+                report({"phase": phase, "completed_model_calls": 0})
+
+            self._acquire_model_lock(cancel_event, report)
+            completed_model_calls = 0
+            try:
+                def cancellable_generate(prompt: str, max_output_tokens: int, **kwargs: Any) -> Any:
+                    nonlocal completed_model_calls
+                    if cancel_event.is_set():
+                        raise JobCancelled("Compaction cancelled at a generation boundary")
+                    completed_model_calls += 1
+                    phase_match = re.search(r"(?:PHASE|phase)\s*:\s*([^\r\n]+)", prompt)
+                    phase = phase_match.group(1).strip()[:80] if phase_match else "model_generation"
+                    report({"phase": phase, "completed_model_calls": completed_model_calls - 1, "active_model_call": completed_model_calls})
+                    if generate_accepts_attempt and "attempt" in kwargs:
+                        result = generate(prompt, max_output_tokens, attempt=kwargs["attempt"])
+                    else:
+                        result = generate(prompt, max_output_tokens)
+                    # Native generation is not interrupted mid-call. Cancellation
+                    # is honored immediately after the current safe generation step.
+                    if cancel_event.is_set():
+                        raise JobCancelled("Compaction cancelled after the active model generation completed")
+                    report({"phase": phase, "completed_model_calls": completed_model_calls, "active_model_call": None})
+                    return result
+
+                report({"phase": "compaction_running", "completed_model_calls": 0})
+                result = self.runtime.post(
+                    f"{self.BASE}/compact",
+                    session_id,
+                    body,
+                    token_count=token_count,
+                    generate=cancellable_generate,
+                    artifact_store=artifact_store,
+                    progress=report,
+                )
+                if cancel_event.is_set():
+                    raise JobCancelled("Compaction cancelled before its result was committed")
+                if not isinstance(result, dict) or result.get("status") != "compacted" or not isinstance(result.get("compacted_state"), dict):
+                    raise JobError("Compaction runtime did not return a valid compacted state", "invalid_compaction_result", 500)
+            finally:
+                self.model_lock.release()
+
+            # Index generated summaries only after releasing the model lock.
+            # The Lite archive/checkpoint remains authoritative; ContextVault
+            # status is included separately in the durable maintenance result.
+            if self.context_vault is not None:
+                if cancel_event.is_set():
+                    raise JobCancelled("Compaction cancelled before ContextVault summary indexing")
+                report({"phase": "contextvault_index", "completed_model_calls": completed_model_calls})
+                index_result = self.context_vault.persist_compaction(
+                    result.get("compacted_state"),
+                    archive_result,
+                    session_id,
+                    str(body.get("ticket", "")),
+                )
+                result["context_vault"] = {"archive": archive_result, "index": index_result}
+                # Preserve strict-mode behavior, but MAP/REDUCE artifacts are
+                # already durable. A failed required index can therefore be
+                # retried without regenerating previously verified model output.
+                if index_result.get("status") != "verified" and self.context_vault.require_index:
+                    raise JobError(
+                        "ContextVault compaction index was not verified: " + str(index_result),
+                        "contextvault_index_failed",
+                        503,
+                    )
+            report({"phase": "result_ready", "completed_model_calls": completed_model_calls})
+            return result
+
+        return runner
+
+    def post(
+        self,
+        path: str,
+        headers: Mapping[str, Any],
+        body: Any,
+        *,
+        parallelrequests: int = 1,
+        token_count: Optional[Callable[[str], int]] = None,
+        generate: Optional[Callable[..., Any]] = None,
+    ) -> dict[str, Any]:
+        sid = self.session_id(headers)
+        if path == f"{self.BASE}/artifacts/settings":
+            data = self._body_object(body)
+            mode = str(data.get("lifecycle_mode", "mark_stale"))
+            if mode == "delete" and data.get("confirm_destructive") is not True:
+                raise ContextManagementHTTPError(
+                    400,
+                    "Enabling automatic artifact deletion requires confirm_destructive=true",
+                    "artifact_delete_confirmation_required",
+                )
+            try:
+                return self.jobs.set_artifact_policy(
+                    retention_days=data.get("retention_days", 30),
+                    lifecycle_mode=mode,
+                )
+            except JobError as error:
+                self._raise_job_error(error)
+        if path == f"{self.BASE}/artifacts/maintenance":
+            return self.jobs.run_artifact_lifecycle()
+        if path == f"{self.BASE}/artifacts/update":
+            data = self._body_object(body)
+            try:
+                return self.jobs.save_artifact(
+                    str(data.get("artifact_namespace", "")),
+                    str(data.get("artifact_key", "")),
+                    str(data.get("stage", "")),
+                    str(data.get("input_sha256", "")),
+                    data.get("artifact"),
+                )
+            except JobError as error:
+                self._raise_job_error(error)
+        if path == f"{self.BASE}/artifacts/search":
+            data = self._body_object(body)
+            stale_value = data.get("stale")
+            stale_filter = stale_value if isinstance(stale_value, bool) else None
+            return self.jobs.list_artifacts(
+                stale=stale_filter,
+                namespace=str(data.get("artifact_namespace", "") or ""),
+                stage=str(data.get("stage", "") or ""),
+                query=str(data.get("query", "") or ""),
+                limit=data.get("limit", 100),
+            )
+        if path == f"{self.BASE}/artifacts/read":
+            data = self._body_object(body)
+            try:
+                return self.jobs.read_artifact_record(
+                    str(data.get("artifact_namespace", "")),
+                    str(data.get("artifact_key", "")),
+                    str(data.get("input_sha256", "")),
+                )
+            except JobError as error:
+                self._raise_job_error(error)
+        if path == f"{self.BASE}/artifacts/refresh":
+            data = self._body_object(body)
+            try:
+                return self.jobs.refresh_artifact(
+                    str(data.get("artifact_namespace", "")),
+                    str(data.get("artifact_key", "")),
+                    str(data.get("current_input_sha256", "")),
+                )
+            except JobError as error:
+                self._raise_job_error(error)
+        operations_prefix = self.BASE + "/operations/"
+        if path.startswith(operations_prefix):
+            suffix = path[len(operations_prefix):].strip("/").split("/")
+            if len(suffix) != 2 or suffix[1] not in {"ack", "cancel"}:
+                raise ContextManagementHTTPError(404, "Unknown maintenance operation route", "not_found")
+            operation_id, action = unquote(suffix[0]), suffix[1]
+            try:
+                data = self._body_object(body)
+                if action == "cancel":
+                    return self.jobs.request_cancel(operation_id, sid or "")
+                return self.jobs.acknowledge(
+                    operation_id,
+                    sid or "",
+                    str(data.get("checkpoint_sha256", "")),
+                    str(data.get("ticket", "")) or None,
+                )
+            except JobError as error:
+                self._raise_job_error(error)
+
+        if path == f"{self.BASE}/compact":
+            if int(parallelrequests) > 1:
+                raise ContextManagementHTTPError(
+                    501,
+                    "Automatic context compaction is unavailable with continuous batching in this initial implementation",
+                    "parallel_compaction_unsupported",
+                )
+            if not sid:
+                raise ContextManagementHTTPError(400, "X-KoboldCpp-Session-ID is required", "missing_session_id")
+            if token_count is None or generate is None:
+                raise ContextManagementHTTPError(501, "Model compaction callbacks are unavailable", "compaction_unavailable")
+            try:
+                data = self._body_object(body)
+                ticket = str(data.get("ticket", ""))
+                if not ticket:
+                    raise ContextManagementHTTPError(400, "Maintenance ticket is required", "missing_ticket")
+                runner = self._create_job_runner(sid, data, token_count, generate)
+                snapshot = data.get("snapshot")
+                try:
+                    snapshot_json = json.dumps(
+                        snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ContextManagementHTTPError(
+                        400, "Compaction snapshot must be JSON-serializable", "invalid_snapshot"
+                    ) from exc
+                model_fingerprint = str(
+                    getattr(generate, "model_fingerprint", "")
+                    or f"{getattr(generate, '__module__', '')}:{getattr(generate, '__qualname__', type(generate).__name__)}"
+                )
+                context_fingerprint = str(getattr(generate, "compaction_context_limit", ""))
+                namespace_material = json.dumps(
+                    {
+                        "session_id": sid,
+                        "snapshot_sha256": hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest(),
+                        "model": model_fingerprint,
+                        "context_limit": context_fingerprint,
+                        "compaction_schema": 2,
+                    },
+                    ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                )
+                artifact_namespace = "acm-v2:" + hashlib.sha256(namespace_material.encode("utf-8")).hexdigest()
+                return self.jobs.submit(
+                    sid, ticket, runner, artifact_namespace=artifact_namespace
+                )
+            except JobError as error:
+                self._raise_job_error(error)
+
+        return self.runtime.post(
+            path,
+            sid,
+            body,
+            token_count=token_count,
+            generate=generate,
+        )
+
+    def preflight(
+        self,
+        headers: Mapping[str, Any],
+        genparams: Mapping[str, Any],
+        context_limit: int,
+        token_count_text: Callable[[str, bool], int],
+        *,
+        parallelrequests: int = 1,
+    ) -> dict[str, Any]:
+        if int(parallelrequests) > 1 and str(headers.get("X-KoboldCpp-Context-Management", "")).strip().lower() in {"1", "true", "yes", "on"}:
+            return {
+                "allowed": False,
+                "reason": "parallel_compaction_unsupported",
+                "status": None,
+                "prompt_tokens": -1,
+                "max_completion_tokens": 0,
+            }
+        return self.runtime.preflight_generation(
+            self.session_id(headers),
+            headers,
+            str(genparams.get("prompt", "") or ""),
+            str(genparams.get("memory", "") or ""),
+            int(context_limit),
+            token_count_text,
+        )
+
+    def record_generation(
+        self,
+        headers: Mapping[str, Any],
+        generation_result: Mapping[str, Any],
+        context_limit: int,
+    ) -> Optional[dict[str, Any]]:
+        return self.runtime.record_generation(
+            self.session_id(headers),
+            int(generation_result.get("prompt_tokens", 0) or 0),
+            int(generation_result.get("completion_tokens", 0) or 0),
+            int(context_limit),
+            headers,
+        )
+
+    @staticmethod
+    def error_payload(exc: Exception) -> tuple[int, dict[str, Any]]:
+        return ContextManagementRuntime.error_payload(exc)
+
+
+# GBNF grammar for the exact compaction-state contract. The root cannot finish
+# until the required non-empty summary and all typed fields have been emitted;
+# this prevents an immediate EOS token from producing an empty MAP response.
+_COMPACTION_STATE_GBNF = r"""
+root ::= ws "{" ws summary-key ws ":" ws nonempty-json-string ws "," ws facts-key ws ":" ws string-array ws "," ws decisions-key ws ":" ws string-array ws "," ws constraints-key ws ":" ws string-array ws "," ws open-questions-key ws ":" ws string-array ws "," ws pending-tasks-key ws ":" ws string-array ws "," ws completed-tasks-key ws ":" ws string-array ws "," ws pending-user-request-key ws ":" ws json-string ws "," ws resume-instruction-key ws ":" ws json-string ws "," ws active-tool-cycle-key ws ":" ws json-string ws "," ws identifiers-key ws ":" ws string-array ws "," ws evidence-refs-key ws ":" ws string-array ws "," ws tool-results-key ws ":" ws string-array ws "," ws warnings-key ws ":" ws string-array ws "}" ws
+summary-key ::= "\"summary\""
+facts-key ::= "\"facts\""
+decisions-key ::= "\"decisions\""
+constraints-key ::= "\"constraints\""
+open-questions-key ::= "\"open_questions\""
+pending-tasks-key ::= "\"pending_tasks\""
+completed-tasks-key ::= "\"completed_tasks\""
+pending-user-request-key ::= "\"pending_user_request\""
+resume-instruction-key ::= "\"resume_instruction\""
+active-tool-cycle-key ::= "\"active_tool_cycle\""
+identifiers-key ::= "\"identifiers\""
+evidence-refs-key ::= "\"evidence_refs\""
+tool-results-key ::= "\"tool_results\""
+warnings-key ::= "\"warnings\""
+string-array ::= "[" ws (json-string (ws "," ws json-string)*)? ws "]"
+json-string ::= "\"" json-char* "\""
+nonempty-json-string ::= "\"" json-char json-char* "\""
+json-char ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" hex hex hex hex)
+hex ::= [0-9a-fA-F]
+ws ::= [ \t\n\r]*
+"""
+
+
+def make_native_compaction_generator(
+    native_generate: Callable[..., dict[str, Any]],
+    context_limit: int,
+) -> Callable[..., dict[str, Any]]:
+    """Generate schema-constrained compaction JSON and retain native diagnostics.
+
+    The model lock is acquired by the job worker, not by this callback. The
+    callback therefore assumes its caller owns the shared model-busy lock.
+    A GBNF root requires a nonempty summary, so EOS is not legal before a
+    complete state object has been generated. The native stop/token metadata
+    is returned to context_compaction for actionable failure diagnostics.
+    """
+    def _generate(prompt: str, max_output_tokens: int, *, attempt: int = 0) -> dict[str, Any]:
+        attempt = max(0, int(attempt))
+        # The prior first attempt used temperature=0.1/top_k=1, which is
+        # extremely greedy and can select EOS immediately. Constrained JSON
+        # decoding makes modest sampling safer without sacrificing structure.
+        sampling = (
+            (0.20, 40, 0.95),
+            (0.30, 60, 0.97),
+            (0.40, 80, 0.98),
+            (0.45, 100, 0.98),
+        )[min(attempt, 3)]
+        temperature, top_k, top_p = sampling
+        result = native_generate(
+            {
+                "prompt": prompt,
+                "memory": "",
+                "max_context_length": int(context_limit),
+                "max_length": int(max_output_tokens),
+                "temperature": temperature,
+                "top_k": top_k,
+                "top_p": top_p,
+                "rep_pen": 1.0,
+                "stop_sequence": [],
+                "ban_eos_token": False,
+                "grammar": _COMPACTION_STATE_GBNF,
+            },
+            stream_flag=False,
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError("Native generator returned an invalid result")
+        return {
+            "status": result.get("status", -1),
+            "text": result.get("text", ""),
+            "completion_tokens": result.get("completion_tokens"),
+            "stopreason": result.get("stopreason"),
+            "prompt_tokens": result.get("prompt_tokens"),
+            "attempt": attempt,
+            "max_output_tokens": int(max_output_tokens),
+            "temperature": temperature,
+            "top_k": top_k,
+            "top_p": top_p,
+        }
+    _generate.model_fingerprint = ""
+    _generate.compaction_context_limit = int(context_limit)
+    return _generate
