@@ -3353,6 +3353,7 @@ def sd_build_gen_payload(genparams):
         "cfg_scale": cfg_scale,
         "distilled_guidance": distilled_guidance,
         "shifted_timestep": shifted_timestep,
+        "dgl_sdxl": bool(tryparseint(genparams.get("dgl_sdxl", 0), 0)) or None,
         "flow_shift": flow_shift,
         "sample_steps": sample_steps,
         "width": width,
