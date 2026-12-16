@@ -2167,6 +2167,17 @@ static std::string dgl_var(const char* name, const std::vector<float>& values) {
     return dgl_named(name, ss.str());
 }
 
+static std::string dgl_var(const char* name, const std::vector<std::string>& values) {
+    std::stringstream ss;
+    ss << "[";
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i != 0) ss << ", ";
+        ss << dgl_quote(values[i]);
+    }
+    ss << "]";
+    return dgl_named(name, ss.str());
+}
+
 static float get_default_eta(sample_method_t method) {
     switch (method) {
         case EULER_A_SAMPLE_METHOD:
@@ -2312,6 +2323,13 @@ static std::string dgl_generation_vars(const SDLoadParams& lp, const SDGenParams
     // CFG++ samplers (euler_cfg_pp, euler_a_cfg_pp) require a negative branch
     bool is_cfg_pp = (method == "euler_cfg_pp" || method == "euler_a_cfg_pp");
     bool use_cfg = (cfg_scale != 1.0f) || is_cfg_pp;
+    // LoRA variables
+    std::vector<std::string> lora_paths;
+    std::vector<float> lora_weights;
+    for (const auto& lora : gp.loras) {
+        lora_paths.push_back(lora.path);
+        lora_weights.push_back(lora.multiplier);
+    }
     return std::string{}
         + dgl_var("prompt", sd_field_value_or(gp.prompt, std::string{" "}))
         + dgl_var("negative_prompt", sd_field_value_or(gp.negative_prompt, std::string{""}))
@@ -2333,6 +2351,9 @@ static std::string dgl_generation_vars(const SDLoadParams& lp, const SDGenParams
         + dgl_var("tile_size_h",        std::max(gp.vae_tile_size, 0)) // 0 -> default
         + dgl_var("use_timestep_limit", timestep_limit != 0)
         + dgl_var("timestep_limit",     timestep_limit)
+        + dgl_var("lora_paths",         lora_paths)
+        + dgl_var("lora_weights",       lora_weights)
+        + dgl_var("lora_apply_mode",    sd_lora_apply_mode_name(lp.lora_apply_mode))
         ;
 }
 
@@ -2340,7 +2361,7 @@ static std::string dgl_generation_vars(const SDLoadParams& lp, const SDGenParams
 // controlled by the option dicts and controlling booleans.
 // (note these must stay inline under main due to dgl rules)
 static constexpr char dgl_loader_block[] = R"(
-    unet = if use_unet_model {
+    base_model = if use_unet_model {
         load_unet(model_path
             , family = family, wtype = wtype
             , backend = unet_options.backend, params_backend = unet_options.params_backend
@@ -2472,7 +2493,7 @@ static std::string dgl_preload_script(const SDLoadParams& lp, SDVersion version,
         + dgl_loader_block
         + extra
         + dgl_preload_loras(lp, version, lora_map)
-        + "    return { unet = unet, text = text, vae = vae }\n"
+        + "    return { model = base_model, text = text, vae = vae }\n"
         + "}\n";
 }
 
@@ -2486,8 +2507,10 @@ static constexpr char dgl_generation_block[] = R"(
     } else {
         pos_text
     }
-    pos_predict = predictor(unet, pos_text)
-    neg_predict = predictor(unet, neg_text)
+    loras  = load_loras(lora_paths)
+    model  = apply_loras(base_model, loras, weights = lora_weights)
+    pos_predict = predictor(model, pos_text)
+    neg_predict = predictor(model, neg_text)
     sampling_predict = if use_cfg {
         cfg(pos_predict, neg_predict, scale = cfg_scale)
     } else {
@@ -2498,7 +2521,7 @@ static constexpr char dgl_generation_block[] = R"(
     start  = add_noise(sampling_predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     predict = if use_timestep_limit {
         args = { predict = sampling_predict, timestep_limit = timestep_limit }
-        predictor(unet, pos_text, transform = nitrofusion_step, transform_args = args)
+        predictor(model, pos_text, transform = nitrofusion_step, transform_args = args)
     } else {
         sampling_predict
     }
@@ -3970,10 +3993,6 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
                 gp.vid_start_frame.valid() || gp.vid_end_frame.valid()) {
             return sd_format("KCPP SD: %s is currently supported in text-to-image only", dgl_name);
         }
-        // LoRAs are unsupported in the DGL path
-        if (gp.lora_map.items.size() > 0) {
-            return sd_format("KCPP SD: LoRAs are currently not supported with %s", dgl_name);
-        }
     }
 
     // strength is used for image-to-image and for video
@@ -4173,15 +4192,25 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
             if (img != nullptr) {
                 result_images.push_back(KcppImage::from_tensor(img));
                 nlohmann::json jsonresult = parse_generation_info(script.c_str());
-                // the extractor does not know about the timestep shift (and,
-                // for a TAE, it sees no load_vae call); fill both in
                 if (jsonresult.is_object()) {
+                    // the extractor does not know about the timestep shift
                     if (sd_field_is_set(gp.shifted_timestep)) {
                         jsonresult["shifted_timestep"] = gp.shifted_timestep;
                     }
+                    // for a TAE, the extractor doesn't see the load_vae call
                     const std::string& taesd = sd_params->load_params.taesd_path;
                     if (!taesd.empty()) {
                         jsonresult["vae_path"] = friendly_model_name(taesd);
+                    }
+                    // the extractor only reports apply_lora calls with literal
+                    // paths, so it cannot see apply_loras (variable lists);
+                    // fill from the request's LoRA list when it reported none
+                    if (jsonresult.value("loras", nlohmann::json::array()).empty() && !gp.loras.empty()) {
+                        nlohmann::json loras = nlohmann::json::array();
+                        for (const auto& lora : gp.loras) {
+                            loras.push_back({{"path", lora.path}, {"weight", lora.multiplier}});
+                        }
+                        jsonresult["loras"] = std::move(loras);
                     }
                 }
                 jsonresults.push_back(std::move(jsonresult));
