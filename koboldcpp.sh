@@ -185,13 +185,14 @@ if [ -n "$KCPP_PORTABLE" ]; then
 	LLAMA_PORTABLE_FLAG="LLAMA_PORTABLE=1"
 	# The Makefile generates these fallback libraries only on x86.
 	if [ "$ARCH" = x64 ]; then
-		PORTABLE_SO="--add-data ./koboldcpp_failsafe.so:. --add-data ./koboldcpp_noavx2.so:. --add-data ./koboldcpp_vulkan_noavx2.so:. --add-data ./koboldcpp_vulkan_noext_shaders.so:."
+		PORTABLE_SO="--add-data ./koboldcpp_failsafe.so:. --add-data ./koboldcpp_noavx2.so:. --add-data ./koboldcpp_vulkan_noavx2.so:."
 		VULKAN_FAILSAFE_SO="--add-data ./koboldcpp_vulkan_failsafe.so:."
 	fi
 fi
 
-COMMON_SO="--add-data ./koboldcpp_common.so:."
-VULKAN_SO="--add-data ./koboldcpp_vulkan.so:. --add-data ./koboldcpp_vulkan_shaders.so:."
+# Old-CPU packages omit the normal Vulkan backend but use the same shaders.
+COMMON_SO="--add-data ./koboldcpp_common.so:. --add-data ./koboldcpp_vulkan_shaders.so:."
+VULKAN_SO="--add-data ./koboldcpp_vulkan.so:."
 PORTABLE_SO="$COMMON_SO $PORTABLE_SO"
 
 if [ "$KCPP_CUDA" = "rocm" ]; then

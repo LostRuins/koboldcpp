@@ -23,7 +23,7 @@ $(error LLAMA_CUBLAS and LLAMA_HIPBLAS share object files; enable only one and r
 endif
 endif
 
-.PHONY: install finishedmsg tinylibwebp tinylibwebp-smoke koboldcpp_default_backend koboldcpp_common koboldcpp_vulkan_shaders koboldcpp_vulkan_noext_shaders
+.PHONY: install finishedmsg tinylibwebp tinylibwebp-smoke koboldcpp_default_backend koboldcpp_common koboldcpp_vulkan_shaders
 
 default: koboldcpp_default koboldcpp_failsafe koboldcpp_noavx2 koboldcpp_vulkan_failsafe koboldcpp_cublas koboldcpp_hipblas koboldcpp_vulkan koboldcpp_vulkan_noavx2 finishedmsg
 tools: quantize_gpt2 quantize_gptj quantize_gguf quantize_neox quantize_mpt ttsmain whispermain sdmain gguf-split
@@ -548,15 +548,12 @@ endif
 endif
 endif
 
-ifdef NO_VULKAN_EXTENSIONS
-VKGEN_NOEXT_ADD = -DNO_VULKAN_EXTENSIONS
-VKGEN_SUFFIX = -noext
-else
-VKGEN_SUFFIX =
-endif
-VKGEN_NOEXT_FORCE = -DNO_VULKAN_EXTENSIONS
-VKGEN_HPP = ggml/src/ggml-vulkan-shaders$(VKGEN_SUFFIX).hpp
-VKGEN_CPP = ggml/src/ggml-vulkan-shaders$(VKGEN_SUFFIX).cpp
+KCPP_VK_OBJECT = $(if $(NO_VULKAN_EXTENSIONS),ggml-vulkan-noext.o,ggml-vulkan.o)
+VKGEN_DIR = ggml/src/ggml-vulkan/vulkan-shaders
+VKGEN_HPP = ggml/src/ggml-vulkan-shaders.hpp
+VKGEN_CPP = ggml/src/ggml-vulkan-shaders.cpp
+VKGEN_GLSLC = kcpp_src/bin/$(if $(filter Windows_NT,$(OS)),glslc.exe,glslc-linux)
+
 
 #
 # Print build information
@@ -758,16 +755,14 @@ ggml_v1_failsafe.o: otherarch/ggml_v1.c otherarch/ggml_v1.h
 #vulkan
 # ggml-vulkan.cpp textually includes these implementation files, so make must
 # rebuild the object whenever any of them changes.
-GGML_VULKAN_INCLUDED_SRCS = ggml/src/ggml-vulkan/ggml-vulkan-common.h ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+GGML_VULKAN_INCLUDED_SRCS = ggml/src/ggml-vulkan/ggml-vulkan-types.h ggml/src/ggml-vulkan/ggml-vulkan-common.h ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
 
-ggml-vulkan.o: ggml/src/ggml-vulkan/ggml-vulkan.cpp ggml/include/ggml-vulkan.h $(GGML_VULKAN_INCLUDED_SRCS) $(VKGEN_CPP) Makefile
-	$(CXX) $(CXXFLAGS) $(VKGEN_NOEXT_ADD) $(VULKAN_FLAGS) -c $< -o $@
-ggml-vulkan-shaders.o: $(VKGEN_CPP) ggml/include/ggml-vulkan.h
-	$(CXX) $(CXXFLAGS) $(VKGEN_NOEXT_ADD) $(VULKAN_FLAGS) -c $< -o $@
-ggml-vulkan-noext.o: ggml/src/ggml-vulkan/ggml-vulkan.cpp ggml/include/ggml-vulkan.h $(GGML_VULKAN_INCLUDED_SRCS) ggml/src/ggml-vulkan-shaders-noext.cpp Makefile
-	$(CXX) $(CXXFLAGS) $(VKGEN_NOEXT_FORCE) $(VULKAN_FLAGS) -c $< -o $@
-ggml-vulkan-shaders-noext.o: ggml/src/ggml-vulkan-shaders-noext.cpp ggml/include/ggml-vulkan.h
-	$(CXX) $(CXXFLAGS) $(VKGEN_NOEXT_FORCE) $(VULKAN_FLAGS) -c $< -o $@
+# All CPU variants share the same precompiled shaders. The compatibility
+# backend restricts device features before enabling extensions.
+ggml-vulkan.o ggml-vulkan-noext.o: ggml/src/ggml-vulkan/ggml-vulkan.cpp ggml/include/ggml-vulkan.h $(GGML_VULKAN_INCLUDED_SRCS) $(VKGEN_CPP) $(VKGEN_HPP) Makefile
+	$(CXX) $(CXXFLAGS) $(if $(filter ggml-vulkan-noext.o,$@),-DNO_VULKAN_EXTENSIONS) $(VULKAN_FLAGS) -c $< -o $@
+ggml-vulkan-shaders.o: $(VKGEN_CPP) $(VKGEN_HPP)
+	$(CXX) $(CXXFLAGS) $(VULKAN_FLAGS) -c $< -o $@
 
 # intermediate objects
 llama.o: src/llama.cpp ggml/include/ggml.h ggml/include/ggml-alloc.h ggml/include/ggml-backend.h ggml/include/ggml-cuda.h ggml/include/ggml-metal.h include/llama.h otherarch/llama-util.h src/llama-chat.cpp src/llama-mmap.cpp src/llama-context.cpp src/llama-adapter.cpp src/llama-arch.cpp src/llama-batch.cpp src/llama-vocab.cpp src/llama-grammar.cpp src/llama-sampler.cpp src/llama-kv-cache.cpp src/llama-kv-cache-dsa.cpp src/llama-kv-cache-dsv4.cpp src/llama-kv-cache-iswa.cpp src/llama-kv-cache-msa.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp src/llama-memory-recurrent.cpp src/llama-model-loader.cpp src/llama-model-saver.cpp src/llama-quant.cpp src/llama-hparams.cpp src/llama-graph.cpp src/llama-io.cpp src/llama-memory.cpp src/llama-moe-cache.cpp common/fit.cpp ggml/include/ggml.h ggml/include/ggml-cpu.h ggml/include/ggml-cuda.h include/llama.h otherarch/llama-util.h
@@ -959,6 +954,7 @@ kcpp_backend_vulkan_noavx2.o: kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h
 	$(CXX) $(CXXFLAGS) $(VULKAN_FLAGS) -c $< -o $@
 
 clean:
+	rm -vf $(VKGEN_CPP).tmp $(VKGEN_HPP).tmp $(VKGEN_CPP).*.spv
 	rm -vf *.o main ttsmain sdmain sdmain-vulkan whispermain quantize_gguf quantize_gpt2 quantize_gptj quantize_neox quantize_mpt vulkan-shaders-gen vulkan-shaders-gen-noext gguf-split mtmd-cli mainvk fitparams embedding embeddingvk qwen3tts rpcserver llamaserver llamaservervk rpcserver.exe llamaserver.exe llamaservervk.exe qwen3tts.exe embeddingvk.exe embedding.exe fitparams.exe mainvk.exe mtmd-cli.exe gguf-split.exe vulkan-shaders-gen.exe vulkan-shaders-gen-noext.exe main.exe ttsmain.exe sdmain.exe sdmain-vulkan.exe whispermain.exe quantize_gguf.exe quantize_gptj.exe quantize_gpt2.exe quantize_neox.exe quantize_mpt.exe koboldcpp_common.dll koboldcpp_backend.def koboldcpp_backend.dll.a koboldcpp_default.dll.a koboldcpp_vulkan_shaders.dll.a koboldcpp_vulkan_noext_shaders.dll.a koboldcpp_default.dll koboldcpp_failsafe.dll koboldcpp_noavx2.dll koboldcpp_vulkan_failsafe.dll koboldcpp_cublas.dll koboldcpp_hipblas.dll koboldcpp_vulkan.dll koboldcpp_vulkan_noavx2.dll koboldcpp_vulkan_shaders.dll koboldcpp_vulkan_noext_shaders.dll koboldcpp_common.so koboldcpp_default.so koboldcpp_failsafe.so koboldcpp_macos_failsafe.so koboldcpp_noavx2.so koboldcpp_vulkan_failsafe.so koboldcpp_cublas.so koboldcpp_hipblas.so koboldcpp_vulkan.so koboldcpp_vulkan_noavx2.so koboldcpp_vulkan_shaders.so koboldcpp_vulkan_noext_shaders.so ggml/src/ggml-vulkan-shaders.cpp ggml/src/ggml-vulkan-shaders.hpp ggml/src/ggml-vulkan-shaders-noext.cpp ggml/src/ggml-vulkan-shaders-noext.hpp
 	rm -vrf backend_routes
 	rm -vf $(OBJS_TINYLIBWEBP) $(LIB_TINYLIBWEBP) vendor/tinylibwebp/tests/anim_smoke.exe
@@ -993,13 +989,13 @@ endif
 # useful tools
 main: tools/completion/main.cpp tools/completion/completion.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-mainvk: tools/completion/main.cpp tools/completion/completion.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o ggml-vulkan.o ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+mainvk: tools/completion/main.cpp tools/completion/completion.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
-fitparams: tools/fit-params/main.cpp tools/fit-params/fit-params.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o ggml-vulkan.o ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+fitparams: tools/fit-params/main.cpp tools/fit-params/fit-params.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
 sdmain: $(OBJS_SDCOMMON) $(OBJS_SDMAIN) build-info.h ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-sdmain-vulkan: $(OBJS_SDCOMMON) $(OBJS_SDMAIN) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o ggml-vulkan.o ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+sdmain-vulkan: $(OBJS_SDCOMMON) $(OBJS_SDMAIN) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
 whispermain: otherarch/whispercpp/main.cpp otherarch/whispercpp/whisper.cpp kcpp_src/kcpp_backend.h kcpp_backend_default.o build-info.h ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
@@ -1011,45 +1007,35 @@ mtmd-cli: tools/mtmd/mtmd-cli.cpp $(MTMD_CORE_OBJS) common/debug.cpp common/arg.
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
 embedding: examples/embedding/embedding.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) src/llama-cparams.cpp build-info.h ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-embeddingvk: examples/embedding/embedding.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) src/llama-cparams.cpp build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o ggml-vulkan.o ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+embeddingvk: examples/embedding/embedding.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) src/llama-cparams.cpp build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
 ttscppmain: otherarch/ttscpp/cli/cli.cpp otherarch/ttscpp/cli/playback.cpp otherarch/ttscpp/cli/playback.h otherarch/ttscpp/cli/write_file.cpp otherarch/ttscpp/cli/write_file.h otherarch/ttscpp/cli/vad.cpp otherarch/ttscpp/cli/vad.h otherarch/ttscpp/src/ttscpp.cpp otherarch/ttscpp/src/ttstokenizer.cpp otherarch/ttscpp/src/ttssampler.cpp otherarch/ttscpp/src/parler_model.cpp otherarch/ttscpp/src/dac_model.cpp otherarch/ttscpp/src/ttsutil.cpp otherarch/ttscpp/src/ttsargs.cpp otherarch/ttscpp/src/ttst5_encoder_model.cpp otherarch/ttscpp/src/phonemizer.cpp otherarch/ttscpp/src/tts_model.cpp otherarch/ttscpp/src/kokoro_model.cpp otherarch/ttscpp/src/dia_model.cpp otherarch/ttscpp/src/orpheus_model.cpp otherarch/ttscpp/src/snac_model.cpp otherarch/ttscpp/src/general_neural_audio_codec.cpp ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
 qwen3tts: otherarch/qwen3tts/q3ttsmain.cpp otherarch/qwen3tts/qwen3_tts.cpp otherarch/qwen3tts/text_tokenizer.cpp otherarch/qwen3tts/gguf_loader.cpp otherarch/qwen3tts/tts_transformer.cpp otherarch/qwen3tts/audio_tokenizer_decoder.cpp otherarch/qwen3tts/audio_tokenizer_encoder.cpp otherarch/qwen3tts/coreml_code_predictor_stub.cpp ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-rpcserver: tools/rpc/rpc-server.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o ggml-vulkan.o ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+rpcserver: tools/rpc/rpc-server.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
 llamaserver: $(LLAMASERVER_SRCS) $(LLAMASERVER_COMMON_SRCS) build-info.h ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(LLAMASERVER_CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-llamaservervk: $(LLAMASERVER_SRCS) $(LLAMASERVER_COMMON_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o ggml-vulkan.o ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+llamaservervk: $(LLAMASERVER_SRCS) $(LLAMASERVER_COMMON_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(LLAMASERVER_CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
 
-ggml/src/ggml-vulkan-shaders.cpp: ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-ifdef VULKAN_BUILD
-	@$(MAKE) vulkan-shaders-gen
-endif
-ggml/src/ggml-vulkan-shaders-noext.cpp: ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-ifdef VULKAN_BUILD
-	@$(MAKE) vulkan-shaders-gen-noext
-endif
+# GNU Make 4.2 (Ubuntu 20.04) lacks explicit grouped targets. The two
+# outputs share a single pattern rule, even when building variants in parallel.
+.PHONY: vulkan-shaders-gen
+vulkan-shaders-gen: $(VKGEN_CPP) $(VKGEN_HPP)
 
-vulkan-shaders-gen: ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-	@echo 'Vulkan shaders need to be regenerated. This can only be done on Windows or Linux. Please stand by...'
-	$(CXX) $(CXXFLAGS) $(VKGEN_NOEXT_ADD) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
+ggml/src/ggml-vulkan-%.cpp ggml/src/ggml-vulkan-%.hpp: $(VKGEN_DIR)/vulkan-shaders-gen.cpp kcpp_src/vulkan_offline_compiler.h $(wildcard $(VKGEN_DIR)/*.comp $(VKGEN_DIR)/*.glsl $(VKGEN_GLSLC)) Makefile
+	$(CXX) $(CXXFLAGS) $< -o vulkan-shaders-gen $(LDFLAGS)
 ifeq ($(OS),Windows_NT)
-	@echo 'Now rebuilding vulkan shaders for Windows...'
-	./vulkan-shaders-gen.exe --glslc kcpp_src/bin/glslc.exe --input-dir ggml/src/ggml-vulkan/vulkan-shaders --target-hpp $(VKGEN_HPP) --target-cpp $(VKGEN_CPP) --output-dir vulkan-spv-tmp
-	@echo 'Vulkan Shaders Rebuilt for Windows...'
+	./vulkan-shaders-gen.exe $(VKGEN_HPP) $(VKGEN_CPP) $(VKGEN_GLSLC) $(VKGEN_DIR)
 else
-	@echo 'Now rebuilding vulkan shaders for Linux...'
-	@chmod +x vulkan-shaders-gen
-	@echo 'Checking for a usable glslc compiler...'
 	@GLSLC_BIN=$$( \
-		BUNDLED_GLSLC=./kcpp_src/bin/glslc-linux; \
+		BUNDLED_GLSLC=./$(VKGEN_GLSLC); \
 		if [ -f "$$BUNDLED_GLSLC" ]; then chmod +x "$$BUNDLED_GLSLC" 2>/dev/null || true; fi; \
 		if [ -n "$(LLAMA_USE_BUNDLED_GLSLC)" ]; then \
 			if [ -x "$$BUNDLED_GLSLC" ] && "$$BUNDLED_GLSLC" --version >/dev/null 2>&1; then \
-				echo "./kcpp_src/bin/glslc-linux"; \
+				echo "$$BUNDLED_GLSLC"; \
 			elif command -v glslc >/dev/null 2>&1 && glslc --version >/dev/null 2>&1; then \
 				echo "glslc"; \
 			else \
@@ -1059,7 +1045,7 @@ else
 			if command -v glslc >/dev/null 2>&1 && glslc --version >/dev/null 2>&1; then \
 				echo "glslc"; \
 			elif [ -x "$$BUNDLED_GLSLC" ] && "$$BUNDLED_GLSLC" --version >/dev/null 2>&1; then \
-				echo "./kcpp_src/bin/glslc-linux"; \
+				echo "$$BUNDLED_GLSLC"; \
 			else \
 				echo ""; \
 			fi; \
@@ -1069,50 +1055,8 @@ else
 		exit 1; \
 	else \
 		echo "Using GLSLC: $$GLSLC_BIN"; \
-		./vulkan-shaders-gen --glslc "$$GLSLC_BIN" --input-dir ggml/src/ggml-vulkan/vulkan-shaders --target-hpp $(VKGEN_HPP) --target-cpp $(VKGEN_CPP) --output-dir vulkan-spv-tmp; \
+		./vulkan-shaders-gen $(VKGEN_HPP) $(VKGEN_CPP) "$$GLSLC_BIN" $(VKGEN_DIR); \
 	fi
-	@echo 'Vulkan Shaders Rebuilt for Linux...'
-endif
-
-vulkan-shaders-gen-noext: ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-	@echo 'Vulkan shaders need to be regenerated (no extensions). This can only be done on Windows or Linux. Please stand by...'
-	$(CXX) $(CXXFLAGS) $(VKGEN_NOEXT_FORCE) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-ifeq ($(OS),Windows_NT)
-	@echo 'Now rebuilding vulkan shaders (no extensions) for Windows...'
-	./vulkan-shaders-gen-noext.exe --glslc kcpp_src/bin/glslc.exe --input-dir ggml/src/ggml-vulkan/vulkan-shaders --target-hpp ggml/src/ggml-vulkan-shaders-noext.hpp --target-cpp ggml/src/ggml-vulkan-shaders-noext.cpp --output-dir vulkan-spv-noext-tmp
-	@echo 'Vulkan Shaders (no extensions) Rebuilt for Windows...'
-else
-	@echo 'Now rebuilding vulkan shaders (no extensions) for Linux...'
-	@chmod +x vulkan-shaders-gen-noext
-	@echo 'Checking for a usable glslc compiler...'
-	@GLSLC_BIN=$$( \
-		BUNDLED_GLSLC=./kcpp_src/bin/glslc-linux; \
-		if [ -f "$$BUNDLED_GLSLC" ]; then chmod +x "$$BUNDLED_GLSLC" 2>/dev/null || true; fi; \
-		if [ -n "$(LLAMA_USE_BUNDLED_GLSLC)" ]; then \
-			if [ -x "$$BUNDLED_GLSLC" ] && "$$BUNDLED_GLSLC" --version >/dev/null 2>&1; then \
-				echo "./kcpp_src/bin/glslc-linux"; \
-			elif command -v glslc >/dev/null 2>&1 && glslc --version >/dev/null 2>&1; then \
-				echo "glslc"; \
-			else \
-				echo ""; \
-			fi; \
-		else \
-			if command -v glslc >/dev/null 2>&1 && glslc --version >/dev/null 2>&1; then \
-				echo "glslc"; \
-			elif [ -x "$$BUNDLED_GLSLC" ] && "$$BUNDLED_GLSLC" --version >/dev/null 2>&1; then \
-				echo "./kcpp_src/bin/glslc-linux"; \
-			else \
-				echo ""; \
-			fi; \
-		fi); \
-	if [ -z "$$GLSLC_BIN" ]; then \
-		echo "Error: No usable glslc found. Vulkan shaders (no extensions) cannot be compiled!" >&2; \
-		exit 1; \
-	else \
-		echo "Using GLSLC: $$GLSLC_BIN"; \
-		./vulkan-shaders-gen-noext --glslc "$$GLSLC_BIN" --input-dir ggml/src/ggml-vulkan/vulkan-shaders --target-hpp ggml/src/ggml-vulkan-shaders-noext.hpp --target-cpp ggml/src/ggml-vulkan-shaders-noext.cpp --output-dir vulkan-spv-noext-tmp; \
-	fi
-	@echo 'Vulkan Shaders (no extensions) Rebuilt for Linux...'
 endif
 
 # High-level objects are identical for every MinGW/Linux variant.  Keep these in
@@ -1141,7 +1085,7 @@ KOBOLDCPP_FAILSAFE_VARIANT_OBJS = ggml_v4_failsafe.o ggml-cpu_v4_failsafe.o ggml
 KOBOLDCPP_NOAVX2_VARIANT_OBJS = ggml_v4_noavx2.o ggml-cpu_v4_noavx2.o ggml-ops-noavx2.o ggml-vec-noavx2.o ggml_v3_noavx2.o ggml_v2_noavx2.o ggml_v1_failsafe.o kcpp_backend_failsafe.o ggml-backend-reg_default.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_NOAVX2_ISA_OBJS)
 # Keep the generated shader arrays outside the Vulkan variants.  The standard
 # and no-extension banks differ, but both old-CPU variants can share the latter.
-KOBOLDCPP_VULKAN_VARIANT_OBJS = ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3.o ggml_v2.o ggml_v1.o kcpp_backend_vulkan.o ggml-vulkan.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_DEFAULT_ISA_OBJS)
+KOBOLDCPP_VULKAN_VARIANT_OBJS = ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3.o ggml_v2.o ggml_v1.o kcpp_backend_vulkan.o $(KCPP_VK_OBJECT) ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_DEFAULT_ISA_OBJS)
 KOBOLDCPP_VULKAN_NOAVX2_VARIANT_OBJS = ggml_v4_vulkan_noavx2.o ggml-cpu_v4_noavx2.o ggml-ops-noavx2.o ggml-vec-noavx2.o ggml_v3_noavx2.o ggml_v2_noavx2.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_NOAVX2_ISA_OBJS)
 KOBOLDCPP_VULKAN_FAILSAFE_VARIANT_OBJS = ggml_v4_vulkan_failsafe.o ggml-cpu_v4_failsafe.o ggml-ops-failsafe.o ggml-vec-failsafe.o ggml_v3_failsafe.o ggml_v2_failsafe.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_FAILSAFE_ISA_OBJS)
 
@@ -1168,7 +1112,6 @@ KCPP_BACKEND_ROUTE_ROOT = backend_routes
 KCPP_BACKEND_ROUTE_DLL = koboldcpp_backend.dll
 KCPP_FORWARDER_AWK = kcpp_src/packaging/backend_forwarder.awk
 KCPP_VULKAN_SHADER_LINK = koboldcpp_vulkan_shaders.dll.a
-KCPP_VULKAN_NOEXT_SHADER_LINK = koboldcpp_vulkan_noext_shaders.dll.a
 NM ?= nm
 DLLTOOL ?= dlltool
 
@@ -1197,17 +1140,13 @@ koboldcpp_common: koboldcpp_default_backend $(KOBOLDCPP_HIGHLEVEL_OBJS)
 
 KCPP_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ -shared $(KCPP_VARIANT_EXPORT_FLAGS) -o $@.dll $(LDFLAGS)
 KCPP_VULKAN_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ $(KCPP_VULKAN_SHADER_LINK) $(VULKAN_LIB) -shared $(KCPP_VARIANT_EXPORT_FLAGS) -o $@.dll $(LDFLAGS)
-KCPP_VULKAN_NOEXT_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ $(KCPP_VULKAN_NOEXT_SHADER_LINK) $(VULKAN_LIB) -shared $(KCPP_VARIANT_EXPORT_FLAGS) -o $@.dll $(LDFLAGS)
 
 koboldcpp_vulkan_shaders: ggml-vulkan-shaders.o
 	$(CXX) $^ -shared -s -Wl,--out-implib,$(KCPP_VULKAN_SHADER_LINK) -o koboldcpp_vulkan_shaders.dll
 
-koboldcpp_vulkan_noext_shaders: ggml-vulkan-shaders-noext.o
-	$(CXX) $^ -shared -s -Wl,--out-implib,$(KCPP_VULKAN_NOEXT_SHADER_LINK) -o koboldcpp_vulkan_noext_shaders.dll
 else
 KCPP_VARIANT_SONAME = koboldcpp_backend.so
 KCPP_VULKAN_SHADER_LINK = ./koboldcpp_vulkan_shaders.so
-KCPP_VULKAN_NOEXT_SHADER_LINK = ./koboldcpp_vulkan_noext_shaders.so
 koboldcpp_default_backend: $(KOBOLDCPP_DEFAULT_VARIANT_OBJS)
 	$(CXX) $(CXXFLAGS) $(KOBOLDCPP_DEFAULT_VARIANT_OBJS) -shared -Wl,-soname,$(KCPP_VARIANT_SONAME) -o koboldcpp_default.so $(LDFLAGS)
 
@@ -1216,13 +1155,10 @@ koboldcpp_common: koboldcpp_default_backend $(KOBOLDCPP_HIGHLEVEL_OBJS)
 
 KCPP_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ -shared -Wl,-soname,$(KCPP_VARIANT_SONAME) -o $@.so $(LDFLAGS)
 KCPP_VULKAN_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ $(KCPP_VULKAN_SHADER_LINK) $(VULKAN_LIB) -shared -Wl,-soname,$(KCPP_VARIANT_SONAME) -Wl,-rpath,'$$ORIGIN' -o $@.so $(LDFLAGS)
-KCPP_VULKAN_NOEXT_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ $(KCPP_VULKAN_NOEXT_SHADER_LINK) $(VULKAN_LIB) -shared -Wl,-soname,$(KCPP_VARIANT_SONAME) -Wl,-rpath,'$$ORIGIN' -o $@.so $(LDFLAGS)
 
 koboldcpp_vulkan_shaders: ggml-vulkan-shaders.o
 	$(CXX) $^ -shared -s -Wl,-soname,koboldcpp_vulkan_shaders.so -o koboldcpp_vulkan_shaders.so
 
-koboldcpp_vulkan_noext_shaders: ggml-vulkan-shaders-noext.o
-	$(CXX) $^ -shared -s -Wl,-soname,koboldcpp_vulkan_noext_shaders.so -o koboldcpp_vulkan_noext_shaders.so
 endif
 
 koboldcpp_default: koboldcpp_common
@@ -1277,13 +1213,13 @@ ifeq ($(OS),Windows_NT)
 	$(call KCPP_BUILD_BACKEND_FORWARDER,koboldcpp_vulkan)
 endif
 ifdef NOAVX2_BUILD
-koboldcpp_vulkan_noavx2: $(KOBOLDCPP_VULKAN_NOAVX2_VARIANT_OBJS) | koboldcpp_common koboldcpp_vulkan_noext_shaders
-	$(KCPP_VULKAN_NOEXT_VARIANT_BUILD)
+koboldcpp_vulkan_noavx2: $(KOBOLDCPP_VULKAN_NOAVX2_VARIANT_OBJS) | koboldcpp_common koboldcpp_vulkan_shaders
+	$(KCPP_VULKAN_VARIANT_BUILD)
 ifeq ($(OS),Windows_NT)
 	$(call KCPP_BUILD_BACKEND_FORWARDER,koboldcpp_vulkan_noavx2)
 endif
-koboldcpp_vulkan_failsafe: $(KOBOLDCPP_VULKAN_FAILSAFE_VARIANT_OBJS) | koboldcpp_common koboldcpp_vulkan_noext_shaders
-	$(KCPP_VULKAN_NOEXT_VARIANT_BUILD)
+koboldcpp_vulkan_failsafe: $(KOBOLDCPP_VULKAN_FAILSAFE_VARIANT_OBJS) | koboldcpp_common koboldcpp_vulkan_shaders
+	$(KCPP_VULKAN_VARIANT_BUILD)
 ifeq ($(OS),Windows_NT)
 	$(call KCPP_BUILD_BACKEND_FORWARDER,koboldcpp_vulkan_failsafe)
 endif
@@ -1345,12 +1281,12 @@ koboldcpp_hipblas:
 endif
 
 ifdef VULKAN_BUILD
-koboldcpp_vulkan: ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3.o ggml_v2.o ggml_v1.o kcpp_backend_vulkan.o ggml-vulkan.o ggml-vulkan-shaders.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
+koboldcpp_vulkan: ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3.o ggml_v2.o ggml_v1.o kcpp_backend_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
 	$(VULKAN_BUILD)
 ifdef NOAVX2_BUILD
-koboldcpp_vulkan_noavx2: ggml_v4_vulkan_noavx2.o ggml-cpu_v4_noavx2.o ggml-ops-noavx2.o ggml-vec-noavx2.o ggml_v3_noavx2.o ggml_v2_noavx2.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-vulkan-shaders-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_SIMPLE)
+koboldcpp_vulkan_noavx2: ggml_v4_vulkan_noavx2.o ggml-cpu_v4_noavx2.o ggml-ops-noavx2.o ggml-vec-noavx2.o ggml_v3_noavx2.o ggml_v2_noavx2.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-vulkan-shaders.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_SIMPLE)
 	$(VULKAN_BUILD)
-koboldcpp_vulkan_failsafe: ggml_v4_vulkan_failsafe.o ggml-cpu_v4_failsafe.o ggml-ops-failsafe.o ggml-vec-failsafe.o ggml_v3_failsafe.o ggml_v2_failsafe.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-vulkan-shaders-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FAILSAFE)
+koboldcpp_vulkan_failsafe: ggml_v4_vulkan_failsafe.o ggml-cpu_v4_failsafe.o ggml-ops-failsafe.o ggml-vec-failsafe.o ggml_v3_failsafe.o ggml_v2_failsafe.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-vulkan-shaders.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FAILSAFE)
 	$(VULKAN_BUILD)
 else
 koboldcpp_vulkan_noavx2:

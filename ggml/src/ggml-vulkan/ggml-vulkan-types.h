@@ -101,11 +101,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
-#ifndef NO_VULKAN_EXTENSIONS
 #include "ggml-vulkan-shaders.hpp"
-#else
-#include "ggml-vulkan-shaders-noext.hpp"
-#endif
 
 #if !defined(VK_KHR_shader_bfloat16)
 
@@ -1562,8 +1558,8 @@ static constexpr uint32_t RDNA_DEFAULT_SUBGROUP_SIZE = 32;
 
 struct CompileTask {
     vk_pipeline pipeline;
-    size_t spv_size;
-    const void * spv_data;
+    size_t shader_size;
+    const char * shader_data;
     std::string entrypoint;
     uint32_t parameter_count;
     std::array<uint32_t, 3> wg_denoms;

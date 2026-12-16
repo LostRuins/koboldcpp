@@ -1,0 +1,116 @@
+#pragma once
+
+// Host-only helpers for vulkan-shaders-gen. Keep variant enumeration and the
+// generated dispatch tables in upstream's generator.
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <fstream>
+#include <future>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace kcpp {
+
+// Inherit glslc diagnostics and pass macros as argv, without a shell.
+inline bool run_glslc(std::vector<std::string> & args) {
+    std::vector<char *> argv;
+    for (auto & arg : args) {
+        argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+#ifdef _WIN32
+    return _spawnvp(_P_WAIT, argv[0], argv.data()) == 0;
+#else
+    pid_t pid;
+    if (posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ) != 0) {
+        return false;
+    }
+    int status;
+    pid_t result;
+    do {
+        result = waitpid(pid, &status, 0);
+    } while (result == -1 && errno == EINTR);
+    return result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
+template<class Recipe>
+std::vector<uint32_t> compile_shader(const std::string & compiler, const std::string & dir,
+                                     const std::string & name, const Recipe & info, const std::string & output) {
+    struct cleanup {
+        const std::string & path;
+        ~cleanup() { std::remove(path.c_str()); }
+    } temp{output};
+    std::vector<std::string> args = {compiler, "-fshader-stage=compute",
+        info.spv16 ? "--target-env=vulkan1.3" : "--target-env=vulkan1.2",
+        dir + "/" + info.source, "-o", output};
+    // Match the spirv-opt workarounds in upstream ggml-vulkan-shaderc.cpp.
+    if (name.find("_cm1") == std::string::npos && name.find("bf16") == std::string::npos &&
+        name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos) {
+        args.emplace_back("-O");
+    }
+    for (const auto & [key, value] : info.defines) {
+        args.push_back("-D" + key + "=" + value);
+    }
+    if (!run_glslc(args)) {
+        throw std::runtime_error("glslc failed for " + name + " (" + info.source + ")");
+    }
+    std::ifstream file(output, std::ios::binary | std::ios::ate);
+    const std::streamoff size = file.tellg();
+    if (size < 20 || size % 4 != 0) {
+        throw std::runtime_error("Missing or truncated SPIR-V for " + name);
+    }
+    std::vector<uint32_t> words(size / 4);
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char *>(words.data()), size) || words[0] != 0x07230203 ||
+        words[1] != (info.spv16 ? 0x10600u : 0x10500u)) {
+        throw std::runtime_error("Invalid SPIR-V header for " + name);
+    }
+    return words;
+}
+
+template<class Recipes>
+void write_shaders(const Recipes & recipes, const std::string & compiler, const std::string & dir,
+                   const std::string & source, std::ostream & hdr, std::ostream & src) {
+    // Bound the live compiler processes and emit results in stable recipe order.
+    const unsigned jobs = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+    std::deque<std::future<std::vector<uint32_t>>> pending;
+    auto next = recipes.begin();
+    unsigned slot = 0;
+    for (const auto & recipe : recipes) {
+        while (next != recipes.end() && pending.size() < jobs) {
+            const auto item = next++;
+            const auto output = source + "." + std::to_string(slot++ % jobs) + ".spv";
+            pending.emplace_back(std::async(std::launch::async, [&, item, output] {
+                return compile_shader(compiler, dir, item->first, item->second, output);
+            }));
+        }
+        const auto words = pending.front().get();
+        pending.pop_front();
+        const auto & name = recipe.first;
+        // Keep upstream's byte-pointer interface with properly aligned word storage.
+        hdr << "extern const char * const " << name << "_data;\n"
+            << "extern const size_t " << name << "_len;\n";
+        src << "static const uint32_t " << name << "_words[] = {\n" << std::hex;
+        for (size_t i = 0; i < words.size(); ++i) {
+            src << "0x" << words[i] << (i % 16 == 15 ? ",\n" : ",");
+        }
+        src << std::dec << "};\nconst char * const " << name << "_data = reinterpret_cast<const char *>(" << name << "_words);\n"
+            << "const size_t " << name << "_len = sizeof(" << name << "_words);\n";
+    }
+}
+
+} // namespace kcpp
