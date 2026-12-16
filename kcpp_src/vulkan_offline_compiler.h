@@ -89,11 +89,13 @@ void write_shaders(const Recipes & recipes, const std::string & compiler, const 
     const unsigned jobs = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
     std::deque<std::future<std::vector<uint32_t>>> pending;
     auto next = recipes.begin();
-    unsigned slot = 0;
+    size_t scheduled = 0;
     for (const auto & recipe : recipes) {
         while (next != recipes.end() && pending.size() < jobs) {
             const auto item = next++;
-            const auto output = source + "." + std::to_string(slot++ % jobs) + ".spv";
+            const auto output = source + "." + std::to_string(scheduled % jobs) + ".spv";
+            std::printf("[%4zu/%zu] Compiling %s\n", ++scheduled, recipes.size(), item->first.c_str());
+            std::fflush(stdout);
             pending.emplace_back(std::async(std::launch::async, [&, item, output] {
                 return compile_shader(compiler, dir, item->first, item->second, output);
             }));
