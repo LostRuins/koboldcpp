@@ -9194,6 +9194,21 @@ Change Mode<br>
                 printablegenparams_raw = truncate_long_json(genparams,trunc_len)
                 utfprint("\nInput: " + json.dumps(printablegenparams_raw,ensure_ascii=False),1)
 
+                # Ollama clients send an empty prompt (/api/generate) or no messages (/api/chat) just to load the model.
+                # The model is already loaded, so reply right away like Ollama instead of generating from nothing.
+                if (api_format == 6 and not genparams.get('prompt') and not genparams.get('images')) or (api_format == 7 and not genparams.get('messages')):
+                    loadresp = {"model": textName if (autoswapmode and textName is not None) else friendlymodelname, "created_at": str(datetime.now(timezone.utc).isoformat()), "done": True, "done_reason": "load"}
+                    if api_format == 6:
+                        loadresp["response"] = ""
+                    else:
+                        loadresp["message"] = {"role": "assistant", "content": ""}
+                    genresp = json.dumps(loadresp).encode()
+                    self.send_response(200)
+                    self.send_header('content-length', str(len(genresp)))
+                    self.end_headers(content_type='application/json')
+                    self.wfile.write(genresp)
+                    return
+
                 # transform genparams (only used for text gen) first
                 try:
                     genparams = transform_genparams(genparams, api_format, use_jinja)
