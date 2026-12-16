@@ -5623,6 +5623,42 @@ ws ::= | " " | "\n" [ \t]{0,20}
     if "use_default_badwordsids" in genparams and "ban_eos_token" not in genparams:
         genparams["ban_eos_token"] = genparams.get('use_default_badwordsids', False)
 
+    if api_format in (4, 7) or (api_format == 6 and genparams.get("format")):
+        # Both Ollama endpoints accept format as either "json" or a JSON schema object.
+        if api_format in (6, 7) and not genparams.get('response_format', None):
+            ollamaformat = genparams.get('format', None)
+            if isinstance(ollamaformat, str) and ollamaformat.lower() == "json":
+                genparams['response_format'] = {"type": "json_object"}
+            elif isinstance(ollamaformat, dict) and ollamaformat:
+                genparams['response_format'] = {"type": "json_schema", "json_schema": {"schema": ollamaformat}}
+
+        # handle structured outputs
+        respformat = genparams.get('response_format', None)
+        if respformat:
+            try:
+                rt = respformat.get('type')
+                if rt.lower() == "json_schema":
+                    schema = respformat.get('json_schema').get('schema')
+                    decoded = convert_json_to_gbnf(schema)
+                    if decoded:
+                        genparams["grammar"] = decoded
+                elif rt.lower() == "json_object":
+                    # the shared grammar is rooted at an array for tool calls; a json_object reply is one object
+                    genparams["grammar"] = jsongrammar.replace("root   ::= arr", "root   ::= object", 1)
+            except Exception:
+                # In case of any issues, just do normal gen
+                print("Structured Output not valid - discarded")
+                pass
+        elif 'json_schema' in genparams:
+            try:
+                schema = genparams.get('json_schema')
+                decoded = convert_json_to_gbnf(schema)
+                if decoded:
+                    genparams["grammar"] = decoded
+            except Exception:
+                print("Structured Output (old format) not valid - discarded")
+                pass
+
     if api_format==1:
         genparams["prompt"] = genparams.get('text', "")
         genparams["top_k"] = tryparseint(genparams.get('top_k', 100), 100)
@@ -5689,41 +5725,6 @@ ws ::= | " " | "\n" [ \t]{0,20}
             continue_assistant_turn = genparams.get('continue_assistant_turn', True)
             latest_turn_was_assistant = False
             latest_turn_was_tool = False
-
-            # ollama chat requests structured outputs via "format": either "json" or a JSON schema object
-            if api_format==7 and not genparams.get('response_format', None):
-                ollamaformat = genparams.get('format', None)
-                if isinstance(ollamaformat, str) and ollamaformat.lower() == "json":
-                    genparams['response_format'] = {"type": "json_object"}
-                elif isinstance(ollamaformat, dict) and ollamaformat:
-                    genparams['response_format'] = {"type": "json_schema", "json_schema": {"schema": ollamaformat}}
-
-            # handle structured outputs
-            respformat = genparams.get('response_format', None)
-            if respformat:
-                try:
-                    rt = respformat.get('type')
-                    if rt.lower() == "json_schema":
-                        schema = respformat.get('json_schema').get('schema')
-                        decoded = convert_json_to_gbnf(schema)
-                        if decoded:
-                            genparams["grammar"] = decoded
-                    elif rt.lower() == "json_object":
-                        # the shared grammar is rooted at an array for tool calls; a json_object reply is one object
-                        genparams["grammar"] = jsongrammar.replace("root   ::= arr", "root   ::= object", 1)
-                except Exception:
-                    # In case of any issues, just do normal gen
-                    print("Structured Output not valid - discarded")
-                    pass
-            elif 'json_schema' in genparams:
-                try:
-                    schema = genparams.get('json_schema')
-                    decoded = convert_json_to_gbnf(schema)
-                    if decoded:
-                        genparams["grammar"] = decoded
-                except Exception:
-                    print("Structured Output (old format) not valid - discarded")
-                    pass
 
             message_index = 0
             attachedimgid = 0
