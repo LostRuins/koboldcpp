@@ -5964,6 +5964,10 @@ ws ::= | " " | "\n" [ \t]{0,20}
             genparams['messages'].insert(0, {"role": "system", "content": raw_instructions})
         if "max_output_tokens" in genparams and "max_tokens" not in genparams:
             genparams["max_tokens"] = genparams["max_output_tokens"]
+        # the Responses API nests the effort as reasoning.effort, chat completions send it as reasoning_effort
+        responses_reasoning = genparams.get("reasoning")
+        if isinstance(responses_reasoning, dict) and isinstance(responses_reasoning.get("effort"), str) and not genparams.get("reasoning_effort"):
+            genparams["reasoning_effort"] = responses_reasoning["effort"]
         if genparams.get("tools"):
             genparams["_responses_tools"] = copy.deepcopy(genparams["tools"])
             genparams["tools"] = normalize_responses_tools_input(genparams["tools"])
@@ -5971,6 +5975,13 @@ ws ::= | " " | "\n" [ \t]{0,20}
         return genparams
     elif api_format==9: # Anthropic Messages API
         genparams["max_length"] = genparams.get("max_tokens", args.defaultgenamt)
+        # Anthropic extended thinking: a token budget when enabled, no thinking when disabled
+        anthropic_thinking = genparams.get("thinking")
+        if isinstance(anthropic_thinking, dict) and "thinking_budget_tokens" not in genparams:
+            if anthropic_thinking.get("type") == "disabled":
+                genparams["thinking_budget_tokens"] = 0
+            elif anthropic_thinking.get("type") == "enabled" and tryparseint(anthropic_thinking.get("budget_tokens"), -1) > 0:
+                genparams["thinking_budget_tokens"] = tryparseint(anthropic_thinking["budget_tokens"], -1)
         if isinstance(genparams.get("stop_sequences"), list):
             genparams["stop"] = list(genparams["stop_sequences"])
         sys_prompt = genparams.get("system", "")
