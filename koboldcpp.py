@@ -1287,6 +1287,17 @@ def tryparsefloat(value,fallback):
     except (TypeError, ValueError, OverflowError):
         return fallback
 
+def replace_file_with_retry(src, dst):
+    # On Windows, antivirus or sync tools can briefly lock either file.
+    for attempt in range(5):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1)
+
 def write_json_atomic(path, obj): #write atomically when possible, with an in-place fallback for compatibility
     path = os.path.realpath(path) #replace the real file, not a symlink pointing at it
     tmp = path + ".tmp"
@@ -1306,21 +1317,15 @@ def write_json_atomic(path, obj): #write atomically when possible, with an in-pl
                 shutil.copymode(path, tmp)
             except OSError:
                 pass
-            for attempt in range(5):
-                try:
-                    os.replace(tmp, path)
-                    return
-                except PermissionError as e: #windows: the target can be briefly held open by antivirus or sync tools
-                    atomic_error = e
-                    if attempt < 4:
-                        time.sleep(0.1)
-                except OSError as e: #the target cannot be replaced, e.g. a bind-mounted single file
-                    atomic_error = e
-                    break
+            try:
+                replace_file_with_retry(tmp, path)
+                return
+            except OSError as e: #e.g. a bind-mounted single file
+                atomic_error = e
         finally:
             try:
                 os.remove(tmp)
-            except OSError: #already swapped in, or locked by another program on windows. the windows case is untested, we have no windows machine
+            except OSError: #already swapped in, or locked by another program
                 pass
     print(f"Could not swap in '{path}' atomically ({atomic_error}), writing it in place instead.")
     with open(path, 'w', encoding='utf-8') as f:
@@ -14040,25 +14045,22 @@ def downloader_internal(input_url, output_filename, capture_output, min_file_siz
     if skip_cert_check:
         aria2_args.insert(0, "--check-certificate=false")
     for aria2_exe, aria2_name in aria2_candidates:
-        if dl_success:
-            break
         try:
             rc = subprocess.run([aria2_exe, *aria2_args],
                 capture_output=capture_output, text=True, check=True, encoding='utf-8')
-            dl_success = (rc.returncode == 0 and os.path.exists(output_filename) and os.path.getsize(output_filename) > min_file_size)
+            if rc.returncode == 0 and os.path.exists(output_filename) and os.path.getsize(output_filename) > min_file_size:
+                return output_filename
         except subprocess.CalledProcessError as e:
             print(f"{aria2_name} failed: {e}")
 
     # curl/wget write to a temp name and are renamed only on success, otherwise an interrupted
     # download leaves a truncated file that the next launch treats as a complete model
-    partial_filename = output_filename + ".part"
+    partial_filename = output_filename + ".tmp"
     try:
-        if not dl_success and shutil.which("curl") is not None:
+        if shutil.which("curl") is not None:
             rc = subprocess.run(["curl", *(["--insecure"] if skip_cert_check else []), "-fLo", partial_filename, download_url],
                 capture_output=capture_output, text=True, check=True, encoding="utf-8")
             dl_success = (rc.returncode == 0 and os.path.exists(partial_filename) and os.path.getsize(partial_filename) > min_file_size)
-            if dl_success:
-                os.replace(partial_filename, output_filename)
     except subprocess.CalledProcessError as e:
         print(f"curl failed: {e}")
 
@@ -14067,8 +14069,6 @@ def downloader_internal(input_url, output_filename, capture_output, min_file_siz
             rc = subprocess.run(["wget", *(["--no-check-certificate"] if skip_cert_check else []), "-O", partial_filename, download_url],
                 capture_output=capture_output, text=True, check=True, encoding="utf-8")
             dl_success = (rc.returncode == 0 and os.path.exists(partial_filename) and os.path.getsize(partial_filename) > min_file_size)
-            if dl_success:
-                os.replace(partial_filename, output_filename)
     except subprocess.CalledProcessError as e:
         print(f"wget failed: {e}")
 
@@ -14076,6 +14076,11 @@ def downloader_internal(input_url, output_filename, capture_output, min_file_siz
         print("Could not find suitable download software, or all download methods failed. Please install aria2, curl, or wget.")
         return None
 
+    try:
+        replace_file_with_retry(partial_filename, output_filename)
+    except OSError as e:
+        print(f"Could not rename {partial_filename} to {output_filename}: {e}")
+        return None
     return output_filename
 
 
