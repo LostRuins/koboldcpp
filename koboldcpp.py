@@ -5972,7 +5972,8 @@ ws ::= | " " | "\n" [ \t]{0,20}
             genparams["max_tokens"] = genparams["max_output_tokens"]
         # the Responses API nests the effort as reasoning.effort, chat completions send it as reasoning_effort
         responses_reasoning = genparams.get("reasoning")
-        if isinstance(responses_reasoning, dict) and isinstance(responses_reasoning.get("effort"), str) and not genparams.get("reasoning_effort"):
+        if (isinstance(responses_reasoning, dict) and isinstance(responses_reasoning.get("effort"), str)
+                and not genparams.get("reasoning_effort") and genparams.get("thinking_budget_tokens", -1) == -1):
             genparams["reasoning_effort"] = responses_reasoning["effort"]
         if genparams.get("tools"):
             genparams["_responses_tools"] = copy.deepcopy(genparams["tools"])
