@@ -202,7 +202,8 @@ static size_t file_prefetch_scratch(const sd::weights::TensorState& state) {
     for (const auto& source : state.sources) {
         if (source.index_in_zip >= 0)
             return SIZE_MAX;
-        if (source.type == state.tensor->type && !source.is_f64 && !source.is_i64)
+        // KoboldCpp's INT8 weights report F16 but still need a separate read buffer.
+        if (source.type == state.tensor->type && !source.is_f64 && !source.is_i64 && !source.kcpp_ext)
             continue;
         largest = std::max(largest, static_cast<size_t>(std::max(source.nbytes(), source.nbytes_to_read())));
         if (source.type != state.tensor->type) {
