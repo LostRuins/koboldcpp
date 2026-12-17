@@ -6641,11 +6641,9 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return result
             delimiter = ("--" + boundary).encode()
             for part in body.split(delimiter):
-                part = part.strip(b"\r\n")
-                if not part or part == b"--":
+                if not part.startswith(b"\r\n"):
                     continue
-                if part.endswith(b"--"):
-                    part = part[:-2].rstrip(b"\r\n")
+                part = part[2:]
                 header_end = part.find(b"\r\n\r\n")
                 if header_end < 0:
                     continue
