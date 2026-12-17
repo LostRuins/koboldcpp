@@ -9,6 +9,7 @@ namespace sd::dgl {
     Value execute_image_to_f32(Values& args, RunState&);
     Value execute_image_to_u8(Values& args, RunState&);
     Value execute_load_image(Values& args, RunState&);
+    Value execute_decode_image(Values& args, RunState&);
     Value execute_load_images(Values& args, RunState&);
     Value execute_save_image(Values& args, RunState&);
 }  // namespace sd::dgl

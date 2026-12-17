@@ -295,45 +295,4 @@ static inline void threshold_hystersis(sd::Tensor<float>* img, float high_thresh
     }
 }
 
-bool sd::preprocess_canny(sd::Image img, float high_threshold, float low_threshold, float weak, float strong, bool inverse) {
-    float kX[9] = {
-        -1, 0, 1,
-        -2, 0, 2,
-        -1, 0, 1};
-
-    float kY[9] = {
-        1, 2, 1,
-        0, 0, 0,
-        -1, -2, -1};
-
-    sd::Tensor<float> gkernel = gaussian_kernel_tensor(5);
-    sd::Tensor<float> sf_kx({3, 3, 1, 1}, std::vector<float>(kX, kX + 9));
-    sd::Tensor<float> sf_ky({3, 3, 1, 1}, std::vector<float>(kY, kY + 9));
-
-    sd::Tensor<float> image      = sd_image_to_preprocessing_tensor(img);
-    sd::Tensor<float> image_gray = grayscale_tensor(image);
-    image_gray                   = convolve_tensor(image_gray, gkernel, 2);
-    sd::Tensor<float> iX         = convolve_tensor(image_gray, sf_kx, 1);
-    sd::Tensor<float> iY         = convolve_tensor(image_gray, sf_ky, 1);
-    sd::Tensor<float> G          = tensor_hypot(iX, iY);
-    normalize_tensor(&G);
-    sd::Tensor<float> theta = tensor_arctan2(iX, iY);
-    image_gray              = non_max_supression(G, theta);
-    threshold_hystersis(&image_gray, high_threshold, low_threshold, weak, strong);
-
-    const uint32_t color_channels = img.channel == 2 || img.channel == 4 ? img.channel - 1 : img.channel;
-    for (uint32_t iy = 0; iy < img.height; ++iy) {
-        for (uint32_t ix = 0; ix < img.width; ++ix) {
-            float gray = preprocessing_get_4d(image_gray, ix, iy, 0, 0);
-            gray       = inverse ? 1.0f - gray : gray;
-            for (uint32_t c = 0; c < color_channels; ++c) {
-                preprocessing_set_4d(image, gray, ix, iy, c, 0);
-            }
-        }
-    }
-
-    preprocessing_tensor_to_sd_image(image, img.data);
-    return true;
-}
-
 #endif  // __SD_RUNTIME_PREPROCESSING_HPP__

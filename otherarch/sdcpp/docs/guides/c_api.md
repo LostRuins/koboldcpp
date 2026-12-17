@@ -65,7 +65,11 @@ cleanup:
 `sd_ctx_create()` retains the model configuration. The first generation call
 loads the components it needs and reports any loading errors through its return
 status. Weight residency follows `eager_load` and the memory budgets. Capability
-queries can probe the model family and reuse the detected type.
+queries can probe the model family and reuse the detected type. Components stay
+loaded between generation calls. With `run_once`, read when the context is
+created, each component is released after its last use in a generation run
+instead, and every run, including each image of a batch, loads the components
+again.
 
 Use `sd_ctx_set_model_options()` on an idle context to replace its model
 configuration. It copies the options and resets model detection. Later
@@ -81,16 +85,20 @@ file-access callbacks for generated programs and scripts through
 `sd_ctx_set_file_access_callback()` and `sd_dgl_ctx_set_file_access_callback()`
 respectively.
 
-Use `sd_dgl_ctx_release_staging()` to release idle GPU staging copies backed by
-RAM weights. Use `sd_dgl_ctx_unload_models()` to release cached model components
-and reload them on demand. Both clear idle buffer caches on supported backends
-and return `SD_STATUS_BUSY` while the context is running a script or generation.
+Use `sd_dgl_ctx_unload_models()` to release cached model components and reload
+them on demand. It clears idle buffer caches on supported backends and returns
+`SD_STATUS_BUSY` while the context is running a script or generation.
 
 Use `sd_generate_video()` with options from `sd_vid_gen_opt_create()` to generate video. Its result
 exposes frames through the same image accessors, optional audio through
 `sd_result_get_audio()`, and effective frame rate through `sd_result_get_fps()`.
 `sd_result_get_kind()` distinguishes image batches from videos. Video generation
 metadata is sequence-wide and is returned for every valid frame index.
+`sd_ctx_get_video_frame_count(ctx, model_options, frames)` returns the frame count
+a request of `frames` produces; Wan, for example, aligns 6 to 9. With `model_options`
+NULL it uses the context's model, otherwise it inspects those model options without
+changing the context. It returns 0 on error or when the count does not fit in an
+`int`. Use it to size `control_frames` or the `max_frames` of `sd_video_decode()`.
 
 All option names are aliases of the same opaque `sd_opt_t` type and share
 all `sd_opt_set_*()`, `sd_opt_unset()` and `sd_opt_free()` functions. The constructor
@@ -221,6 +229,16 @@ upscaler `frames`. Use `sd_opt_set_audios()` and `sd_opt_set_videos()` for lists
 whose items also carry sample-rate/FPS metadata. These setters retain all nested
 tensors. Freeing the caller's tensor handles or descriptor arrays does not
 invalidate configured options.
+
+`sd_video_decode(data, size, fps, max_frames, &frames, &samples, &sample_rate)`
+decodes a video held in memory as DGL `video::load` reads a file: AVI (RGB or
+MJPEG), animated WebP and independent-frame VP8 WebM are built in, and other
+formats use the [FFmpeg fallback](../dgl.md#ffmpeg-fallback) when it is available. `fps` 0 keeps the source rate, and
+fails when the input has no fixed rate, such as an animated WebP with uneven frame
+durations; `fps` is at most 1000000. `max_frames` 0 keeps every frame. The frames come back as one 4D tensor ready for
+`control_frames`. When `samples` is not NULL and the input has a soundtrack,
+it comes back as an F32 sample tensor with its rate in `sample_rate`. Free both
+with `sd_tensor_free()`.
 
 `sd_result_get_image()` returns a U8 image/frame tensor. `sd_result_get_audio()`
 returns sample-rate metadata and a F32 sample tensor. `sd_result_get_video()`
@@ -427,6 +445,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `image` | `tensor` | upscale |
 | `init_image` | `tensor` | image, video |
 | `linear_scale` | `float` | context |
+| `linear_type` | `string` | context, upscaler. `auto` (default), `i8`, `raw`, or module assignments such as `dit=i8,te=raw` |
 | `llm_path` | `string` | context |
 | `llm_vision_path` | `string` | context |
 | `lora_apply_mode` | `string` | context |
@@ -457,6 +476,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `ref_videos` | `videos` | video |
 | `rng_type` | `string` | context |
 | `rpc_servers` | `string` | context |
+| `run_once` | `bool` | context |
 | `sage_attn` | `bool` | context |
 | `sample.args` | `string` | image, video |
 | `sample.eta` | `float` | image, video |

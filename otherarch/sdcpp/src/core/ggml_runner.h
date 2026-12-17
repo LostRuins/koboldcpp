@@ -79,6 +79,7 @@ struct GGMLRunnerContext {
     ggml_cgraph* graph                                               = nullptr;
     bool flash_attn_enabled                                          = false;
     bool sage_attn_enabled                                           = false;
+    bool requantize_to_i8                                            = false;
     float linear_scale                                               = 0.f;
     float conv_scale                                                 = 0.f;
     float attn_scale                                                 = 0.f;
@@ -167,15 +168,18 @@ protected:
     std::vector<std::pair<ggml_tensor*, std::string>> debug_tensors;
     const std::string final_result_name = "ggml_runner_final_result_tensor";
 
-    bool flash_attn_enabled    = false;
-    bool sage_attn_enabled     = false;
-    float linear_scale         = 0.f;
-    float conv_scale           = 0.f;
-    float attn_scale           = 0.f;
-    bool conv2d_direct_enabled = false;
-    bool conv3d_direct_enabled = false;
-    bool circular_x_enabled    = false;
-    bool circular_y_enabled    = false;
+    bool flash_attn_enabled = false;
+    bool sage_attn_enabled  = false;
+    // The caller retries capacity failures with less work, so they are not logged as errors.
+    bool capacity_failure_recoverable = false;
+    bool requantize_to_i8             = false;
+    float linear_scale                = 0.f;
+    float conv_scale                  = 0.f;
+    float attn_scale                  = 0.f;
+    bool conv2d_direct_enabled        = false;
+    bool conv3d_direct_enabled        = false;
+    bool circular_x_enabled           = false;
+    bool circular_y_enabled           = false;
 
     std::unordered_set<const ggml_tensor*> params_tensor_set_;
 
@@ -305,6 +309,10 @@ public:
     const std::string& device_memory_error() const { return device_memory_error_; }
     void clear_device_memory_error() { device_memory_error_.clear(); }
 
+    void set_capacity_failure_recoverable(bool recoverable) {
+        capacity_failure_recoverable = recoverable;
+    }
+
     void set_flash_attention_enabled(bool enabled) {
         flash_attn_enabled = enabled;
     }
@@ -315,6 +323,10 @@ public:
             execution_session_.clear_plan_cache();
             sage_attn_enabled = enabled;
         }
+    }
+
+    void set_linear_i8_enabled(bool enabled) {
+        requantize_to_i8 = enabled;
     }
 
     void set_scale_overrides(float linear_scale, float attn_scale, float conv_scale = 0.f) {

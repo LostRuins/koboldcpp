@@ -17,7 +17,6 @@ namespace sd::dgl {
     Value denoiser_scalings(Values& args, RunState&);
     Value make_sigmas(Values& args, RunState&);
     Value sample_tensor(Values& args, RunState& state);
-    Value execute_load_pulid_embedding(Values& args, RunState&);
     Value execute_vae_to_dit_latents(Values& args, RunState&);
     Value execute_dit_to_vae_latents(Values& args, RunState&);
     Value execute_add_noise(Values& args, RunState&);

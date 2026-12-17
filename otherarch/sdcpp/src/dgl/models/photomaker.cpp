@@ -5,7 +5,6 @@
 #include "core/image_tensor.h"
 #include "core/util.h"
 #include "dgl/models/component_sources.h"
-#include "extensions/photomaker_embedding.h"
 #include "model/adapter/pmid.hpp"
 
 namespace sd::dgl::models {
@@ -36,7 +35,7 @@ namespace sd::dgl::models {
         const int64_t count = images.size();
         if (count == 0 || count > 75 / (v2 ? 2 : 1))
             throw std::runtime_error("PhotoMaker image count exceeds the available prompt slots");
-        if (v2 && (!embedding || embedding->shape() != std::vector<int64_t>{sd::photomaker::id_embedding_width, count}))
+        if (v2 && (!embedding || embedding->shape() != std::vector<int64_t>{512, count}))
             throw std::runtime_error("PhotoMaker v2 requires a float32 embedding with 512 values per image");
         if (!v2 && embedding)
             throw std::runtime_error("PhotoMaker identity embeddings require v2");

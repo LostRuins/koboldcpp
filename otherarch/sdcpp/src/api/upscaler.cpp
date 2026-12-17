@@ -53,7 +53,7 @@ sd_status_t sd_upscaler_create(const sd_upscaler_opt_t* options, sd_upscaler_t**
         sd::dgl::RunEventsScope scope(events);
         sd::dgl::RunState state{result->context.execution, events};
         sd::dgl::RunPlan plan(result->program, state);
-        result->model = plan.load_resource(*resource.operation, arguments).as<sd::dgl::models::ImageUpscaler>();
+        result->model = plan.load_resource(resource.expression, *resource.operation, arguments).as<sd::dgl::models::ImageUpscaler>();
         if (result->model->get_scale() <= 0)
             throw sd::dgl::Error(SD_STATUS_LOAD_FAILED, "invalid image upscaler scale");
         *out = result.release();

@@ -106,7 +106,8 @@ namespace sd {
         const char* max_vram{};  // Optional per-device GiB budget for managed weights and runner buffers; 0 uses live free VRAM without an explicit budget
         const char* max_ram{};
         bool disable_prefetch{};  // Disable asynchronous next-segment weight prefetch
-        bool eager_load{};        // Load all params into the params backend at model-load time instead of lazily on first use
+        bool eager_load{};        // Read params at model-load time into free residency capacity instead of on first use
+        bool run_once{};          // Release each model after its last use in a generation run; read at context creation
         const char* backend{};
         const char* params_backend{};
         const char* split_mode{};  // weight distribution for multi-device modules: layer (default) or row, or per-module assignments e.g. "diffusion=row"
@@ -119,6 +120,7 @@ namespace sd {
         float attn_scale{};                // Override flash-attention K/V scaling; 0 keeps the model default
         const char* tokenizer{};           // tokenizer.json path or main=FILE,clip-l=FILE,clip-g=FILE assignments; required for PiD and Lens
         bool sage_attn{};
+        const char* linear_type{};
         int conditioning_cache_size{};   // Maximum cached conditioning entries per context; 0 disables caching (default: 4)
         const char* flash_attn_mode{};   // on/off/auto or module assignments (e.g. "auto,te=off"); NULL/empty honors legacy flags.
         const char* conv_direct_mode{};  // on/off/auto or diffusion/vae/controlnet assignments; NULL/empty honors legacy flags.

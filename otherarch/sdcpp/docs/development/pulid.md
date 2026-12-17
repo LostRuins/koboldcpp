@@ -16,20 +16,12 @@ Each cross-attention layer takes the current image tokens as query, the
 32-token / 2048-dim identity embedding as key+value, and adds its output
 (scaled by `id_weight`, typically 1.0) back to the image tokens.
 
-## Format (gguf)
+## Identity embedding format
 
-The embedding is a standard **gguf** container holding a single tensor:
-
-```
-tensor name : "pulid_id"
-shape       : [token_dim, num_tokens]   (ggml order; typically [2048, 32])
-type        : F16 (also accepts F32 / BF16)
-metadata    : general.architecture = "pulid", pulid.version = 1
-```
-
-stable-diffusion.cpp loads it with the normal gguf reader
-(`gguf_init_from_file`) and converts to fp32 at load time -- no bespoke
-parser. Total file size for the typical (32, 2048, fp16) case is ~131 KB.
+The extraction script writes a float32 NumPy array of shape
+`(num_tokens, 2048)`, typically `(32, 2048)`. DGL reads it with
+`tensor::load` as `[2048, num_tokens]`, with the token dimension contiguous.
+`pulid::apply` checks the tensor's dtype and shape.
 
 ## Verification
 

@@ -9,6 +9,7 @@ namespace sd::dgl {
     Value audio_result(ops::AudioReadResult audio);
     ops::AudioReadResult read_audio_dict(const Value& value, bool allow_empty = false);
     Value execute_load_audio(Values& args, RunState&);
+    Value execute_decode_audio(Values& args, RunState&);
     Value execute_save_audio(Values& args, RunState&);
 }  // namespace sd::dgl
 

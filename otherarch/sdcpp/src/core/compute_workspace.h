@@ -8,6 +8,8 @@
 #include "ggml-backend.h"
 
 namespace sd {
+    using CheckHostMemory = std::function<bool(size_t bytes, bool require_available)>;
+
     struct BackendBufferSize {
         ggml_backend_t backend = nullptr;
         size_t bytes           = 0;
@@ -27,7 +29,7 @@ namespace sd {
         };
         std::array<CachedMeasurement, 2> measurement_cache_;
 
-        ggml_backend_sched_t make_scheduler(size_t graph_size, const std::function<bool(size_t)>& ensure_host_memory);
+        ggml_backend_sched_t make_scheduler(size_t graph_size, const CheckHostMemory& ensure_host_memory);
         bool release_scheduler();
 
     public:
@@ -45,13 +47,13 @@ namespace sd {
         void set_extra_backends(const std::vector<ggml_backend_t>& backends);
         bool prepare(const Measurement& measurement);
         bool release_excess(const Measurement& measurement);
-        bool allocate(ggml_cgraph* graph, const Measurement& measurement, const AssignNodes& assign_nodes, const std::function<bool(size_t)>& ensure_host_memory = {});
+        bool allocate(ggml_cgraph* graph, const Measurement& measurement, const AssignNodes& assign_nodes, const CheckHostMemory& ensure_host_memory = {});
         Measurement measure(
             ggml_cgraph* graph,
             const std::function<ggml_backend_t(const ggml_tensor*)>& external_backend,
             const AssignNodes& assign_nodes,
-            bool cache_measurement                                = false,
-            const std::function<bool(size_t)>& ensure_host_memory = {});
+            bool cache_measurement                    = false,
+            const CheckHostMemory& ensure_host_memory = {});
         void synchronize() const;
         bool segment_end() noexcept;
         bool release();

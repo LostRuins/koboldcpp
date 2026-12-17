@@ -3,6 +3,8 @@
 #include "core/image_tensor.h"
 #include "dgl/bindings/arguments.h"
 #include "dgl/bindings/conversion.h"
+#include "dgl/bindings/media.h"
+#include "dgl/bytes.h"
 
 namespace sd::dgl {
     Value execute_image_to_u8(Values& args, RunState&) {
@@ -28,7 +30,10 @@ namespace sd::dgl {
     }
 
     Value execute_load_image(Values& args, RunState&) {
-        return Value::object(read_image_tensor(get_string(args, "path")));
+        return Value::object(read_image_tensor(get_string(args, "path"), int(get_int(args, "channels")), get_bool(args, "strict_channels")));
+    }
+    Value execute_decode_image(Values& args, RunState&) {
+        return Value::object(ops::decode_image(object<Bytes>(args, "data")->data, int(get_int(args, "channels")), get_bool(args, "strict_channels")));
     }
     Value execute_load_images(Values& args, RunState&) {
         std::vector<Value> images;
@@ -37,7 +42,7 @@ namespace sd::dgl {
         return Value::list(std::move(images));
     }
     Value execute_save_image(Values& args, RunState& state) {
-        ops::save_image(*object<sd_tensor_t>(args, "image"), get_string(args, "path"), state.metadata);
+        ops::save_image(*object<sd_tensor_t>(args, "image"), get_string(args, "path"), media_metadata(args, state), int(get_int(args, "quality")));
         return Value::void_value();
     }
 }

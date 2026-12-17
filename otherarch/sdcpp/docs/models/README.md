@@ -69,6 +69,7 @@ variant; a VAE or TAE selection must match that model.
 - [MiniMax-H3-Image](minimax_h3_image.md)
 - [MiniT2I](minit2i.md)
 - [MOSS-Image](moss_image.md)
+- [Nucleus-Image](nucleus_image.md)
 - [Ovis-Image](ovis_image.md)
 - [P-H3-Image](p_h3_image.md)
 - [PiD](pid.md)
@@ -111,6 +112,7 @@ model guide.
 ## Image and video super-resolution
 
 - [ESRGAN and MoSR](esrgan.md)
+- [Kandinsky ImageSR 2.0](kandinsky_imagesr.md)
 - [RelayVSR](relay_vsr.md)
 - [SeedVR2](seedvr2.md)
 

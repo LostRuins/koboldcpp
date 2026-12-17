@@ -8,6 +8,7 @@
 #include "core/ggml_runner.h"
 #include "core/tensor_ggml.hpp"
 #include "model/common/rope_circular.hpp"
+#include "model/diffusion/minimax_h3_reference.hpp"
 #include "model_manager.h"
 
 enum class UNetBlockStage { Down,
@@ -86,19 +87,7 @@ struct LTXAVDiffusionExtra {
     float frame_rate                         = 24.f;
     const sd::Tensor<float>* video_positions = nullptr;
     const sd::Tensor<float>* audio_context   = nullptr;
-};
-
-enum class MiniMaxH3ReferenceKind : int32_t {
-    IMAGE,
-    VIDEO,
-    AUDIO,
-    VIDEO_AUDIO,
-};
-
-struct MiniMaxH3ReferenceBlock {
-    MiniMaxH3ReferenceKind kind = MiniMaxH3ReferenceKind::IMAGE;
-    int32_t video_index         = -1;
-    int32_t audio_index         = -1;
+    const sd::Tensor<float>* denoise_mask    = nullptr;
 };
 
 struct MiniMaxH3DiffusionExtra {

@@ -26,6 +26,13 @@ use the same compiler and executor. The C API keeps the rendered source in
    idle weight buffers under memory pressure. The value returned by `main`
    becomes the program result.
 
+With automatic downloads enabled, the CLI and server validate the script and
+prepare its model files before execution. The
+[DGL model-source adapter](../../examples/common/dgl_model_sources.cpp) parses
+the annotations and applies the destination and host policies. It submits the
+authorized targets to the [shared downloader](../../examples/common/download.h),
+which handles HTTPS, retries, checkpoints, integrity checks, and progress.
+
 ## Built-ins, operations and models
 
 The registry describes a built-in's script name, parameters, defaults and

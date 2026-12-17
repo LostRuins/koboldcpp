@@ -42,6 +42,7 @@ namespace sd::dgl::models {
 
     public:
         SDVersion version() const { return runtime_.version; }
+        bool supports_batched_cfg();
         int get_latent_channel() const;
         bool circular_x = false;
         bool circular_y = false;

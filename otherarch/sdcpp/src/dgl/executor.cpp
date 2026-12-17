@@ -226,7 +226,7 @@ namespace sd::dgl {
                 if (operation.resource())
                     failure = SD_STATUS_LOAD_FAILED;
                 state_.events.check_cancelled();
-                Value value = operation.resource() ? (state_.plan ? state_.plan->load_resource(*bound.operation, args) : state_.context.load(*bound.operation, args, true))
+                Value value = operation.resource() ? (state_.plan ? state_.plan->load_resource(expr.get(), *bound.operation, args) : state_.context.load(*bound.operation, args, true))
                                                    : operation.execute(args, state_);
                 if (operation.resource()) {
                     if (state_.plan)
