@@ -4111,9 +4111,10 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
         }
         printf("Starting model warm up, please wait a moment...\n");
 
-        //warmup at least 33 tokens to trigger batch
+        // Use 33 tokens to trigger batched processing when the context allows it.
+        const int warmup_tokens = std::min<uint32_t>(33, llama_n_batch(llama_ctx_v4));
         std::vector<int> tmp;
-        for (int i = 1; i <= 33; ++i) {
+        for (int i = 1; i <= warmup_tokens; ++i) {
             tmp.push_back(i);
         }
         llama_memory_clear(llama_get_memory(llama_ctx_v4),true);
