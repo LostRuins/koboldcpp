@@ -295,7 +295,7 @@ bool whispertype_load_model(const whisper_load_model_inputs inputs)
 
 whisper_generation_outputs whispertype_generate(const whisper_generation_inputs inputs)
 {
-    whisper_generation_outputs output;
+    whisper_generation_outputs output{};
     whisper_output_metadata.clear();
 
     if (audiocpp_transcription_entry != nullptr) {
@@ -494,7 +494,21 @@ whisper_generation_outputs whispertype_generate(const whisper_generation_inputs 
     wparams.temperature      = 0.0f;
     wparams.entropy_thold    = 2.40f;
     wparams.logprob_thold    = -1.00f;
-    wparams.no_timestamps    = true;
+    std::unordered_map<std::string, std::string> options;
+    try {
+        parse_audiocpp_transcription_options(inputs, options);
+    } catch (const std::exception & error) {
+        whisper_output_metadata = audiocpp_transcription_error_json(error.what());
+        output.metadata_json = whisper_output_metadata.c_str();
+        return output;
+    }
+    wparams.no_timestamps = options["return_timestamps"] != "true";
+    // whisper_full_with_state forces no_timestamps for first-release distilled models.
+    if (!wparams.no_timestamps && whisper_model_n_text_layer(whisper_ctx) == 2 &&
+            whisper_model_n_vocab(whisper_ctx) != 51866) {
+        output.metadata_json = R"({"type":"unsupported_model","error":"This distilled Whisper model does not support timestamps. Request plain text instead."})";
+        return output;
+    }
 
     if (whisper_full_parallel(whisper_ctx, wparams, pcmf32.data(), pcmf32.size(), 1) != 0) {
         printf("\nWhisper: Failed to process audio!\n");
@@ -509,6 +523,22 @@ whisper_generation_outputs whispertype_generate(const whisper_generation_inputs 
 
     // output text transcription
     whisper_output_text = output_txt(whisper_ctx);
+    if (!wparams.no_timestamps) {
+        const double duration = static_cast<double>(pcmf32.size()) / COMMON_SAMPLE_RATE;
+        std::ostringstream json;
+        json.precision(10);
+        json << R"({"family":"whisper","segments":[)";
+        for (int i = 0; i < whisper_full_n_segments(whisper_ctx); ++i) {
+            if (i) json << ',';
+            json << R"({"start":)" << std::clamp(whisper_full_get_segment_t0(whisper_ctx, i) / 100.0, 0.0, duration)
+                 << R"(,"end":)" << std::clamp(whisper_full_get_segment_t1(whisper_ctx, i) / 100.0, 0.0, duration)
+                 << R"(,"text":)" << engine::io::json::stringify_string(whisper_full_get_segment_text(whisper_ctx, i))
+                 << '}';
+        }
+        json << "]}";
+        whisper_output_metadata = json.str();
+        output.metadata_json = whisper_output_metadata.c_str();
+    }
     std::string ts = get_timestamp_str();
     if(!whisper_is_quiet)
     {

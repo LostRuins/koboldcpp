@@ -3692,10 +3692,64 @@ def whisper_load_model(model_filename, aligner_filename=""):
     ret = handle.whisper_load_model(inputs)
     return ret
 
+def transcription_requests_srt(genparams):
+    return genparams.get("response_format") == "srt" or parse_query_bool(genparams, "include_srt")
+
 def transcription_requests_timestamps(genparams):
     value = genparams.get("return_timestamps", False)
     explicit = value is True or (isinstance(value, str) and value.strip().lower() in ("1", "true", "yes", "on"))
-    return explicit or bool(str(genparams.get("transcript", "") or "").strip())
+    fmt = genparams.get("response_format")
+    native_whisper = bool(fullwhispermodelpath) and not fullwhispermodelpath.lower().endswith(".gguf")
+    return (explicit or transcription_requests_srt(genparams) or (fmt == "verbose_json" and native_whisper)
+            or bool(str(genparams.get("transcript", "") or "").strip()))
+
+def aligned_subtitle_segments(words, text):
+    import unicodedata
+
+    # Keep the original spacing and punctuation when the aligner stripped them.
+    def letters(value):
+        return "".join(ch for ch in value if ch.isalnum()).lower()
+
+    segments = []
+    for word in words:
+        if not segments or word["end"] - segments[-1]["start"] > 5 or word["start"] - segments[-1]["end"] > 1:
+            segments.append({"start": word["start"], "text": ""})
+        segment = segments[-1]
+        token = word["word"].strip()
+        if segment["text"] and not re.search(r"[\u3040-\u30ff\u3400-\u9fff]$", segment["text"]) and not re.match(r"[,.;:!?\uff0c\u3002\uff01\uff1f\u3001]", token):
+            segment["text"] += " "
+        segment["text"] += token
+        segment["end"] = word["end"]
+
+    if segments and all(letters(seg["text"]) for seg in segments) and letters(text) == letters("".join(seg["text"] for seg in segments)):
+        pos = 0
+        for segment in segments:
+            start = pos
+            remaining = sum(ch.isalnum() for ch in segment["text"])
+            while pos < len(text) and remaining:
+                remaining -= text[pos].isalnum()
+                pos += 1
+            # Leave opening brackets and quotes for the next cue.
+            while pos < len(text) and not text[pos].isalnum():
+                if segment is not segments[-1] and (unicodedata.category(text[pos]) in ("Ps", "Pi")
+                        or (text[pos] in "\"'" and text[pos - 1].isspace())):
+                    break
+                pos += 1
+            segment["text"] = text[start:pos].strip()
+    return segments
+
+def transcription_srt(segments):
+    def timestamp(seconds):
+        minutes, ms = divmod(max(0, round(seconds * 1000)), 60000)
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours:02}:{minutes:02}:{ms // 1000:02},{ms % 1000:03}"
+
+    cues = []
+    for segment in segments:
+        text = " ".join(segment["text"].splitlines()).strip()
+        if text and segment["end"] > segment["start"]:
+            cues.append(f"{len(cues)+1}\n{timestamp(segment['start'])} --> {timestamp(segment['end'])}\n{text}\n")
+    return "\n".join(cues)
 
 def whisper_generate_result(genparams):
     global args
@@ -9761,9 +9815,10 @@ Change Mode<br>
                                 return
                             genparams["audio_data"] = voice_audio
                         wants_timestamps = transcription_requests_timestamps(genparams)
-                        if wants_timestamps and not args.transcribealigner:
+                        aligning = bool(str(genparams.get("transcript") or "").strip())
+                        if wants_timestamps and not args.transcribealigner and (aligning or not fullwhispermodelpath or fullwhispermodelpath.lower().endswith(".gguf")):
                             genresp = json.dumps({"detail": {
-                                "msg": "Timestamp output requires --transcribealigner with a supported forced-aligner GGUF.",
+                                "msg": "Use native Whisper for segment timestamps. Word timestamps and supplied transcripts require --transcribealigner.",
                                 "type": "model_unavailable",
                             }}).encode()
                             self.send_response(400)
@@ -9793,9 +9848,24 @@ Change Mode<br>
                         else:
                             transcription_result = whisper_generate_result(genparams)
                         gendat = transcription_result.get("text", "")
-                        if wants_timestamps and transcription_result.get("family") != "qwen3_asr":
+                        if transcription_result.get("status") != 1:
+                            error_message = transcription_result.get("error", "Audio transcription failed.")
+                            unsupported = transcription_result.get("type") == "unsupported_model"
                             genresp = json.dumps({"detail": {
-                                "msg": "Word timestamps are currently supported only by Qwen3-ASR with --transcribealigner.",
+                                "msg": error_message,
+                                "type": "unsupported_model" if unsupported else "generation_error",
+                            }}).encode()
+                            self.send_response(400 if unsupported else 500)
+                            self.send_header('content-length', str(len(genresp)))
+                            self.end_headers(content_type='application/json')
+                            self.wfile.write(genresp)
+                            return
+                        native_segments = transcription_result.get("family") == "whisper" and not aligning
+                        # MMS keeps the original ASR family in the result metadata.
+                        has_word_timings = bool(transcription_result.get("words")) or transcription_result.get("family") == "qwen3_asr"
+                        if wants_timestamps and not native_segments and not has_word_timings:
+                            genresp = json.dumps({"detail": {
+                                "msg": "Word timestamps require a compatible ASR model and --transcribealigner.",
                                 "type": "unsupported_model",
                             }}).encode()
                             self.send_response(400)
@@ -9803,20 +9873,24 @@ Change Mode<br>
                             self.end_headers(content_type='application/json')
                             self.wfile.write(genresp)
                             return
-                        if transcription_result.get("status") != 1:
-                            error_message = transcription_result.get("error", "Audio transcription failed.")
-                            genresp = json.dumps({"detail": {
-                                "msg": error_message,
-                                "type": "generation_error",
-                            }}).encode()
-                            self.send_response(500)
-                            self.send_header('content-length', str(len(genresp)))
-                            self.end_headers(content_type='application/json')
-                            self.wfile.write(genresp)
-                            return
                         transcribe_response = {"text":gendat}
-                        if wants_timestamps:
+                        if native_segments:
+                            transcribe_response["segments"] = transcription_result["segments"]
+                        elif wants_timestamps:
                             transcribe_response["words"] = transcription_result.get("words", [])
+                        if transcription_requests_srt(genparams):
+                            segments = transcribe_response.get("segments")
+                            if segments is None:
+                                segments = aligned_subtitle_segments(transcribe_response["words"], gendat)
+                            srt = transcription_srt(segments)
+                            if genparams.get("response_format") == "srt":
+                                genresp = srt.encode()
+                                self.send_response(200)
+                                self.send_header('content-length', str(len(genresp)))
+                                self.end_headers(content_type='application/x-subrip; charset=utf-8')
+                                self.wfile.write(genresp)
+                                return
+                            transcribe_response["srt"] = srt
                         if clean_path.endswith('/api/extra/music/transcribe'):
                             transcribe_response["abc"] = gendat
                         genresp = json.dumps(transcribe_response).encode()
