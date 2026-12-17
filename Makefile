@@ -755,7 +755,7 @@ ggml_v1_failsafe.o: otherarch/ggml_v1.c otherarch/ggml_v1.h
 #vulkan
 # ggml-vulkan.cpp textually includes these implementation files, so make must
 # rebuild the object whenever any of them changes.
-GGML_VULKAN_INCLUDED_SRCS = ggml/src/ggml-vulkan/ggml-vulkan-types.h ggml/src/ggml-vulkan/ggml-vulkan-common.h ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+GGML_VULKAN_INCLUDED_SRCS = kcpp_src/vulkan_codegen_disabled.h ggml/src/ggml-vulkan/ggml-vulkan-codegen.h ggml/src/ggml-vulkan/ggml-vulkan-types.h ggml/src/ggml-vulkan/ggml-vulkan-common.h ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
 
 # All CPU variants share the same precompiled shaders. The compatibility
 # backend restricts device features before enabling extensions.
