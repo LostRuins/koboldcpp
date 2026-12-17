@@ -5536,6 +5536,19 @@ def apply_ollama_options(genparams):
         genparams["top_k"] = ollamaopts.get('top_k', 100)
     if "top_p" in ollamaopts:
         genparams["top_p"] = ollamaopts.get('top_p', 0.9)
+    if "min_p" in ollamaopts:
+        min_p = tryparsefloat(ollamaopts["min_p"], -1.0)
+        if 0.0 <= min_p <= 1.0:
+            genparams["min_p"] = min_p
+    if "repeat_penalty" in ollamaopts:
+        penalty = tryparsefloat(ollamaopts["repeat_penalty"], 0.0)
+        if penalty > 0 and math.isfinite(penalty):
+            genparams["rep_pen"] = penalty
+    if "repeat_last_n" in ollamaopts:
+        # Ollama uses -1 for the whole context. generate() clamps this to the requested context size.
+        last_n = tryparseint(ollamaopts["repeat_last_n"], None)
+        if last_n is not None and last_n >= -1:
+            genparams["rep_pen_range"] = maxctx if last_n == -1 else last_n
     if "seed" in ollamaopts:
         genparams["sampler_seed"] = tryparseint(ollamaopts.get('seed', -1),-1)
     if "stop" in ollamaopts:
