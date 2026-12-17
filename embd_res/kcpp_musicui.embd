@@ -76,7 +76,8 @@ label[title]{
   grid-template-columns:repeat(auto-fit,minmax(80px,1fr));
   gap:8px;
 }
-button{
+.download-button{display:inline-block;text-decoration:none;font-family:Arial,sans-serif;}
+button,.download-button{
   padding:8px 12px;
   border-radius:8px;
   border:none;
@@ -437,8 +438,8 @@ select{
 
   <div id="transcribe_json_container" class="hidden" style="margin-top:10px">
     <label for="transcribe_json" title="Whisper segments or aligned words, in seconds.">Timestamp JSON</label>
-    <a id="transcribe_srt" class="hidden" download>Download SRT</a>
     <textarea id="transcribe_json" style="min-height:180px;" readonly placeholder="Timestamp JSON will appear here."></textarea>
+    <a id="transcribe_srt" class="secondary download-button hidden" style="margin-top:6px" download>Download SRT</a>
   </div>
 
   <div style="margin-top:14px">
