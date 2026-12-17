@@ -525,6 +525,8 @@ struct SDGenParams {
     float cfg_scale          = SD_UNSET_F32;
     int sample_steps         = SD_UNSET_I32;
     int shifted_timestep     = SD_UNSET_I32;
+    float style_strength     = SD_UNSET_F32; // percent of steps run with the PhotoMaker identity predictor
+    int style_steps          = 0;            // style_strength settled to a step count by resolve
     float eta                = SD_UNSET_F32;
     int64_t seed             = SD_UNSET_I64;
     std::string sample_method;
@@ -2097,7 +2099,7 @@ static const LoadStr load_str[] = {
     {"llm_filename",       "t5xxl_path",                  &LoadParams::t5xxl_path},
     {"clip1_filename",     "clip_l_path",                 &LoadParams::clip_l_path},
     {"clip2_filename",     "clip_g_path",                 &LoadParams::clip_g_path},
-    {"photomaker_filename","photo_maker_path",            &LoadParams::photo_maker_path},
+    {"photomaker_filename", nullptr,                       &LoadParams::photo_maker_path},
     {"backend",            "backend",                     &LoadParams::backend},
     {"params_backend",     "params_backend",              &LoadParams::params_backend},
     {"split_mode",         "split_mode",                  &LoadParams::split_mode},
@@ -2252,10 +2254,12 @@ struct dgl_components {
     std::string model_path;
     std::string text_path;
     std::string vae_path;
+    std::string photomaker_path;
     bool tae = false;
     nlohmann::json model_options;
     nlohmann::json text_options;
     nlohmann::json vae_options;
+    nlohmann::json photomaker_options;
 };
 
 static dgl_components dgl_load_components(const SDLoadParams& lp, const ModelDefinition& definition) {
@@ -2290,6 +2294,10 @@ static dgl_components dgl_load_components(const SDLoadParams& lp, const ModelDef
     c.vae_options = dgl_component_options(lp, SDBackendModule::VAE);
     c.vae_options["conv_scale"] =
         (sd_version_is_sdxl(definition.version) && !c.tae && lp.vae_path.empty()) ? 0.03125 : 0.0;
+
+    c.photomaker_path = lp.photo_maker_path;
+    c.photomaker_options = dgl_component_options(lp, SDBackendModule::PHOTOMAKER);
+
     return c;
 }
 
@@ -2309,6 +2317,8 @@ static std::string dgl_load_vars(const dgl_components& c, const SDLoadParams& lp
         + dgl_named("unet_options", sd::api::literal(c.model_options))
         + dgl_named("text_encoder_options", sd::api::literal(c.text_options))
         + dgl_named("vae_options", sd::api::literal(c.vae_options))
+        + dgl_var("photomaker_path", c.photomaker_path)
+        + dgl_named("photomaker_options", sd::api::literal(c.photomaker_options))
         + dgl_var("use_unet_model", sd_version_is_unet(definition.version))
         + dgl_var("use_tae", c.tae)
         // rng_type is load-time for the C API, so keep it here
@@ -2316,7 +2326,20 @@ static std::string dgl_load_vars(const dgl_components& c, const SDLoadParams& lp
         ;
 }
 
-static std::string dgl_generation_vars(const SDLoadParams& lp, const SDGenParams& gp) {
+// the preload script loads PhotoMaker in the same way as the generation branch,
+// so the DGL resource cache finds the same photomaker::load call (the cache key
+// is the operation name plus its prepared arguments)
+static constexpr char dgl_photomaker_load_block[] = R"(
+        pm = photomaker::load(photomaker_path
+            , family = family, wtype = wtype
+            , backend = photomaker_options.backend, params_backend = photomaker_options.params_backend
+            , split_mode = photomaker_options.split_mode
+            , attn_type = photomaker_options.attn_type
+            , conv_direct_mode = photomaker_options.conv_direct_mode
+            , model_args = model_args
+            , tensor_type_rules = tensor_type_rules)
+)";
+static std::string dgl_generation_vars(const SDLoadParams& lp, const KcppLoadParams& klp, const SDGenParams& gp) {
     int timestep_limit = sd_field_value_or(gp.shifted_timestep, 0);
     float cfg_scale = sd_field_value_or(gp.cfg_scale, 7.0f);
     std::string method = sd_field_value_or(gp.sample_method, std::string{"euler"});
@@ -2354,6 +2377,12 @@ static std::string dgl_generation_vars(const SDLoadParams& lp, const SDGenParams
         + dgl_var("lora_paths",         lora_paths)
         + dgl_var("lora_weights",       lora_weights)
         + dgl_var("lora_apply_mode",    sd_lora_apply_mode_name(lp.lora_apply_mode))
+        + dgl_var("use_photomaker",     klp.photomaker_enabled)
+        + dgl_var("style_steps",        gp.style_steps)
+        // the identity images arrive as host tensor bindings of main
+        + dgl_var("use_image1",         gp.photomaker_imgs.size() > 1)
+        + dgl_var("use_image2",         gp.photomaker_imgs.size() > 2)
+        + dgl_var("use_image3",         gp.photomaker_imgs.size() > 3)
         ;
 }
 
@@ -2445,6 +2474,7 @@ static std::string dgl_preload_script(const SDLoadParams& lp, SDVersion version,
             load("load_dit", text(settings.uncond_diffusion_model_path), SDBackendModule::DIFFUSION);
         }
     }
+    const bool photomaker = !components.photomaker_path.empty();
     return
         std::string{}
         + "var {\n"
@@ -2453,10 +2483,18 @@ static std::string dgl_preload_script(const SDLoadParams& lp, SDVersion version,
         + "fn main() {\n"
         + dgl_loader_block
         + extra
-        + "    return { model = base_model, text = text, vae = vae }\n"
+        + (photomaker ? dgl_photomaker_load_block : "")
+        + "    return { model = base_model, text = text, vae = vae"
+        + (photomaker ? ", photomaker = pm" : "")
+        + " }\n"
         + "}\n";
 }
 
+// The generation body. PhotoMaker is a generated branch, not a separate
+// script: it loads the component in-branch, encodes the identity images,
+// and yields a predictor that switches from the plain to the identity
+// condition after style_steps. PhotoMaker and shifted timestep are mutually
+// exclusive (resolve gives PhotoMaker priority and resets shifted_timestep).
 static constexpr char dgl_generation_block[] = R"(
     shape = latent_shape(vae, width = width, height = height)
     base  = tensor::zeros(shape)
@@ -2468,8 +2506,27 @@ static constexpr char dgl_generation_block[] = R"(
         pos_text
     }
     loras  = load_loras(lora_paths)
-    model  = apply_loras(base_model, loras, weights = lora_weights)
-    pos_predict = predictor(model, pos_text)
+    model  = if use_photomaker {
+        apply_loras(apply_lora(base_model, load_lora(photomaker_path)), loras, weights = lora_weights)
+    } else {
+        apply_loras(base_model, loras, weights = lora_weights)
+    }
+    pos_predict = if use_photomaker {
+        pm = photomaker::load(photomaker_path
+            , family = family, wtype = wtype
+            , backend = photomaker_options.backend, params_backend = photomaker_options.params_backend
+            , split_mode = photomaker_options.split_mode
+            , attn_type = photomaker_options.attn_type
+            , conv_direct_mode = photomaker_options.conv_direct_mode
+            , model_args = model_args
+            , tensor_type_rules = tensor_type_rules)
+        tokens = photomaker::encode_images(pm, images)
+        conditions = photomaker::encode_prompt(text, prompt, tokens, width = width, height = height, clip_skip = clip_skip)
+        fused = photomaker::apply(conditions.condition, pm, tokens, conditions.mask)
+        switch_predictor(predictor(model, conditions.plain), predictor(model, fused), after_steps = style_steps)
+    } else {
+        predictor(model, pos_text)
+    }
     neg_predict = predictor(model, neg_text)
     sampling_predict = if use_cfg {
         cfg(pos_predict, neg_predict, scale = cfg_scale)
@@ -2491,6 +2548,27 @@ static constexpr char dgl_generation_block[] = R"(
     return { image = pixels }
 )";
 
+// the images list is only populated when main receives the identity images
+static constexpr char dgl_generation_main_plain[] = R"(fn main() {
+    images = []
+)";
+
+static constexpr char dgl_generation_main_images[] = R"(fn main(image0, image1, image2, image3) {
+    images = if use_image3 {
+        [image0, image1, image2, image3]
+    } else {
+        if use_image2 {
+            [image0, image1, image2]
+        } else {
+            if use_image1 {
+                [image0, image1]
+            } else {
+                [image0]
+            }
+        }
+    }
+)";
+
 static constexpr char dgl_generation_functions[] = R"(
 fn nitrofusion_step(step, options) {
     time_scale = options.timestep_limit / 1000
@@ -2503,21 +2581,21 @@ fn nitrofusion_step(step, options) {
 }
 )";
 
-static std::string dgl_generation_script(const SDLoadParams& lp, const SDGenParams& gp, SDVersion version) {
+static std::string dgl_generation_script(const SDLoadParams& lp, const KcppLoadParams& klp,
+                                         const SDGenParams& gp, SDVersion version) {
     const auto* definition = find_model_definition(version);
     if (definition == nullptr) return {};
     const auto components = dgl_load_components(lp, *definition);
-    std::string s = std::string{""}
-        + "var {\n"
+    return
+        std::string{"var {\n"}
         + dgl_load_vars(components, lp, *definition)
-        + dgl_generation_vars(lp, gp)
+        + dgl_generation_vars(lp, klp, gp)
         + "}\n"
         + dgl_generation_functions
-        + "fn main() {\n"
+        + (klp.photomaker_enabled ? dgl_generation_main_images : dgl_generation_main_plain)
         + dgl_loader_block
         + dgl_generation_block
         + "}\n";
-    return s;
 }
 
 static std::string add_line_numbers(const std::string& script) {
@@ -2538,13 +2616,45 @@ static bool check_dgl_scripts() {
     lp.model_path = "/model.safetensors";
     SDGenParams gp;
     // this just validates syntax, so we do not need to check every possible branch
-    for (const std::string& script : {dgl_preload_script(lp, VERSION_SDXL), dgl_generation_script(lp, gp, VERSION_SDXL)}) {
+    for (const std::string& script : {dgl_preload_script(lp, VERSION_SDXL),
+                                      dgl_generation_script(lp, KcppLoadParams{}, gp, VERSION_SDXL)}) {
         if (sd_dgl_check(script.c_str(), false) != SD_STATUS_OK) {
             printf("KCPP SD: DGL script check failed:\n%s", add_line_numbers(script).c_str());
             printf("KCPP SD: %s\n", sd_dgl_error());
             return false;
         }
     }
+
+    // PhotoMaker: the identity images are host tensor parameters of main, so
+    // check the script with the same input bindings the run uses
+    SDLoadParams lp_pm = lp;
+    lp_pm.photo_maker_path = "/photomaker.safetensors";
+    KcppLoadParams klp_pm;
+    klp_pm.photomaker_enabled = true;
+    SDGenParams gp_pm;
+    gp_pm.photomaker_imgs.push_back(KcppImage{});
+    const std::string preload_pm = dgl_preload_script(lp_pm, VERSION_SDXL);
+    if (sd_dgl_check(preload_pm.c_str(), false) != SD_STATUS_OK) {
+        printf("KCPP SD: DGL script check failed:\n%s", add_line_numbers(preload_pm).c_str());
+        printf("KCPP SD: %s\n", sd_dgl_error());
+        return false;
+    }
+    const std::string script_pm = dgl_generation_script(lp_pm, klp_pm, gp_pm, VERSION_SDXL);
+    std::vector<std::shared_ptr<sd_tensor_t>> tensors;
+    const char* names[4] = {"image0", "image1", "image2", "image3"};
+    sd_dgl_input_t inputs[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        tensors.emplace_back(sd_tensor_create(SD_TENSOR_U8, 1, (const int64_t[]){0}, nullptr, 0), sd_tensor_free);
+        inputs[i].name = names[i];
+        inputs[i].kind = SD_DGL_INPUT_TENSOR;
+        inputs[i].value.tensor = tensors.back().get();
+    }
+    if (sd_dgl_check_inputs(script_pm.c_str(), inputs, 4) != SD_STATUS_OK) {
+        printf("KCPP SD: DGL script check failed:\n%s", add_line_numbers(script_pm).c_str());
+        printf("KCPP SD: %s\n", sd_dgl_error());
+        return false;
+    }
+
     return true;
 }
 
@@ -2792,11 +2902,6 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
         klp = static_cast<KcppLoadParams&>(lptmp);
     }
 
-    if (!lp.photo_maker_path.empty()) {
-        printf("\nError: Photomaker is currently unsupported (file: %s)!\n", lp.photo_maker_path.c_str());
-        fflush(stdout);
-        return false;
-    }
 
     kcpp_resolve_load_parameters(lp, klp);
 
@@ -3405,6 +3510,7 @@ static const GenF32 gen_f32[] = {
     {"flow_shift",        "sample.flow_shift",                   &SDGenParams::flow_shift},
     {"eta",               "sample.eta",                          &SDGenParams::eta},
     {"denoising_strength","strength",                            &SDGenParams::strength},
+    {"style_strength",    nullptr,                             &SDGenParams::style_strength},
 };
 static const GenI32 gen_i32[] = {
     {"sample_steps",      "sample.steps",                        &SDGenParams::sample_steps},
@@ -3505,7 +3611,11 @@ static void settle_gen_options(sd_opt_t* opt, const SDGenParams& gp)
             set_image_opt(opt, "init_image", gp.img_init_image);
             set_image_opt(opt, "mask_image", gp.img_mask);
         }
-        set_images_opt(opt, "photomaker.id_images", gp.photomaker_imgs);
+        // the DGL path carries the identity images as script bindings, never
+        // through the library option set
+        if (gp.dgl_mode == DGL_DISABLED) {
+            set_images_opt(opt, "photomaker.id_images", gp.photomaker_imgs);
+        }
     }
 }
 
@@ -3590,6 +3700,12 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         }
     }
 
+    if (klp.photomaker_enabled && sd_field_is_set(gp.shifted_timestep)) {
+        // PhotoMaker wins: the generated script switches predictors itself, the
+        // nitrofusion transform would fight it
+        sd_field_reset(gp.shifted_timestep);
+        debugprintf("KCPP SD: PhotoMaker ignores shifted_timestep (the script switches predictors itself)\n");
+    }
     if (sd_field_is_set(gp.shifted_timestep)) {
         if (gp.shifted_timestep < 0 || gp.shifted_timestep > 1000) {
             // avoid degenerate cases
@@ -3632,6 +3748,9 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     if (sd_field_is_set(gp.shifted_timestep)) {
         gp.dgl_mode = DGL_SDXL;
         dgl_name = "shifted-timestep mode";
+    } else if (klp.photomaker_enabled) {
+        gp.dgl_mode = DGL_SDXL;
+        dgl_name = "photomaker mode";
     } else if (sd_field_value_or(gp.dgl_sdxl, 0)) {
         gp.dgl_mode = DGL_SDXL;
         dgl_name = "dgl mode";
@@ -3647,6 +3766,18 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
         // resolve it like sd.cpp, and always pass it, so it is reported
         // correctly in the generation metadata
         gp.eta = sd_field_value_or(gp.eta, get_default_eta(sample_method));
+        if (klp.photomaker_enabled) {
+            // the percent of steps run with the identity predictor, settled to a
+            // step count once the steps are final (custom sigmas clamped them above)
+            if (sd_field_is_set(gp.style_strength)) {
+                if (!std::isfinite(gp.style_strength) || gp.style_strength < 0.0f || gp.style_strength > 100.0f) {
+                    debugprintf("invalid style_strength=%.2f: it should be between 0 and 100\n", gp.style_strength);
+                    sd_field_reset(gp.style_strength);
+                }
+            }
+            gp.style_strength = sd_field_value_or(gp.style_strength, 0.0f);
+            gp.style_steps = (int)std::round(sd_field_value_or(gp.sample_steps, 20) * gp.style_strength / 100.0f);
+        }
     }
 
     // drop parameters that are known to have no effect on this model
@@ -3949,11 +4080,19 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     if (!gp.is_passthrough && gp.dgl_mode != DGL_DISABLED) {
         // check current limitations of the dgl mode
 
-        // text-to-image only: media inputs were a viable path pre-DGL, so reject them
+        // text-to-image only: media inputs were a viable path pre-DGL, so reject
+        // them; PhotoMaker identity images are the exception (they are the
+        // feature's input, routed to gp.photomaker_imgs above)
         if (gp.is_img2img || gp.img_init_image.valid() || gp.img_mask.valid() ||
-                gp.img_extra_images.size() > 0 ||
+                (gp.img_extra_images.size() > 0 && !klp.photomaker_enabled) ||
                 gp.vid_start_frame.valid() || gp.vid_end_frame.valid()) {
             return sd_format("KCPP SD: %s is currently supported in text-to-image only", dgl_name);
+        }
+
+        if (klp.photomaker_enabled) {
+            if (gp.photomaker_imgs.empty()) {
+                return "KCPP SD: PhotoMaker requires at least one identity image (extra_images)";
+            }
         }
     }
 
@@ -4129,7 +4268,9 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
 
         std::string ts = get_timestamp_str();
         if (!sd_is_quiet) {
-            if (sd_field_is_set(gp.shifted_timestep)) {
+            if (klp.photomaker_enabled) {
+                printf("\n[%s] Generating Image (DGL photomaker)\n", ts.c_str());
+            } else if (sd_field_is_set(gp.shifted_timestep)) {
                 printf("\n[%s] Generating Image (DGL shifted-timestep)\n", ts.c_str());
             } else {
                 printf("\n[%s] Generating Image (DGL)\n", ts.c_str());
@@ -4137,11 +4278,33 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         }
         fflush(stdout);
 
-        const std::string script = dgl_generation_script(sd_params->load_params, gp, sd_params->kcpp_load_params.info.version);
+        const std::string script = dgl_generation_script(sd_params->load_params, klp, gp, sd_params->kcpp_load_params.info.version);
         debugprintf("Executing DGL script:\n%s", script.c_str());
 
+        // the identity images are bound as host tensors; the unused slots are
+        // empty U8 tensors (all four are always bound); the shared_ptrs keep
+        // the tensors alive for the run
+        std::vector<std::shared_ptr<sd_tensor_t>> pm_tensors(4);
+        if (klp.photomaker_enabled) {
+            for (int i = 0; i < 4; ++i) {
+                if (i < (int)gp.photomaker_imgs.size()) {
+                    pm_tensors[i] = image_to_tensor(gp.photomaker_imgs[i]);
+                } else {
+                    pm_tensors[i] = std::shared_ptr<sd_tensor_t>(sd_tensor_create(SD_TENSOR_U8, 1, (const int64_t[]){0}, nullptr, 0), sd_tensor_free);
+                }
+            }
+        }
+        sd_dgl_input_t pm_inputs[4] = {
+            {"image0", SD_DGL_INPUT_TENSOR, {.tensor = pm_tensors[0].get()}},
+            {"image1", SD_DGL_INPUT_TENSOR, {.tensor = pm_tensors[1].get()}},
+            {"image2", SD_DGL_INPUT_TENSOR, {.tensor = pm_tensors[2].get()}},
+            {"image3", SD_DGL_INPUT_TENSOR, {.tensor = pm_tensors[3].get()}}};
+
         sd_dgl_result_t* dgl_result = nullptr;
-        const sd_status_t status = sd_dgl_run(sd_ctx_get_dgl_ctx(sd_params->sd_ctx), script.c_str(), nullptr, 0, &dgl_result);
+        const sd_status_t status = sd_dgl_run(sd_ctx_get_dgl_ctx(sd_params->sd_ctx), script.c_str(),
+                                             klp.photomaker_enabled ? pm_inputs : nullptr,
+                                             klp.photomaker_enabled ? 4 : 0, &dgl_result);
+        pm_tensors.clear();
         if (status != SD_STATUS_OK || dgl_result == nullptr) {
             if (dgl_result != nullptr) sd_dgl_result_free(dgl_result);
             dgl_result = nullptr;
@@ -4163,6 +4326,25 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                     const std::string& taesd = sd_params->load_params.taesd_path;
                     if (!taesd.empty()) {
                         jsonresult["vae_path"] = friendly_model_name(taesd);
+                    }
+                    // the extractor copies every top-level variable, including
+                    // ones the branch did not take: drop the ones the run did
+                    // not use
+                    if (sd_field_value_or(gp.clip_skip, -1) <= 0) {
+                        jsonresult.erase("clip_skip");
+                    }
+                    const float cfg = sd_field_value_or(gp.cfg_scale, 7.0f);
+                    const bool is_cfg_pp = (gp.sample_method == "euler_cfg_pp" || gp.sample_method == "euler_a_cfg_pp");
+                    if (!((cfg != 1.0f) || is_cfg_pp)) {
+                        jsonresult.erase("cfg_scale");
+                    }
+                    if (klp.photomaker_enabled) {
+                        // the extractor cannot see the in-branch PM load, and
+                        // apply_lora (no explicit weight) stays out of loras
+                        jsonresult["photomaker"] = friendly_model_name(sd_params->load_params.photo_maker_path);
+                        if (sd_field_is_set(gp.style_strength)) {
+                            jsonresult["style_strength"] = round_for_info(gp.style_strength);
+                        }
                     }
                     // the extractor only reports apply_lora calls with literal
                     // paths, so it cannot see apply_loras (variable lists);
