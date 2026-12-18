@@ -4465,9 +4465,9 @@ def coerce_tool_argtypes(tool_calls: list, tool_list: list) -> list:
                 if isinstance(val, bool):
                     return val
                 if isinstance(val, str):
-                    if val.lower() in ("true", "1", "yes"):
+                    if val.strip().lower() in ("true", "1", "yes"):
                         return True
-                    if val.lower() in ("false", "0", "no"):
+                    if val.strip().lower() in ("false", "0", "no"):
                         return False
                 if isinstance(val, int):
                     return bool(val)
@@ -4518,6 +4518,8 @@ def coerce_tool_argtypes(tool_calls: list, tool_list: list) -> list:
                 for key, val in arguments.items():
                     prop_schema = props.get(key, {})
                     prop_type = prop_schema.get("type")
+                    if isinstance(prop_type, list): # {"type": ["integer", "null"]}
+                        prop_type = next((t for t in prop_type if t != "null"), None)
                     # handle anyOf/oneOf for nullable types like {"anyOf": [{"type": "string"}, {"type": "null"}]}
                     if prop_type is None:
                         for combiner in ("anyOf", "oneOf"):
@@ -4558,11 +4560,10 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
                 r'<atem:parameter\s+name=["\']?([^"\'>\s]+)["\']?>(.*?)</atem:parameter>',
                 invoke.group(2), re.DOTALL
             ):
-                val = p.group(2)
-                try:
-                    params[p.group(1).strip()] = json.loads(val)
-                except Exception:
-                    params[p.group(1).strip()] = val
+                # Keep the text as written: decoding it here turns a string parameter such as
+                # '{"a": 1}' or '1.10' into a dict/float that coerce_tool_argtypes can only
+                # stringify lossily. Typed parameters are converted from the text there.
+                params[p.group(1).strip()] = p.group(2)
             results.append({"name": fn_name, "arguments": params})
         if not results:
             return text
@@ -4629,11 +4630,8 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
                 r'<parameter\s+name=["\']?([^"\'>\s]+)["\']?>(.*?)</parameter>',
                 invoke.group(2), re.DOTALL
             ):
-                val = p.group(2).strip()
-                try:
-                    params[p.group(1).strip()] = json.loads(val)
-                except Exception:
-                    params[p.group(1).strip()] = val
+                # Keep the text as written (see parse_muse_glimmer); the schema decides the type.
+                params[p.group(1).strip()] = p.group(2).strip()
             results.append({"name": fn_name, "arguments": params})
         if not results:
             return text
