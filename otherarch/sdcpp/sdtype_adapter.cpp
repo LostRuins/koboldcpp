@@ -57,7 +57,7 @@ namespace {
         // activate kcpp logging backend, and prevent sd.cpp setting ggml logging
         // callback (will keep using the default)
         // the debug flag will be reset on the first image generation call
-        set_sd_log_level(1);
+        set_sd_log_level(1, false); // Avoid starting a worker under the Windows loader lock.
         return true;
     }();
 }
@@ -2706,7 +2706,7 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
 
     // globals
     sddebugmode = inputs.debugmode;
-    set_sd_log_level(sddebugmode);
+    set_sd_log_level(sddebugmode, true);
     sd_is_quiet = inputs.quiet;
     set_sd_quiet(sd_is_quiet);
 

@@ -1,5 +1,6 @@
 #include "kcpp_sd_extensions.h"
 
+#include <atomic>
 #include <climits>
 #include <cstdio>
 #include <map>
@@ -11,8 +12,8 @@
 
 namespace {
     // -1 = hide all, 0 = normal, 1 = showall, INT_MAX = sdcpp
-    int sdloglevel = INT_MAX;
-    bool sdquiet   = false;
+    std::atomic<int> sdloglevel{INT_MAX};
+    std::atomic<bool> sdquiet{false};
 
     struct kcpp_in_memory_file_registry {
         std::mutex mutex;
@@ -41,35 +42,31 @@ std::optional<std::string_view> kcpp_sd::in_memory_file_get(const std::string& v
 
 // Host log callback: prints the message as received (the library's own format
 // would append a "file:line" origin suffix), filtered by the host's log level.
-// Runs on the console output worker thread, so stdout stays serialized with
-// the progress renderer.
+// During generation the output worker serializes logs with progress rendering.
 static void host_log_callback(sd_log_level_t level, const char* text, void*) {
     if (kcpp_sd::log_enabled(level)) {
         kcpp_sd::dispatch_log(text);
     }
 }
 
-void kcpp_sd::set_sd_log_level(int log) {
+void kcpp_sd::set_sd_log_level(int log, bool use_output_thread) {
     sdloglevel = log;
-    sd_set_log_callback(sdloglevel != INT_MAX ? host_log_callback : nullptr, nullptr, true);
+    sd_set_log_callback(log != INT_MAX ? host_log_callback : nullptr, nullptr, use_output_thread);
 }
 
 // Level filtering for the custom (KoboldCpp-controlled) logging mode. The
 // default sdcpp mode does not use this: it keeps the upstream behavior.
 bool kcpp_sd::log_enabled(int level) {
-    if (sdquiet || sdloglevel == INT_MAX || sdloglevel < 0)
+    const int log = sdloglevel.load();
+    if (sdquiet || log == INT_MAX || log < 0)
         return false;
-    if (sdloglevel > 0 && sdloglevel != INT_MAX)
-        return true;
-    return level >= SD_LOG_WARN;
+    return log > 0 || level >= SD_LOG_WARN;
 }
 
 bool kcpp_sd::progress_enabled() {
     return sdloglevel >= 0 && !sdquiet;
 }
 
-// Called by the console output worker, never directly from generation code:
-// stdout stays serialized with the progress renderer.
 void kcpp_sd::dispatch_log(const std::string& text) {
     std::string message = text;
     if (message.empty() || message.back() != '\n') {

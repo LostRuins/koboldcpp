@@ -11,10 +11,7 @@ namespace kcpp_sd {
 
     void set_sd_quiet(bool quiet);
 
-    // Also (un)registers the host log callback: the custom logging mode prints
-    // library logs bare on the console output worker, the default sdcpp mode
-    // keeps the upstream behavior (logs are dropped when no callback is set).
-    void set_sd_log_level(int log);
+    void set_sd_log_level(int log, bool use_output_thread);
 
     // Hooks used by sd.cpp's logging and progress code.
     bool log_enabled(int level);
