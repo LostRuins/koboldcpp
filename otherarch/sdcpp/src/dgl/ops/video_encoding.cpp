@@ -104,7 +104,7 @@ namespace sd::dgl::ops {
         video->set_default_duration(uint64_t(clock.time_ns(1)));
         if (!options.metadata.empty()) {
             auto* tag = segment.AddTag();
-            if (!tag || !tag->add_simple_tag("COMMENT", options.metadata.c_str()))
+            if (!tag || !tag->add_simple_tag("DGL", options.metadata.c_str()))
                 throw std::runtime_error("cannot write WebM generation metadata");
         }
         for (size_t frame = 0; frame < clock.count; ++frame) {

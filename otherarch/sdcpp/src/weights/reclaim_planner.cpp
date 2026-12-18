@@ -79,12 +79,12 @@ namespace sd::weights {
                 return !lhs_move;
             if ((lhs.position == SIZE_MAX) != (rhs.position == SIZE_MAX))
                 return lhs.position == SIZE_MAX;
-            if (!lhs_move) {
-                if (lhs.position != rhs.position)
-                    return lhs.position < rhs.position;
-                if (lhs.position != SIZE_MAX)
-                    return false;
-            }
+            // Segment order also decides moves: under LRU, the first segments of a repeated graph would
+            // move out and then reload with no prefetch lead at the start of every run.
+            if (lhs.position != rhs.position)
+                return lhs.position < rhs.position;
+            if (!lhs_move && lhs.position != SIZE_MAX)
+                return false;
             return lhs.last_use < rhs.last_use;
         }
 

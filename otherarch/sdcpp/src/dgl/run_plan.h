@@ -14,6 +14,7 @@ namespace sd::dgl {
             std::string key, name;
             Kind kind;
             ModelManager::ResourceMemory memory;
+            ModelManager::ResourceId id;
             size_t reserve = 0;
             // Only components with unset params and compute backends can move.
             bool automatic         = false;
