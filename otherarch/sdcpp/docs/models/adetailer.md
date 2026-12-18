@@ -45,24 +45,24 @@ trusted source.
 
 | Example | Description |
 | --- | --- |
-| [Repair an existing image](../dgl/adetailer/adetailer-existing-image.dgl) | Detect objects and inpaint selected crops. |
-| [Generate and refine](../dgl/adetailer/adetailer-generated-image.dgl) | Generate the starting image, then run the same detail pass. |
+| [Repair an existing image](../../dgl-templates/adetailer/adetailer-existing-image.dgl) | Detect objects and inpaint selected crops. |
+| [Generate and refine](../../dgl-templates/adetailer/adetailer-generated-image.dgl) | Generate the starting image, then run the same detail pass. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\adetailer\adetailer-existing-image.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\adetailer\adetailer-existing-image.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/adetailer/adetailer-existing-image.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/adetailer/adetailer-existing-image.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -70,7 +70,7 @@ to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
 
-The [ADetailer script](../dgl/adetailer/adetailer-existing-image.dgl) loads a YOLOv8 detector
+The [ADetailer script](../../dgl-templates/adetailer/adetailer-existing-image.dgl) loads a YOLOv8 detector
 and an inpainting model. Set `confidence` and `nms` on `detections::detect`, and use
 `detections::filter` to select the boxes to repaint. The script converts
 the boxes to masks, plans crops with `regions::plan_mask_crops`, then assigns prompts and

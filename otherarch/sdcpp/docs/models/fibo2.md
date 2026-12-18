@@ -37,25 +37,25 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Dev: text to image](../dgl/fibo2/fibo2-dev-txt2img.dgl) | Generate an image from a prompt. |
-| [Dev: image editing](../dgl/fibo2/fibo2-dev-edit.dgl) | Edit a reference image. |
-| [Edit Turbo](../dgl/fibo2/fibo2-edit-turbo.dgl) | Image editing with distilled weights. |
+| [Dev: text to image](../../dgl-templates/fibo2/fibo2-dev-txt2img.dgl) | Generate an image from a prompt. |
+| [Dev: image editing](../../dgl-templates/fibo2/fibo2-dev-edit.dgl) | Edit with one or more reference images. |
+| [Edit Turbo](../../dgl-templates/fibo2/fibo2-edit-turbo.dgl) | Image editing with distilled weights and one or more reference images. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\fibo2\fibo2-dev-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\fibo2\fibo2-dev-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/fibo2/fibo2-dev-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/fibo2/fibo2-dev-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -182,4 +182,5 @@ the output dimensions. Multiple references use aspect-ratio buckets near one
 megapixel, aligned to 16 pixels. VAE and vision encoding share those crops;
 the vision encoder uses a smaller copy with a maximum side of 768 pixels.
 Use a [DGL editing workflow](../guides/edit.md#custom-reference-processing) for
-custom geometry or different VAE and vision inputs.
+custom geometry or different VAE and vision inputs. The DGL editing examples
+scale and center-crop every reference to the output dimensions.

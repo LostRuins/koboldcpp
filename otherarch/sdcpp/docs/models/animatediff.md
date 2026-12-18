@@ -30,7 +30,7 @@ character is closer to v2.
 | --- | --- | --- | --- |
 | SD 1.5 checkpoint | [Compatible SD 1.5 checkpoint](sd.md) | `load_unet`, `load_text_encoder`, `load_vae` | Required; SDXL motion modules are not supported |
 | Motion module | v1/v2/v3 motion weights listed below | `animatediff::load` | Required; match the resolution and version |
-| Domain adapter LoRA | v3 adapter listed below | `load_lora`, `apply_lora` | Optional; v3 only |
+| Domain adapter LoRA | v3 adapter listed below | `lora_paths` | Optional; v3 only |
 
 - Motion module (v3, recommended)
     - fp16 safetensors: https://huggingface.co/conrevo/AnimateDiff-A1111/resolve/main/motion_module/mm_sd15_v3.safetensors
@@ -41,7 +41,8 @@ character is closer to v2.
 - Domain Adapter LoRA (optional, v3 only, sharpens the base UNet's output
   toward the motion module's trained distribution)
     - ckpt: https://huggingface.co/guoyww/animatediff/resolve/main/v3_sd15_adapter.ckpt
-    - load it with `load_lora` and apply it to the UNet with `apply_lora`.
+    - add its path to the script's `lora_paths` list and a matching strength,
+      such as `1.0`, to `lora_strengths`.
 
 The motion module is `~836 MB` and loads alongside the SD 1.5 UNet via
 `animatediff::load` / `animatediff::apply`.
@@ -58,28 +59,29 @@ inside its `output/` directory. See the [Web UI guide](../../examples/server/REA
 
 | Example | Description |
 | --- | --- |
-| [Text to video with CPU offload](../dgl/animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl) | 8 frames at 512 x 512. |
-| [Text to video, 16 frames](../dgl/animatediff/animatediff-realisticvision-v6-txt2video-16-frames.dgl) | Native motion-module context at 384 x 384. |
-| [Text to video with a VRAM budget](../dgl/animatediff/animatediff-realisticvision-v6-txt2video-vram-budget.dgl) | Run with `--max-vram 2.0`. |
-| [Domain Adapter LoRA](../dgl/animatediff/animatediff-realisticvision-v6-domain-lora.dgl) | Add the v3 adapter before sampling. |
-| [Generate the initial image](../dgl/animatediff/realisticvision-v6-txt2img.dgl) | Prepare a still image for the image-to-video example. |
-| [Image to video](../dgl/animatediff/animatediff-realisticvision-v6-img2video.dgl) | Animate an existing image. |
+| [Text to video](../../dgl-templates/animatediff/animatediff-realisticvision-v6-txt2video.dgl) | 16 frames, the motion module's native context, at 512 x 512. |
+| [Image to video](../../dgl-templates/animatediff/animatediff-realisticvision-v6-img2video.dgl) | Animate an existing image. |
+
+Add the v3 Domain Adapter LoRA to `lora_paths`, with a matching strength in
+`lora_strengths`, to apply it to the UNet. The
+text-to-video script keeps weights in CPU memory; pass `--max-vram` to limit
+VRAM further.
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\animatediff\animatediff-realisticvision-v6-txt2video-cpu-offload.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\animatediff\animatediff-realisticvision-v6-txt2video.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/animatediff/animatediff-realisticvision-v6-txt2video.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

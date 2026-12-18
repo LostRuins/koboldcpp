@@ -123,11 +123,16 @@ struct SDI8LoRARowStats {
     uint32_t changed;
 };
 
+struct SDI8LoRAMergeAttributes {
+    int32_t group;
+    uint32_t rounding_seed;
+};
+
 struct SDI8LoRAMerge {
     const ggml_tensor* weight;
     const ggml_tensor* scale;
     const ggml_tensor* diff;
-    int32_t group;
+    SDI8LoRAMergeAttributes attributes;
 
     bool scalar_scale() const { return ggml_nelements(scale) == 1; }
     size_t scale_offset() const { return sizeof(uint32_t); }
@@ -197,6 +202,13 @@ bool sd_ggml_sage_mask_class_describe(const ggml_tensor* node, SDSageMaskClassPa
 struct SDSolAttentionParams {
     float scale;
     float tau;
+    int64_t exact_prefix;
+};
+
+struct SDSparkAttentionParams {
+    float scale;
+    float density;
+    int64_t exact_prefix;
 };
 
 struct SDWindowAttentionParams {
@@ -217,6 +229,10 @@ bool sd_ggml_window_attn_describe(const ggml_tensor* node, SDWindowAttentionPara
 ggml_ext_op_t sd_ggml_sol_attn_op();
 
 bool sd_ggml_sol_attn_describe(const ggml_tensor* node, SDSolAttentionParams* params);
+
+ggml_ext_op_t sd_ggml_spark_attn_op();
+
+bool sd_ggml_spark_attn_describe(const ggml_tensor* node, SDSparkAttentionParams* params);
 
 #endif
 
