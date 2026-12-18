@@ -4859,6 +4859,23 @@ def repack_toolcall_tags(text: str, original_tools:list):
     tool_calls = coerce_tool_argtypes(tool_calls, original_tools)
     return tool_calls
 
+def append_assistant_prefill(prompt, prefill, template):
+    # Lite wraps reasoning_content in <think> by default. Prefer the opener
+    # actually emitted by Jinja, otherwise require one unambiguous template pair.
+    prefix = prompt.rstrip()
+    content = prefill.lstrip()
+    opened = [pair for pair in thinkformats if prefix.endswith(pair["start"])]
+    if opened and content.startswith(opened[0]["start"]):
+        return prefix + content[len(opened[0]["start"]):]
+    if content.startswith("<think>"):
+        candidates = opened or [pair for pair in thinkformats if pair["start"] in template and pair["end"] in template]
+        if len(candidates) == 1 and not candidates[0].get("shared_end"):
+            pair = candidates[0]
+            if opened:
+                return prefix + content[len("<think>"):].replace("</think>", pair["end"], 1)
+            prefill = prefill.replace("<think>", pair["start"], 1).replace("</think>", pair["end"], 1)
+    return prompt + prefill
+
 def format_jinja(messages_orig, tools, chat_template_kwargs=None):
     try:
         def strftime_now(format='%Y-%m-%d %H:%M:%S'):
@@ -4951,9 +4968,9 @@ def format_jinja(messages_orig, tools, chat_template_kwargs=None):
         else:
             text = jinja_compiled_template.render(messages=messages_for_render, add_generation_prompt=add_generation_prompt, bos_token="", eos_token=render_eos_token, **chat_template_kwargs)
         if single_assistant_prefill and text and assistant_prefill_marker in text:
-            text = text[:text.find(assistant_prefill_marker)] + last_assist_msg
-        elif assist_should_prefill and last_assist_msg: # handle prefill continuations
-            text = (text or "") + last_assist_msg
+            text = text[:text.find(assistant_prefill_marker)]
+        if assist_should_prefill and last_assist_msg:
+            text = append_assistant_prefill(text or "", last_assist_msg, cached_chat_template)
         return text if text else None
     except Exception as e:
         print(f"Jinja formatting failed: {e}")
