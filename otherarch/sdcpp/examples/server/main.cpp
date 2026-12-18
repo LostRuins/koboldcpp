@@ -81,8 +81,8 @@ int main(int argc, const char** argv) {
     ctx_params.lora_model_dir.clear();
     SDGenerationParams default_gen_params;
 
-    sd_set_log_callback(sd_log_cb, (void*)&svr_params);
     parse_args(argc, argv, svr_params, ctx_params, default_gen_params);
+    const LogCallbackRegistration log_callback(sd_log_cb, &svr_params);
 
     LOG_VERBOSE("version: %s", version_string().c_str());
     LOG_VERBOSE("%s", sd_get_system_info());
@@ -104,8 +104,6 @@ int main(int argc, const char** argv) {
     }
     try {
         configure_server_file_access(models, svr_params, ctx_params);
-        if (!sd_dgl_ctx_set(sd_ctx_get_dgl_ctx(models.context.get()), "console_progress", "on"))
-            throw std::runtime_error(sd_dgl_error());
     } catch (const std::exception& error) {
         LOG_ERROR("Context setup failed: %s", error.what());
         return 1;
@@ -154,7 +152,7 @@ int main(int argc, const char** argv) {
     index_html = "Stable Diffusion Server is running";
 #endif
     register_index_endpoints(svr, svr_params, index_html);
-    register_media_view_endpoint(svr, svr_params.media_view, models.workspace_file_access.output);
+    register_media_view_endpoint(svr, svr_params.media_view, models.file_access.output);
     register_openai_api_endpoints(svr, runtime);
     register_sdapi_endpoints(svr, runtime);
     register_sdcpp_api_endpoints(svr, runtime);

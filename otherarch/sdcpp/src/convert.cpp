@@ -320,7 +320,7 @@ static bool stream_tensor_data(ModelLoader& model_loader,
     for (auto& worker : workers) {
         worker.join();
     }
-    printf("\n");
+    sd::console_progress_newline();
     if (failed) {
         if (error != nullptr) {
             *error = failure;

@@ -24,6 +24,31 @@ namespace sd::dgl {
         return found == args.end() ? "" : found->second.scalar.get_ref<const std::string&>().c_str();
     }
 
+    // attn_type wins once it is not auto; flash_attn_mode and sage_attn remain aliases and
+    // are rejected when they ask for a different attention type. With sage_attn alone,
+    // flash_attn_mode still applies to components without quantized attention.
+    static void read_attn_type(const Values& args, models::ModelLoadParams& params) {
+        using models::AttnType;
+        static const std::map<std::string, AttnType> types{
+            {"auto", AttnType::Auto}, {"flash", AttnType::Flash}, {"sage", AttnType::Sage}, {"int8", AttnType::Int8}, {"i8", AttnType::Int8}, {"off", AttnType::Off}};
+        const auto attn_type = types.at(trim(get_string(args, "attn_type")));
+        const auto flash_arg = trim(get_string(args, "flash_attn_mode"));
+        const bool sage      = get_bool(args, "sage_attn");
+        const auto flash     = flash_arg == "auto" ? AttnType::Auto : flash_arg == "on" ? AttnType::Flash
+                                                                                        : AttnType::Off;
+        if (attn_type == AttnType::Auto) {
+            params.attn_type          = sage ? AttnType::Sage : flash;
+            params.fallback_attn_type = flash;
+            return;
+        }
+        // Quantized attention uses flash attention elsewhere, so flash_attn_mode "on" agrees with it.
+        const bool quantized = attn_type == AttnType::Sage || attn_type == AttnType::Int8;
+        if ((sage && attn_type != AttnType::Sage) || (flash != AttnType::Auto && flash != attn_type && !(quantized && flash == AttnType::Flash)))
+            throw std::runtime_error("attn_type conflicts with flash_attn_mode or sage_attn");
+        params.attn_type          = attn_type;
+        params.fallback_attn_type = flash;
+    }
+
     static models::ModelLoadParams read_model_params(const Values& args) {
         models::ModelLoadParams params;
         const auto family = get_string(args, "family");
@@ -42,9 +67,8 @@ namespace sd::dgl {
         params.tensor_type_rules = get_string(args, "tensor_type_rules");
         static const std::map<std::string, models::OperatorMode> modes{
             {"auto", models::OperatorMode::Auto}, {"on", models::OperatorMode::On}, {"off", models::OperatorMode::Off}};
-        params.flash_attn_mode  = modes.at(trim(get_string(args, "flash_attn_mode")));
+        read_attn_type(args, params);
         params.conv_direct_mode = modes.at(trim(get_string(args, "conv_direct_mode")));
-        params.sage_attn        = get_bool(args, "sage_attn");
         params.linear_i8        = get_string(args, "linear_type") == "i8";
         params.conv_scale       = float(get_number(args, "conv_scale"));
         params.linear_scale     = float(get_number(args, "linear_scale"));
@@ -77,9 +101,9 @@ namespace sd::dgl {
             {"wtype", int(params.wtype)},
             {"tensor_type_rules", params.tensor_type_rules},
             {"model_args", params.model_args},
-            {"flash_attn_mode", int(params.flash_attn_mode)},
+            {"attn_type", int(params.attn_type)},
+            {"fallback_attn_type", int(params.fallback_attn_type)},
             {"conv_direct_mode", int(params.conv_direct_mode)},
-            {"sage_attn", params.sage_attn},
             {"linear_i8", params.linear_i8},
             {"conv_scale", params.conv_scale},
             {"linear_scale", params.linear_scale},

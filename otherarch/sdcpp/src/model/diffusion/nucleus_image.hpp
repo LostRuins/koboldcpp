@@ -289,7 +289,7 @@ namespace NucleusImage {
 
             // The attention op casts v to F16.
             v         = ggml_scale(c, v, 1.f / 1024.f);
-            auto attn = ggml_ext_attention_ext(ctx, q, k, v, num_heads, nullptr, true, ctx->flash_attn_enabled, 1.f);
+            auto attn = ggml_ext_attention_ext(ctx, q, k, v, num_heads, nullptr, true, ctx->attn_type, 1.f);
             auto out  = to_out->forward(ctx, ggml_scale(c, attn, 1.f / 8.f));
             return ggml_scale(c, out, 8.f * 1024.f);
         }

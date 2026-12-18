@@ -266,7 +266,7 @@ namespace LTXV {
                 k = apply_hidden_rope(ctx, k, k_pe, heads, dim_head, rope_interleaved);
             }
 
-            const bool strided_qk = ctx->flash_attn_enabled && !ctx->sage_attn_enabled &&
+            const bool strided_qk = ctx->attn_type == SDAttentionType::FLASH &&
                                     q->ne[2] == 1 && k->ne[2] == 1 && v->ne[2] == 1 &&
                                     sd_backend_is_cuda_family(ctx->backend);
             if (strided_qk) {
@@ -277,7 +277,7 @@ namespace LTXV {
                 k = ggml_permute(ctx->ggml_ctx, split_heads(k), 0, 2, 1, 3);
                 v = split_heads(v);
             }
-            auto out = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, strided_qk, ctx->flash_attn_enabled);
+            auto out = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, strided_qk, ctx->attn_type);
 
             if (blocks.count("to_gate_logits") > 0) {
                 auto to_gate_logits = std::dynamic_pointer_cast<Linear>(blocks["to_gate_logits"]);

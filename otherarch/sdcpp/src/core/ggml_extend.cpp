@@ -1,6 +1,7 @@
 #include "core/ggml_extend.h"
 
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -621,6 +622,79 @@ ggml_tensor* ggml_ext_cast_f32(GGMLRunnerContext* runner_ctx, ggml_tensor* a) {
     }
 }
 
+#ifndef SD_USE_UPSTREAM_GGML
+// Builds the quantized attention node on views of the caller's Q/K/V, or returns nullptr when
+// the backend cannot run it. The kernel reads the original layouts and zero-pads the head
+// dimension itself; layers sharing a mask share one F16 copy and one block classification.
+static ggml_tensor* ggml_ext_quantized_attention(GGMLRunnerContext* runner_ctx,
+                                                 ggml_tensor* q,
+                                                 ggml_tensor* k,
+                                                 ggml_tensor* v,
+                                                 ggml_tensor* mask,
+                                                 bool skip_reshape,
+                                                 bool int8,
+                                                 int64_t n_head,
+                                                 int64_t n_kv_head,
+                                                 int64_t d_head,
+                                                 int64_t L_q,
+                                                 int64_t L_k,
+                                                 int64_t N,
+                                                 float scale,
+                                                 float kv_scale) {
+    auto ctx = runner_ctx->ggml_ctx;
+    if (d_head <= 0 || d_head > (int8 ? 256 : 128)) {
+        return nullptr;
+    }
+    // INT8 attention takes the additive mask with the broadcast used by the default path:
+    // key tokens, then query tokens or 1, then planes repeating over batch * heads.
+    if (mask != nullptr && !(int8 && mask->ne[0] == L_k && (mask->ne[1] == 1 || mask->ne[1] == L_q) && mask->ne[3] == 1 &&
+                             (N * n_head) % mask->ne[2] == 0)) {
+        return nullptr;
+    }
+    auto supported_type = [](const ggml_tensor* t) {
+        return (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) && t->nb[0] == ggml_type_size(t->type);
+    };
+    if (!supported_type(q) || !supported_type(k) || !supported_type(v)) {
+        return nullptr;
+    }
+    // Views [d_head, tokens, heads, N].
+    ggml_tensor *q_in, *k_in, *v_in;
+    if (!skip_reshape) {
+        q_in = ggml_view_4d(ctx, q, d_head, L_q, n_head, N, q->nb[1], d_head * q->nb[0], q->nb[2], 0);
+        k_in = ggml_view_4d(ctx, k, d_head, L_k, n_kv_head, N, k->nb[1], d_head * k->nb[0], k->nb[2], 0);
+        v_in = ggml_view_4d(ctx, v, d_head, L_k, n_kv_head, N, v->nb[1], d_head * v->nb[0], v->nb[2], 0);
+    } else {
+        q_in = ggml_view_4d(ctx, q, d_head, L_q, n_head, N, q->nb[1], q->nb[2], q->nb[2] * n_head, 0);
+        k_in = ggml_view_4d(ctx, k, d_head, L_k, n_kv_head, N, k->nb[1], k->nb[2], k->nb[2] * n_kv_head, 0);
+        v_in = ggml_view_4d(ctx, v, d_head, L_k, n_kv_head, N, v->nb[2], v->nb[1], v->nb[3], 0);
+    }
+    ggml_tensor* mask_in = nullptr;
+    ggml_tensor* classes = nullptr;
+    if (mask != nullptr) {
+        const int32_t block_rows = sd_ggml_sage_mask_block_rows(d_head, mask->ne[1]);
+        const auto key           = std::make_pair(mask, int(block_rows));
+        auto cached              = runner_ctx->sage_mask_cache.find(key);
+        if (cached != runner_ctx->sage_mask_cache.end()) {
+            mask_in = cached->second.first;
+            classes = cached->second.second;
+        } else {
+            mask_in = ggml_ext_cont(runner_ctx, mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx, mask, GGML_TYPE_F16));
+            classes = ggml_ext_sage_mask_class(runner_ctx, mask_in, block_rows);
+            if (!ggml_backend_supports_op(runner_ctx->backend, classes)) {
+                return nullptr;
+            }
+            runner_ctx->sage_mask_cache.emplace(key, std::make_pair(mask_in, classes));
+        }
+    }
+    auto out = ggml_ext_sage_attn(runner_ctx, q_in, k_in, v_in, scale, int8 ? GGML_SAGE_ATTN_INT8 : GGML_SAGE_ATTN_AUTO,
+                                  mask_in, classes, kv_scale);
+    if (out == nullptr || !ggml_backend_supports_op(runner_ctx->backend, out)) {
+        return nullptr;
+    }
+    return out;  // [N, L_q, n_head, d_head]
+}
+#endif
+
 ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     ggml_tensor* q,
                                     ggml_tensor* k,
@@ -628,7 +702,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     int64_t n_head,
                                     ggml_tensor* mask,
                                     bool skip_reshape,
-                                    bool flash_attn,
+                                    SDAttentionType attn_type,
                                     float kv_scale,
                                     bool* used_flash_attn) {
     auto ctx     = runner_ctx->ggml_ctx;
@@ -636,7 +710,6 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     if (runner_ctx->attn_scale > 0.f) {
         kv_scale = runner_ctx->attn_scale;
     }
-    const bool sage_attn = runner_ctx->sage_attn_enabled;
     if (used_flash_attn != nullptr) {
         *used_flash_attn = false;
     }
@@ -653,16 +726,6 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         N         = q->ne[2];
         d_head    = C / n_head;
         n_kv_head = k->ne[0] / d_head;
-
-        q = ggml_reshape_4d(ctx, q, d_head, n_head, L_q, N);              // [N, L_q, n_head, d_head]
-        q = ggml_ext_cont(runner_ctx, ggml_permute(ctx, q, 0, 2, 1, 3));  // [N, n_head, L_q, d_head]
-        q = ggml_reshape_3d(ctx, q, d_head, L_q, n_head * N);             // [N * n_head, L_q, d_head]
-
-        k = ggml_reshape_4d(ctx, k, d_head, n_kv_head, L_k, N);           // [N, L_k, n_kv_head, d_head]
-        k = ggml_ext_cont(runner_ctx, ggml_permute(ctx, k, 0, 2, 1, 3));  // [N, n_kv_head, L_k, d_head]
-        k = ggml_reshape_3d(ctx, k, d_head, L_k, n_kv_head * N);          // [N * n_kv_head, L_k, d_head]
-
-        v = ggml_reshape_4d(ctx, v, d_head, n_kv_head, L_k, N);  // [N, L_k, n_kv_head, d_head]
     } else {
         L_q       = q->ne[1];
         L_k       = k->ne[1];
@@ -673,6 +736,28 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     }
 
     float scale = (1.0f / sqrt((float)d_head));
+
+#ifndef SD_USE_UPSTREAM_GGML
+    if (attn_type == SDAttentionType::SAGE || attn_type == SDAttentionType::INT8) {
+        auto out = ggml_ext_quantized_attention(runner_ctx, q, k, v, mask, skip_reshape, attn_type == SDAttentionType::INT8,
+                                                n_head, n_kv_head, d_head, L_q, L_k, N, scale, kv_scale);
+        if (out != nullptr) {
+            return ggml_reshape_3d(ctx, out, d_head * n_head, L_q, N);  // [N, L_q, C]
+        }
+    }
+#endif
+
+    if (!skip_reshape) {
+        q = ggml_reshape_4d(ctx, q, d_head, n_head, L_q, N);              // [N, L_q, n_head, d_head]
+        q = ggml_ext_cont(runner_ctx, ggml_permute(ctx, q, 0, 2, 1, 3));  // [N, n_head, L_q, d_head]
+        q = ggml_reshape_3d(ctx, q, d_head, L_q, n_head * N);             // [N * n_head, L_q, d_head]
+
+        k = ggml_reshape_4d(ctx, k, d_head, n_kv_head, L_k, N);           // [N, L_k, n_kv_head, d_head]
+        k = ggml_ext_cont(runner_ctx, ggml_permute(ctx, k, 0, 2, 1, 3));  // [N, n_kv_head, L_k, d_head]
+        k = ggml_reshape_3d(ctx, k, d_head, L_k, n_kv_head * N);          // [N * n_kv_head, L_k, d_head]
+
+        v = ggml_reshape_4d(ctx, v, d_head, n_kv_head, L_k, N);  // [N, L_k, n_kv_head, d_head]
+    }
 
     ggml_tensor* kqv = nullptr;
 
@@ -732,37 +817,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         return out;
     };
 
-#ifndef SD_USE_UPSTREAM_GGML
-    if (sage_attn && mask == nullptr && d_head > 0 && d_head <= 128) {
-        auto q_in                 = ggml_reshape_4d(ctx, ggml_ext_cont(runner_ctx, q->type == GGML_TYPE_F32 ? q : ggml_cast(ctx, q, GGML_TYPE_F32)), d_head, L_q, n_head, N);
-        auto k_in                 = ggml_reshape_4d(ctx, ggml_ext_cont(runner_ctx, k->type == GGML_TYPE_F32 ? k : ggml_cast(ctx, k, GGML_TYPE_F32)), d_head, L_k, n_kv_head, N);
-        auto v_in                 = ggml_ext_cont(runner_ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
-        const int64_t padded_head = d_head <= 64 ? 64 : 128;
-        if ((padded_head != d_head || kv_scale != 1.0f) && v_in->type != GGML_TYPE_F32) {
-            v_in = ggml_cast(ctx, v_in, GGML_TYPE_F32);
-        }
-        if (padded_head != d_head) {
-            // Keep the original head's softmax scale when padding for the CUDA kernel.
-            q_in = ggml_pad(ctx, q_in, static_cast<int>(padded_head - d_head), 0, 0, 0);
-            k_in = ggml_pad(ctx, k_in, static_cast<int>(padded_head - d_head), 0, 0, 0);
-            v_in = ggml_pad(ctx, v_in, static_cast<int>(padded_head - d_head), 0, 0, 0);
-        }
-        if (kv_scale != 1.0f) {
-            k_in = ggml_ext_scale(runner_ctx, k_in, kv_scale);
-            v_in = ggml_ext_scale(runner_ctx, v_in, kv_scale);
-        }
-        v_in     = ggml_cast(ctx, v_in, GGML_TYPE_F16);
-        auto out = ggml_ext_sage_attn(runner_ctx, q_in, k_in, v_in, scale / kv_scale, GGML_SAGE_ATTN_AUTO);
-        if (ggml_backend_supports_op(backend, out)) {
-            kqv = kv_scale != 1.0f ? ggml_ext_scale(runner_ctx, out, 1.0f / kv_scale) : out;
-            if (padded_head != d_head) {
-                kqv = ggml_ext_slice(runner_ctx, kqv, 0, 0, d_head);
-            }
-        }
-    }
-#endif
-
-    if (kqv == nullptr && flash_attn) {
+    if (kqv == nullptr && attn_type != SDAttentionType::DEFAULT) {
         // LOG_VERBOSE("attention_ext L_q:%d L_k:%d n_head:%d C:%d d_head:%d N:%d", L_q, L_k, n_head, C, d_head, N);
         bool can_use_flash_attn = true;
         if (mask != nullptr) {
@@ -825,6 +880,124 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     kqv = ggml_reshape_3d(ctx, kqv, d_head * n_head, L_q, N);  // [N, L_q, C]
 
     return kqv;
+}
+
+static GGMLAttentionKV make_tiled_kv(ggml_context* c, int64_t inner, int64_t tokens, int64_t batch) {
+    return {ggml_new_tensor_3d(c, GGML_TYPE_F16, inner, tokens, batch),
+            ggml_new_tensor_3d(c, GGML_TYPE_F16, inner, tokens, batch)};
+}
+
+static GGMLAttentionKV tiled_kv_views(ggml_context* c, GGMLAttentionKV kv, int64_t head_dim, int64_t heads) {
+    auto view = [&](ggml_tensor* rows) {
+        return ggml_permute(c, ggml_reshape_4d(c, rows, head_dim, heads, rows->ne[1], rows->ne[2]), 0, 2, 1, 3);
+    };
+    return {view(kv.key), view(kv.value)};
+}
+
+static GGMLAttentionKV write_tiled_kv(ggml_context* c, GGMLAttentionKV kv, GGMLAttentionKV update, ggml_tensor* indices) {
+    return {ggml_set_rows(c, kv.key, update.key, indices), ggml_set_rows(c, kv.value, update.value, indices)};
+}
+
+static ggml_tensor* attend_tiled_query(ggml_context* c, ggml_tensor* q, GGMLAttentionKV kv, float scale) {
+    auto attention = ggml_flash_attn_ext(c, q, kv.key, kv.value, nullptr, scale, 0.f, 0.f);
+    ggml_prec_set_acc(attention, GGML_PREC_F32);
+    return attention;
+}
+
+bool ggml_ext_supports_tiled_flash_attention(ggml_backend_t backend,
+                                             int64_t head_dim,
+                                             int64_t heads,
+                                             int64_t tokens,
+                                             int64_t batch,
+                                             const std::vector<int64_t>& tile_lengths) {
+    if (backend == nullptr || sd_backend_is_cpu(backend) || head_dim <= 0 || heads <= 0 ||
+        tokens <= 0 || batch <= 0 || tile_lengths.empty()) {
+        return false;
+    }
+    const auto tensors = 6 + 6 * tile_lengths.size();
+    const std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
+        ggml_init({tensors * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+    auto c = context.get();
+    if (c == nullptr) {
+        return false;
+    }
+
+    const int64_t inner = heads * head_dim;
+    const auto storage  = make_tiled_kv(c, inner, tokens, batch);
+    const auto kv       = tiled_kv_views(c, storage, head_dim, heads);
+    for (int64_t rows : tile_lengths) {
+        if (rows <= 0 || rows > tokens) {
+            return false;
+        }
+        auto indices   = ggml_new_tensor_1d(c, GGML_TYPE_I32, rows);
+        auto update    = ggml_new_tensor_3d(c, GGML_TYPE_F32, inner, rows, batch);
+        auto written   = write_tiled_kv(c, storage, {update, update}, indices);
+        auto q         = ggml_new_tensor_4d(c, GGML_TYPE_F32, head_dim, rows, heads, batch);
+        auto attention = attend_tiled_query(c, q, kv, 1.f);
+        if (!ggml_backend_supports_op(backend, written.key) || !ggml_backend_supports_op(backend, written.value) ||
+            !ggml_backend_supports_op(backend, attention)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ggml_ext_flash_attention_tiled(
+    GGMLRunnerContext* ctx,
+    const std::vector<ggml_tensor*>& inputs,
+    ggml_tensor* token_indices,
+    int64_t head_dim,
+    int64_t heads,
+    int64_t tile_rows,
+    float kv_scale,
+    const std::function<GGMLAttentionKV(const GGMLAttentionTile&)>& project_kv,
+    const std::function<ggml_tensor*(const GGMLAttentionTile&)>& project_query,
+    const std::function<ggml_tensor*(const GGMLAttentionTile&, ggml_tensor*)>& consume_output) {
+    GGML_ASSERT(ctx->graph != nullptr && !inputs.empty() && token_indices != nullptr);
+    GGML_ASSERT(ggml_is_vector(token_indices) && head_dim > 0 && heads > 0 && kv_scale > 0.f);
+    auto c               = ctx->ggml_ctx;
+    const int64_t tokens = token_indices->ne[0];
+    const int64_t batch  = inputs.front()->ne[2];
+    const int64_t inner  = heads * head_dim;
+    kv_scale             = ctx->attn_scale > 0.f ? ctx->attn_scale : kv_scale;
+    const float scale    = (1.f / std::sqrt(static_cast<float>(head_dim))) / kv_scale;
+
+    auto for_each_tile = [&](const auto& visit) {
+        int64_t offset = 0;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            auto input = inputs[i];
+            GGML_ASSERT(input->ne[2] == batch && input->ne[3] == 1);
+            ggml_ext_for_each_token_tile(ctx, input, 0, input->ne[1], tile_rows, true,
+                                         [&](ggml_tensor* part, int64_t start, int64_t stop) {
+                                             auto indices = ggml_ext_slice(ctx, token_indices, 0, offset + start, offset + stop, false);
+                                             visit(GGMLAttentionTile{part, i, offset + start, indices});
+                                         });
+            offset += input->ne[1];
+        }
+        GGML_ASSERT(offset == tokens);
+    };
+
+    // Write projection tiles straight into the FP16 K/V that Flash Attention reads.
+    auto storage = make_tiled_kv(c, inner, tokens, batch);
+    for_each_tile([&](const GGMLAttentionTile& tile) {
+        const auto kv        = project_kv(tile);
+        const int64_t length = tile.input->ne[1];
+        auto key             = ggml_cont(c, ggml_permute(c, kv.key, 0, 2, 1, 3));
+        key                  = ggml_reshape_3d(c, key, inner, length, batch);
+        auto value           = ggml_reshape_3d(c, ggml_ext_cont(ctx, kv.value), inner, length, batch);
+        storage              = write_tiled_kv(c, storage, {ggml_ext_scale(ctx, key, kv_scale), ggml_ext_scale(ctx, value, kv_scale)}, tile.indices);
+        ctx->expand_graph(storage.key);
+        ctx->expand_graph(storage.value);
+    });
+    const auto kv = tiled_kv_views(c, storage, head_dim, heads);
+
+    for_each_tile([&](const GGMLAttentionTile& tile) {
+        auto q      = project_query(tile);
+        auto output = attend_tiled_query(c, q, kv, scale);
+        output      = ggml_ext_scale(ctx, output, 1.f / kv_scale);
+        output      = ggml_reshape_3d(c, output, inner, tile.input->ne[1], batch);
+        ctx->expand_graph(consume_output(tile, output));
+    });
 }
 
 ggml_tensor* ggml_ext_layer_norm(GGMLRunnerContext* runner_ctx,
@@ -952,11 +1125,20 @@ ggml_tensor* ggml_ext_sage_attn(GGMLRunnerContext* runner_ctx,
                                 ggml_tensor* k,
                                 ggml_tensor* v,
                                 float scale,
-                                ggml_sage_attn_mode mode) {
+                                ggml_sage_attn_mode mode,
+                                ggml_tensor* mask,
+                                ggml_tensor* mask_classes,
+                                float v_scale) {
     auto ctx                           = runner_ctx->ggml_ctx;
-    ggml_tensor* inputs[]              = {q, k, v};
-    const SDSageAttentionParams params = {scale, mode};
-    return ggml_ext_op_create(ctx, sd_ggml_sage_attn_op(), inputs, 3, &params);
+    ggml_tensor* inputs[]              = {q, k, v, mask, mask_classes};
+    const SDSageAttentionParams params = {scale, mode, v_scale};
+    return ggml_ext_op_create(ctx, sd_ggml_sage_attn_op(), inputs, mask ? 5 : 3, &params);
+}
+
+ggml_tensor* ggml_ext_sage_mask_class(GGMLRunnerContext* runner_ctx, ggml_tensor* mask, int32_t block_rows) {
+    ggml_tensor* inputs[]              = {mask};
+    const SDSageMaskClassParams params = {block_rows};
+    return ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_sage_mask_class_op(), inputs, 1, &params);
 }
 
 ggml_tensor* ggml_ext_sol_attn(GGMLRunnerContext* runner_ctx,

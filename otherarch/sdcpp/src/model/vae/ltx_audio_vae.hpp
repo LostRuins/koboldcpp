@@ -1016,7 +1016,6 @@ namespace LTXV {
 
         sd::Tensor<float> decode(int n_threads,
                                  const sd::Tensor<float>& latent_tensor) override {
-            int64_t t0     = ggml_time_ms();
             auto get_graph = [&]() -> ggml_cgraph* {
                 auto latent                  = make_input(latent_tensor);
                 ggml_tensor* bwe_skip_filter = config.has_bwe ? make_input(bwe_skip_filter_tensor) : nullptr;
@@ -1026,10 +1025,7 @@ namespace LTXV {
                 ggml_build_forward_expand(gf, waveform);
                 return gf;
             };
-            auto result = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), 4);
-            int64_t t1  = ggml_time_ms();
-            LOG_INFO("ltx audio vae decode completed, taking %.2fs", (t1 - t0) * 1.0f / 1000);
-            return result;
+            return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), 4);
         }
 
         int output_sample_rate() const override {

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "core/alloc_status.h"
 #include "ggml-backend.h"
 
 struct ggml_tensor;
@@ -188,8 +189,11 @@ public:
     virtual bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors,
                                         ggml_backend_t compute_backend)       = 0;
     virtual ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const { return nullptr; }
-    virtual bool prepare_params(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) = 0;
-    virtual void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors)               = 0;
+    bool prepare_params(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) {
+        return prepare_params_status(tensors, prefetch_owner) == sd::AllocStatus::Success;
+    }
+    virtual sd::AllocStatus prepare_params_status(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) = 0;
+    virtual void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors)                                 = 0;
     // Drops compute copies of weights whose params location is not the compute device.
     virtual void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors) = 0;
     virtual WeightResidencyInfo inspect_compute_backend_params(
@@ -197,7 +201,16 @@ public:
     virtual void update_runtime_residency(uintptr_t owner_id,
                                           ggml_backend_t compute_backend,
                                           size_t resident_bytes) = 0;
-    virtual bool ensure_compute_backend_capacity(
+    bool ensure_compute_backend_capacity(
+        const DeviceMemoryRequest& request,
+        const std::vector<ggml_tensor*>& required_params,
+        const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+        const std::vector<ggml_tensor*>& protected_params,
+        std::string* device_memory_error = nullptr) {
+        return reserve_compute_backend_capacity(request, required_params, preferred_eviction_order, protected_params,
+                                                device_memory_error) == sd::AllocStatus::Success;
+    }
+    virtual sd::AllocStatus reserve_compute_backend_capacity(
         const DeviceMemoryRequest& request,
         const std::vector<ggml_tensor*>& required_params,
         const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,

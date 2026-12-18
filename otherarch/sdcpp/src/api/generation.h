@@ -34,17 +34,12 @@ namespace sd::api {
     struct GenerationContext {
         GenerationModel model;
         sd_dgl_ctx_t execution;
-        FileAccessPolicy file_access;
         std::recursive_mutex mutex;
-        bool executing     = false;
-        bool probing_model = false;
+        bool executing = false;
         std::atomic<sd_cancel_mode_t> cancellation{SD_CANCEL_RESET};
-        dgl::RunEvents* active_run           = nullptr;
-        sd_generation_progress_cb_t progress = nullptr;
-        void* progress_data                  = nullptr;
-        sd_prompt_image_cb_t prompt_image    = nullptr;
-        void* prompt_image_data              = nullptr;
-        int sample_pass                      = 0;
+        dgl::RunEvents* active_run        = nullptr;
+        sd_prompt_image_cb_t prompt_image = nullptr;
+        void* prompt_image_data           = nullptr;
 
         GenerationContext(const sd_opt_t* source, Operation purpose);
         void check_cancelled() const;
@@ -52,22 +47,26 @@ namespace sd::api {
 
     bool supports_generation(const ModelDefinition& definition, bool video);
 
+    struct GenerationProgram {
+        std::string source;
+        dgl::Values inputs;
+    };
+
     class GenerationRun {
         GenerationContext& context_;
+        dgl::RunEvents events_;
+
+        static dgl::RunCallbacks begin(GenerationContext& context);
 
     public:
         explicit GenerationRun(GenerationContext& context);
         ~GenerationRun();
         GenerationRun(const GenerationRun&)            = delete;
         GenerationRun& operator=(const GenerationRun&) = delete;
+
+        dgl::Value execute_program(const GenerationProgram& program, const dgl::Graph* compiled = nullptr);
     };
 
-    struct GenerationProgram {
-        std::string source;
-        dgl::Values inputs;
-    };
-
-    dgl::Value execute_program(GenerationContext& context, const GenerationProgram& program, const dgl::Graph* compiled = nullptr);
     GenerationProgram image_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed);
     GenerationProgram video_program(GenerationContext& context, const VideoConfig& video, const sd_opt_t* explicit_options, int64_t seed);
     sd_status_t generate_images(GenerationContext& context, const sd_img_gen_opt_t* options, sd_result_t** result);

@@ -19,7 +19,7 @@ namespace sd::dgl::models {
 
     bool IPAdapter::build_runners() {
         ip_adapter = std::make_shared<::IPAdapter::IPAdapterRunner>(runtime_.backend_for(), model_weights->loader().get_tensor_storage_map(), "ip_adapter", model_weights, true);
-        ip_adapter->set_flash_attention_enabled(false);
+        ip_adapter->set_attention_type(SDAttentionType::DEFAULT);
         return runtime_.register_runner_params(runtime_.component, ip_adapter);
     }
 

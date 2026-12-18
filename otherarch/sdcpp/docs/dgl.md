@@ -552,14 +552,23 @@ a separate file. `path` selects the main text encoder weights; use `clip_l_path`
 `clip_g_path` and `t5_path` when those components are in separate files.
 
 Component loaders accept `backend`, `params_backend`,
-`wtype`, `tensor_type_rules`, `split_mode`, `flash_attn_mode`, `conv_direct_mode`
-plus `sage_attn`. Pass one setting per loader parameter.
-Use `"auto"`, `"on"` or `"off"` for `flash_attn_mode` and `conv_direct_mode`.
+`wtype`, `tensor_type_rules`, `split_mode`, `attn_type` and `conv_direct_mode`.
+Pass one setting per loader parameter. `attn_type` accepts `"auto"`, `"flash"`,
+`"sage"`, `"int8"` (alias `"i8"`) or `"off"`; `"sage"` and `"int8"` select CUDA
+quantized attention in DiT and AnimateDiff models, and other loaders treat them as
+`"auto"`. See [SageAttention](guides/sage_attention.md). `conv_direct_mode` accepts
+`"auto"`, `"on"` or `"off"`. The former `flash_attn_mode` (`"auto"`, `"on"`, `"off"`)
+and `sage_attn` parameters remain as aliases; they are used when `attn_type` is
+`"auto"`, and each one that conflicts with a non-auto `attn_type` is an error;
+`flash_attn_mode = "on"` agrees with `"sage"` and `"int8"`. Alongside
+`sage_attn` or a quantized `attn_type`, `flash_attn_mode` selects attention for
+loaders without quantized attention.
 These options apply only to the model returned by that loader. For example:
 
 ```dgl
-unet = load_unet("sdxl.safetensors", flash_attn_mode = "on", conv_direct_mode = "off")
-vae = load_vae("sdxl.safetensors", flash_attn_mode = "off", conv_direct_mode = "on", conv_scale = 0.03125)
+unet = load_unet("sdxl.safetensors", attn_type = "flash", conv_direct_mode = "off")
+vae = load_vae("sdxl.safetensors", attn_type = "off", conv_direct_mode = "on", conv_scale = 0.03125)
+dit = load_dit("krea2.safetensors", attn_type = "int8")
 ```
 
 To place two components separately, set `backend = "cpu"` on the text encoder
@@ -1004,14 +1013,14 @@ observer = preview(decoder = tae)
 latent = sample(start, sigmas, predict = guided, rng = rng, observer = observer)
 ```
 
-`preview()` needs no decoder for latent projection. The context's preview
-callback selects the mode, interval and noisy or denoised previews. A sampling
+`preview()` needs no decoder for latent projection. The context's progress
+options select the mode, interval and noisy or denoised previews. A sampling
 call without an observer uses a shared projection preview observer. Without a
 decoder, preview falls back to projection. An explicit observer is only needed
 to supply a decoder or custom preview settings. An observer can be reused
 across sampling calls; each call has its own observation state. The observer
 retains its decoder, and decoding resources are acquired only for a selected
-preview and released afterwards. Without an enabled preview callback, it
+preview and released afterwards. With previews disabled, it
 performs no preview decoding.
 
 ### Media dimensions
@@ -1826,8 +1835,10 @@ the capacity changes.
 
 ### File access and memory budgets
 
-Install a file access callback with `sd_dgl_ctx_set_file_access_callback` before
-running scripts in a context. The callback receives a UTF-8 path and an access
+Install a file access callback with `sd_dgl_ctx_set_file_access_callback` on an
+idle context. The setter returns `sd_status_t`. A DGL context borrowed from
+`sd_ctx_get_dgl_ctx()` shares its file access policy with generation and model
+probing. The callback receives a UTF-8 path and an access
 type for input reads, model reads or writes. Returning false ends the run with a
 file access error. Keep its user data valid throughout the run. Model reads
 include checkpoints, referenced shards and external tokenizers. Without a
@@ -1898,7 +1909,7 @@ Each run prepares one weight-placement plan for the graph, including models
 already cached in the context. Compilation tracks actual model use separately
 from metadata queries and model captures. For example, `latent_shape` does not
 need VAE weights, while a VAE preview observer keeps the decoder in the sampling
-working set when VAE/TAE preview callbacks are enabled. Unrelated scalar
+working set when the progress options enable VAE/TAE previews. Unrelated scalar
 operations do not change the model-use phases.
 
 If a loader omits `backend`, the run compares available GPU budgets before
@@ -1925,24 +1936,24 @@ allocation checks.
 
 ### Progress, preview and cancellation
 
-Register callbacks on an idle context with `sd_dgl_ctx_set_progress_callback`
-and `sd_dgl_ctx_set_preview_callback`. They run synchronously on the executing
-thread and receive events for that context's current run. A null callback
-clears the registration. The sampling pass counter starts at one on each
-run. Progress can report model loading in tensors, sampling in steps, video
-upscaling in frames, or a stage with no known total.
-Without a progress callback, the DGL execution layer displays sampling and
-weight-loading progress bars. Set `sd_dgl_ctx_set(ctx, "console_progress", "on")`
-on an idle context to display those bars alongside a progress callback.
+Register a callback on an idle context with `sd_dgl_ctx_set_progress_callback`.
+It uses the same event and options as the [generation C API](guides/c_api.md#progress-and-previews).
+It runs synchronously on the executing thread. A null callback clears the
+registration. Progress can report model loading in tensors, sampling in steps,
+tiling in tiles, video upscaling in frames, or a stage with no known total.
+Without a callback, DGL displays its built-in progress bars.
+Set `sd_progress_options_t.console_progress` to display the bars alongside a callback.
 
 The default observer handles previews. Preview mode `proj` uses latent projection. Modes `tae` and `vae`
 use the decoder supplied to `preview(decoder=...)`, falling back to projection. A positive interval
 previews each matching completed logical step. Intermediate model evaluations,
 such as Heun's first evaluation, do not produce duplicate previews or progress
 events. Zero previews the final step of the first sampling pass.
-A negative interval selects the step at its absolute value. The callback
-receives the pass number, total steps and borrowed frame tensors. Use
-`sd_tensor_retain` if a frame must outlive the callback.
+A negative interval selects the step at its absolute value. Each completed
+step emits one sampling event. Its `sd_sampling_progress_t` payload contains
+the pass number and any selected denoised and noisy frame tensors. Passes
+start at one on each run. Use `sd_tensor_retain` if a frame must outlive
+the callback.
 
 `sd_dgl_ctx_cancel` can be called from a callback or another thread. An
 idle context accepts the call without queuing a cancellation. The current

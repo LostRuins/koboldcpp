@@ -71,44 +71,46 @@ namespace sd {
         queued_segment_ = SIZE_MAX;
     }
 
-    bool SegmentWeightPipeline::ensure_segment_capacity(
+    AllocStatus SegmentWeightPipeline::ensure_segment_capacity(
         size_t segment_index,
         const std::vector<DeviceMemoryRequest>& requests,
         std::string* device_memory_error) {
         if (segment_index >= segment_params_.size()) {
-            return false;
+            return AllocStatus::Failed;
         }
         auto manager = residency_manager_.lock();
         if (manager == nullptr) {
-            return segment_params_[segment_index].empty();
+            return segment_params_[segment_index].empty() ? AllocStatus::Success : AllocStatus::Failed;
         }
         std::vector<ggml_tensor*> protected_params = segment_params_[segment_index];
         protected_params.insert(protected_params.end(), queued_params_.begin(), queued_params_.end());
         for (const auto& request : requests) {
-            if (!manager->ensure_compute_backend_capacity(request, segment_params_[segment_index],
-                                                          preferred_eviction_order(), protected_params, device_memory_error)) {
-                return false;
+            const auto status = manager->reserve_compute_backend_capacity(request, segment_params_[segment_index],
+                                                                          preferred_eviction_order(), protected_params, device_memory_error);
+            if (status != AllocStatus::Success) {
+                return status;
             }
         }
-        return true;
+        return AllocStatus::Success;
     }
 
-    bool SegmentWeightPipeline::segment_start(size_t segment_index, const std::function<bool()>& ensure_capacity) {
+    AllocStatus SegmentWeightPipeline::segment_start(size_t segment_index, const std::function<AllocStatus()>& ensure_capacity) {
         GGML_ASSERT(pinned_params_.empty());
         const bool prefetched = queued_segment_ == segment_index;
         activate(segment_index);
-        if (!ensure_capacity()) {
-            return false;
+        const auto capacity = ensure_capacity();
+        if (capacity != AllocStatus::Success) {
+            return capacity;
         }
         auto manager = residency_manager_.lock();
         if (manager == nullptr) {
-            return segment_params_[segment_index].empty();
+            return segment_params_[segment_index].empty() ? AllocStatus::Success : AllocStatus::Failed;
         }
-        if (!manager->prepare_params(segment_params_[segment_index], prefetched ? owner_id_ : 0)) {
-            return false;
+        const auto status = manager->prepare_params_status(segment_params_[segment_index], prefetched ? owner_id_ : 0);
+        if (status == AllocStatus::Success) {
+            pinned_params_ = segment_params_[segment_index];
         }
-        pinned_params_ = segment_params_[segment_index];
-        return true;
+        return status;
     }
 
     void SegmentWeightPipeline::segment_end() {

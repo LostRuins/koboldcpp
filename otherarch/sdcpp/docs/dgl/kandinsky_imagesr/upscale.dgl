@@ -60,7 +60,7 @@ fn upscale_tile(state, index, pixels, geometry, predict, vae, rng, sigmas, windo
 }
 
 fn main() {
-    dit = load_dit(dit_path, flash_attn_mode = "on")
+    dit = load_dit(dit_path, attn_type = "flash")
     vae = load_vae(vae_path, family = "flux")
     factor = if upscale_4x { 4 } else { 2 }
     timestep = if upscale_4x { 0.244 } else { 0.15 }

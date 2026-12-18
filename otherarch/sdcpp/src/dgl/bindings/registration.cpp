@@ -55,6 +55,16 @@ namespace sd::dgl {
         return argument;
     }
 
+    static Argument attn_type_option() {
+        auto argument     = optional("attn_type", Kind::String, "auto");
+        argument.validate = [](const Value& value) {
+            const auto type = trim(value.scalar.get_ref<const std::string&>());
+            if (type != "auto" && type != "flash" && type != "sage" && type != "int8" && type != "i8" && type != "off")
+                throw std::runtime_error("attn_type expects auto, flash, sage, int8 (i8), or off");
+        };
+        return argument;
+    }
+
     static Operation configuration(std::vector<Argument> arguments) {
         OutputSignature output{Kind::Dict};
         for (const auto& argument : arguments)
@@ -416,6 +426,7 @@ namespace sd::dgl {
             args.push_back(backend_option(name));
         for (const char* name : {"model_args", "tensor_type_rules"})
             args.push_back(optional(name, Kind::String, ""));
+        args.push_back(attn_type_option());
         args.push_back(operator_mode("flash_attn_mode"));
         args.push_back(operator_mode("conv_direct_mode"));
         args.push_back(optional("sage_attn", Kind::Boolean, false));
@@ -787,6 +798,10 @@ namespace sd::dgl {
         for (const auto* name : {"controlnet::apply", "ip_adapter::apply", "pulid::apply"})
             registry.at(name).model_use = Operation::ModelUse::Capture;
         registry.at("preview").model_use = Operation::ModelUse::Preview;
+        for (const auto* name : {"audio_vae_decode", "audio_vae_encode", "detections::detect", "encode_audio", "encode_prompt", "encode_vision",
+                                 "ip_adapter::project", "photomaker::apply", "photomaker::encode_images", "photomaker::encode_prompt",
+                                 "relayvsr::decode", "sample", "sefi::sample", "upscale", "upscale_latent", "vae_decode", "vae_encode"})
+            registry.at(name).log_duration = true;
     }
 
 }  // namespace sd::dgl

@@ -461,7 +461,7 @@ namespace SenseNovaU1 {
                                               config.num_heads,
                                               attention_mask,
                                               true,
-                                              ctx->flash_attn_enabled);
+                                              ctx->attn_type);
             return o_proj->forward(ctx, out);
         }
     };

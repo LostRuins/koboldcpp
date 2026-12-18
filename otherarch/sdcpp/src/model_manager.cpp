@@ -753,11 +753,12 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
         }
     }
     for (const auto& entry : prepared) {
-        LOG_VERBOSE("model manager prepared params backend buffers (%6.2f MB, %zu tensors, %zu blocks, %s) on %s",
-                    entry.second.bytes / (1024.f * 1024.f),
-                    entry.second.tensors, entry.second.blocks,
-                    ggml_backend_buft_is_host(entry.first) ? "RAM" : "VRAM",
-                    ggml_backend_buft_name(entry.first));
+        log_printf(sd::compact_segment_logs() ? SD_LOG_DEBUG : SD_LOG_VERBOSE, __FILE__, __LINE__,
+                   "model manager prepared params backend buffers (%6.2f MB, %zu tensors, %zu blocks, %s) on %s",
+                   entry.second.bytes / (1024.f * 1024.f),
+                   entry.second.tensors, entry.second.blocks,
+                   ggml_backend_buft_is_host(entry.first) ? "RAM" : "VRAM",
+                   ggml_backend_buft_name(entry.first));
     }
 
     std::set<std::string_view> shared_groups;
@@ -983,11 +984,11 @@ ggml_backend_t ModelManager::next_residency_backend(const TensorState& state, gg
     return nullptr;
 }
 
-bool ModelManager::ensure_device_capacity(const DeviceMemoryRequest& request,
-                                          const std::vector<ggml_tensor*>& required_params,
-                                          const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-                                          const std::vector<ggml_tensor*>& protected_params,
-                                          std::string* device_memory_error) {
+sd::AllocStatus ModelManager::reserve_device_capacity(const DeviceMemoryRequest& request,
+                                                      const std::vector<ggml_tensor*>& required_params,
+                                                      const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                                                      const std::vector<ggml_tensor*>& protected_params,
+                                                      std::string* device_memory_error) {
     return capacity_provider().reserve(request, required_params, preferred_eviction_order, protected_params, device_memory_error);
 }
 
@@ -1073,8 +1074,9 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
                 // prepare_params() loads released weights of this request again after staging.
                 DeviceMemoryRequest request{compute_backend, 0, bytes};
                 request.reloadable_params = &protected_params;
-                if (!ensure_device_capacity(request, {}, {}, protected_params)) {
-                    capacity_failure = true;
+                const auto status         = reserve_device_capacity(request, {}, {}, protected_params);
+                if (status != sd::AllocStatus::Success) {
+                    capacity_failure = status == sd::AllocStatus::DeviceAllocFailed;
                     return false;
                 }
             }
@@ -1111,10 +1113,12 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
             for (auto& [state, staging_tensor] : staged_tensors) {
                 if (state->param_source() != ParamSource::ModelFile || reusable_lora_weight(*state))
                     continue;
-                if (const auto* source = prefetched_file_tensor(prefetch_owner, *state))
+                if (const auto* source = prefetched_file_tensor(prefetch_owner, *state)) {
                     ggml_backend_tensor_copy(source, staging_tensor);
-                else
+                    sd::record_weight_upload(source, staging_tensor);
+                } else {
                     file_reads.push_back(read_target(*state, staging_tensor));
+                }
             }
             if (!file_reads.empty() && !sd::weights::read_weights(file_reads)) {
                 ggml_backend_buffer_free(compute_buffer);
@@ -1131,9 +1135,11 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
                 uint64_t epoch = UINT64_MAX;
                 if (const auto* cached = reusable_lora_weight(*state)) {
                     ggml_backend_tensor_copy(&cached->tensor, staging_tensor);
+                    sd::record_weight_upload(&cached->tensor, staging_tensor);
                     epoch = cached->lora_epoch;
                 } else if (state->param_source() != ParamSource::ModelFile) {
                     ggml_backend_tensor_copy(managed_tensor, staging_tensor);
+                    sd::record_weight_upload(managed_tensor, staging_tensor);
                     epoch = state->storage_epoch();
                 }
                 std::swap(managed_tensor->buffer, staging_tensor->buffer);
@@ -1182,12 +1188,11 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
         if (!stage_chunk(chunk, chunk_size)) {
             return false;
         }
-        LOG_VERBOSE("model manager staged compute params (%6.2f MB, %zu tensors, %zu blocks) to %s, taking %.2fs",
-                    staged_bytes / (1024.f * 1024.f),
-                    target_states.size(),
-                    staged_blocks,
-                    ggml_backend_name(compute_backend),
-                    (ggml_time_ms() - t0) / 1000.f);
+        log_printf(sd::compact_segment_logs() ? SD_LOG_DEBUG : SD_LOG_VERBOSE, __FILE__, __LINE__,
+                   "model manager staged compute params (%6.2f MB, %zu tensors, %zu blocks) to %s, taking %.2fs",
+                   staged_bytes / (1024.f * 1024.f),
+                   target_states.size(), staged_blocks, ggml_backend_name(compute_backend),
+                   (ggml_time_ms() - t0) / 1000.f);
     }
 
     return true;
@@ -1600,8 +1605,9 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                 for (const auto& [device, limit] : devices) {
                     DeviceMemoryRequest request{device, 0, chunk_size, 0, limit, reused_bytes};
                     request.recoverable = capacity_failure != nullptr;
-                    if (device && !ensure_device_capacity(request, {}, {}, protected_params)) {
-                        if (capacity_failure) {
+                    const auto status   = device ? reserve_device_capacity(request, {}, {}, protected_params) : sd::AllocStatus::Success;
+                    if (status != sd::AllocStatus::Success) {
+                        if (capacity_failure && status == sd::AllocStatus::DeviceAllocFailed) {
                             *capacity_failure = true;
                             LOG_INFO("model manager cannot fit params buffer on %s", ggml_backend_name(device));
                         } else {
@@ -1714,10 +1720,12 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states,
     for (auto* state : states) {
         if (!state)
             continue;
-        if (const auto* source = writable.count(state) ? prefetched_file_tensor(prefetch_owner, *state) : nullptr)
+        if (const auto* source = writable.count(state) ? prefetched_file_tensor(prefetch_owner, *state) : nullptr) {
             ggml_backend_tensor_copy(source, state->tensor);
-        else
+            sd::record_weight_upload(source, state->tensor);
+        } else {
             targets.push_back(read_target(*state, state->tensor));
+        }
     }
     if (!sd::weights::read_weights(targets))
         return false;
@@ -2244,7 +2252,7 @@ bool ModelManager::fits_compute_backend_capacity(
                : check_capacity(request, states, check).fits();
 }
 
-bool ModelManager::ensure_compute_backend_capacity(
+sd::AllocStatus ModelManager::reserve_compute_backend_capacity(
     const DeviceMemoryRequest& request,
     const std::vector<ggml_tensor*>& required_params,
     const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
@@ -2253,7 +2261,7 @@ bool ModelManager::ensure_compute_backend_capacity(
     {
         std::vector<TensorState*> states;
         if (!resolve_required_tensor_states(required_params, states, request.compute_backend))
-            return false;
+            return sd::AllocStatus::Failed;
         if (request.compute_backend && !sd_backend_is_cpu(request.compute_backend))
             place_first_loads(request, states);
         const auto devices = split_devices_for(states);
@@ -2268,12 +2276,14 @@ bool ModelManager::ensure_compute_backend_capacity(
                 DeviceMemoryRequest peer{backend, request.owner_id,
                                          pending > SIZE_MAX - missing ? SIZE_MAX : pending + missing,
                                          request.runtime_resident_bytes, limit};
-                peer.quiet       = request.quiet;
-                peer.recoverable = request.recoverable;
-                if (!ensure_device_capacity(peer, {}, preferred_eviction_order, protected_weights, device_memory_error))
-                    return false;
+                peer.quiet        = request.quiet;
+                peer.recoverable  = request.recoverable;
+                const auto status = reserve_device_capacity(peer, {}, preferred_eviction_order, protected_weights, device_memory_error);
+                if (status != sd::AllocStatus::Success) {
+                    return status;
+                }
             }
         }
     }
-    return ensure_device_capacity(request, required_params, preferred_eviction_order, protected_params, device_memory_error);
+    return reserve_device_capacity(request, required_params, preferred_eviction_order, protected_params, device_memory_error);
 }

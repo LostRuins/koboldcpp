@@ -227,7 +227,7 @@ spatial tiling. Spatial retries use half-size tiles along each latent dimension.
 
 `--conv-direct` defaults to `auto` and accepts module assignments for
 `diffusion`, `vae` (including preview VAE), and `controlnet`, using the same
-aliases and precedence rules as `--flash-attn`:
+aliases and precedence rules as `--attn-type`:
 
 ```shell
 sd-cli -m model.safetensors -p "a cat" --conv-direct auto,vae=off
@@ -271,48 +271,88 @@ Library callers can set the `conv_direct_mode` context-option key with
 `sd_opt_set_string()` to the same string; unset or empty selects `auto` while honoring legacy true
 flags. The context copies the string.
 
-## Flash attention (`--flash-attn on|off|auto`)
+## Attention type (`--attn-type`)
 
-`--flash-attn` defaults to `auto`. Selection happens while creating the model
-context, before inference, and is cached once per compute backend in that context.
-Parameter-storage backends are not benchmarked.
+`--attn-type` selects the attention implementation for each module and defaults
+to `auto`:
 
-The option also accepts module assignments, using the same module aliases as
+| Value | Meaning |
+| --- | --- |
+| `auto` | Flash attention when the backend supports it (see probing below), otherwise ordinary attention. Never selects quantized attention. |
+| `flash` | Request flash attention. Unsupported attention operations still fall back to ordinary attention. |
+| `sage` | CUDA [SageAttention](sage_attention.md) in the diffusion model. |
+| `int8` (alias `i8`) | CUDA [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
+| `off` | Ordinary attention, including for layers that `sage` or `int8` cannot handle. |
+
+The option accepts module assignments with the same module aliases as
 `--backend`:
 
 ```shell
-sd-cli -m model.safetensors -p "a cat" --flash-attn auto,te=off,vae=on
-sd-cli -m model.safetensors -p "a cat" --flash-attn off,diffusion=auto
+sd-cli -m model.safetensors -p "a cat" --attn-type auto,te=off,vae=flash
+sd-cli -m model.safetensors -p "a cat" --attn-type int8
+sd-cli -m model.safetensors -p "a cat" --attn-type auto,diffusion=sage,te=off
 ```
-
 
 Supported modules are `diffusion`, `te`, `clip_vision`, `vae`, `controlnet`, and
 `audio_encoder`. Modules without an assignment use the default (`auto` if no
-default is supplied). A bare mode or `all=`, `default=`, or `*=` sets the default;
-module-specific settings take precedence regardless of their position. Within
-one assignment string, the last setting for the same module or default wins.
-Repeating `--flash-attn` replaces the entire previous string.
+default is supplied). A bare value or `all=`, `default=`, or `*=` sets the default;
+module-specific settings take precedence regardless of their position, and the
+last setting for the same module or default wins. `sage` and `int8` are
+implemented only for the diffusion model, including the high-noise model: as a
+default they apply to the diffusion model and other modules use `auto`, and an
+explicit assignment to another module is rejected. Layers that `sage` or `int8`
+cannot handle use flash attention; both kernels need CUDA devices on which `auto`
+selects flash attention anyway. The local window attention of the RelayVSR
+diffusion model keeps its dedicated CUDA window kernel under `sage` and `int8`,
+because it is faster than quantized attention over gathered, masked tiles. Context creation does not load models, so it
+succeeds even if the selected quantized attention is unavailable on the device
+or build; loading the diffusion model, normally in the first generation call,
+then fails.
 
-Only modules set to `auto` need backend probing. An explicit `on` or `off` for
-one module does not change another module's decision, even when they share a
-backend. Modules without configurable attention are rejected instead of silently
-ignoring their settings.
+Repeated `--attn-type` options and the aliases below are merged in command-line
+order: each one is appended to the previous assignments, so later defaults and
+later module assignments override earlier ones, while a module assignment is not
+reset by a later bare default.
 
-- `on` requests flash attention for all models. Unsupported attention operations
-  still fall back to ordinary attention.
-- `off` disables flash attention, including the flash-attention fallback from
-  SageAttention. SageAttention itself remains controlled by `--sage-attn`.
-- `auto` enables CPU and supported CUDA MMA configurations without timing a
-  benchmark. CUDA uses both the device's capability and the compiled GGML
-  architectures. HIP also skips timing on known CDNA MFMA architectures
-  (`gfx908`, `gfx90a`, `gfx940`/`gfx941`/`gfx942`, `gfx950`) and RDNA 3/3.5/4
-  WMMA architectures (`gfx11xx`/`gfx12xx`). The CDNA shortcut requires
-  `GGML_HIP_MMQ_MFMA` to be enabled at build time. All shortcuts still check
-  support for the FA probe graph. Vulkan devices whose description identifies
-  NVIDIA RTX hardware (GeForce RTX, TITAN RTX, Quadro RTX and professional RTX)
-  also skip timing. This is a device-name heuristic and needs no CUDA runtime.
-  Unsupported graphs are disabled; other configurations, including older or
-  unknown HIP architectures and other Vulkan devices, are benchmarked.
+| Alias | Equivalent |
+| --- | --- |
+| `--flash-attn X` | `--attn-type X` with `on` mapped to `flash`, including module assignments (`--flash-attn auto,te=off,vae=on` becomes `auto,te=off,vae=flash`) |
+| `--sage-attn` | `--attn-type diffusion=sage` |
+| `--fa` (deprecated, warns) | `--attn-type flash` |
+| `--diffusion-fa` (deprecated, warns) | `--attn-type off,diffusion=flash` |
+
+Two behaviors differ from the former independent flags. Repeating
+`--flash-attn` used to replace the whole previous string and now merges with it.
+`--sage-attn` and `--flash-attn` used to be independent; now the later option
+wins for the diffusion model when both set it. For example,
+`--sage-attn --flash-attn off` keeps SageAttention for the diffusion model
+(the bare `off` does not reset the `diffusion=sage` assignment) and uses flash
+attention for unsupported layers, while
+`--sage-attn --flash-attn off,diffusion=off` disables both.
+
+Selection happens when a module is loaded, before its first inference, and is
+cached once per compute backend in that context. Parameter-storage backends are
+not benchmarked. Only modules that resolve to `auto`, `sage`, or `int8` need
+backend probing. An explicit `flash` or `off` for one module does not change
+another module's decision, even when they share a backend. Modules without
+configurable attention are rejected instead of silently ignoring their settings.
+
+`auto` enables CPU and supported CUDA MMA configurations without timing a
+benchmark. CUDA uses both the device's capability and the compiled GGML
+architectures. HIP also skips timing on known CDNA MFMA architectures
+(`gfx908`, `gfx90a`, `gfx940`/`gfx941`/`gfx942`, `gfx950`) and RDNA 3/3.5/4
+WMMA architectures (`gfx11xx`/`gfx12xx`). The CDNA shortcut requires
+`GGML_HIP_MMQ_MFMA` to be enabled at build time. All shortcuts still check
+support for the FA probe graph. Vulkan devices whose description identifies
+NVIDIA RTX hardware (GeForce RTX, TITAN RTX, Quadro RTX and professional RTX)
+also skip timing. This is a device-name heuristic and needs no CUDA runtime.
+Metal devices skip timing as well: only Apple GPUs support the FA probe graph
+there, and on them the two timed graphs are too small to separate the paths
+reliably, while at image sizes flash attention is faster and uses less memory.
+Like the other shortcuts, this skips the benchmark's output check too; the
+checks described below apply only to benchmarked configurations.
+Unsupported graphs are disabled; other configurations, including older or
+unknown HIP architectures and other Vulkan devices, are benchmarked.
 
 The probe compares ordinary and flash attention through the same attention
 builder used by models, including layout conversion and F16 conversion. It uses
@@ -326,26 +366,17 @@ starting new measurement pairs after one second of measured computation;
 backend initialization, warmup and an in-flight pair can take longer.
 
 Different modules can select different results. A multi-device model enables
-flash attention only if all of its compute devices select `on`, preserving the
+flash attention only if all of its compute devices select it, preserving the
 model's existing single boolean setting. This conservative rule also covers
 row-split configurations, which can fall back to layer split during initialization.
 
-`--fa` and `--diffusion-fa` are deprecated and emit a warning when used.
-Use `--flash-attn on` and `--flash-attn off,diffusion=on`, respectively.
-Both aliases write the same mode string as `--flash-attn`; the last occurrence
-of any of these options wins. Library callers
-can set the `flash_attn_mode` context-option key with `sd_opt_set_string()`
-to the same string, including
-`"on"`, `"off"`, `"auto"`, or `"auto,te=off,vae=on"`.
-An unset or empty string uses automatic selection unless a
-legacy `flash_attn` or `diffusion_flash_attn` boolean is set. The context copies
-the string; no new enum is required.
-
-```shell
-sd-cli -m model.safetensors -p "a cat" --flash-attn auto
-sd-cli -m model.safetensors -p "a cat" --flash-attn off
-```
-
+Library callers set the `attn_type` context-option key with `sd_opt_set_string()`
+to the same string, for example `"int8"` or `"auto,diffusion=sage,te=off"`; the
+context copies the string. The former keys remain supported when `attn_type` is
+unset or empty: `flash_attn_mode` (`on|off|auto` with module assignments),
+the legacy `flash_attn` and `diffusion_flash_attn` booleans, and `sage_attn`
+(diffusion SageAttention). When `attn_type` is set, those keys are ignored and
+context creation logs a warning.
 
 ## Modules
 

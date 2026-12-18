@@ -134,23 +134,6 @@ std::vector<sd::Image> sd::api::video_frames(const sd_tensor_t& tensor) {
     return result;
 }
 
-void sd::api::preview_images(const std::function<void(int, int, const sd_tensor_t* const*, bool, void*)>& callback, int step, int count, const sd::Image* images, bool noisy, void* data) {
-    std::vector<TensorRef> tensors;
-    std::vector<const sd_tensor_t*> views;
-    tensors.reserve(count);
-    views.reserve(count);
-    for (int i = 0; i < count; ++i) {
-        const auto& image     = images[i];
-        const int64_t shape[] = {image.channel, image.width, image.height};
-        auto* tensor          = sd_tensor_create(SD_TENSOR_U8, 3, shape, image.data, size_t(image.channel) * image.width * image.height);
-        if (!tensor)
-            throw std::bad_alloc();
-        tensors.push_back(TensorRef::adopt(tensor));
-        views.push_back(tensors.back().get());
-    }
-    callback(step, count, views.data(), noisy, data);
-}
-
 sd_tensor_t* sd_tensor_create(sd_tensor_type_t type, size_t rank, const int64_t* shape, const void* data, size_t data_size) {
     sd_tensor_t* result = nullptr;
     sd::api::call([&] {

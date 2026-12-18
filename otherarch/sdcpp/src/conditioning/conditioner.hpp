@@ -1,7 +1,6 @@
 #ifndef __SD_CONDITIONING_CONDITIONER_HPP__
 #define __SD_CONDITIONING_CONDITIONER_HPP__
 
-#include <cinttypes>
 #include <cmath>
 #include <functional>
 #include <iomanip>
@@ -325,7 +324,6 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                              int height,
                                              bool zero_out_masked                  = false,
                                              const sd::TextualInversion* inversion = nullptr) {
-        int64_t t0 = ggml_time_ms();
         sd::Tensor<float> hidden_states;  // [n_token, hidden_size] or [n_token, hidden_size + hidden_size2]
         sd::Tensor<float> pooled;
 
@@ -399,9 +397,6 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                         }
                     }
                 }
-                int64_t t1 = ggml_time_ms();
-                LOG_VERBOSE("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
-
                 chunk_hidden_states = sd::apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
 
                 if (zero_out_masked) {
@@ -783,7 +778,6 @@ struct SD3CLIPEmbedder : public Conditioner {
         auto& t5_weights     = token_and_weights[2].second;
 
         size_t chunk_len = 77;
-        int64_t t0       = ggml_time_ms();
         sd::Tensor<float> hidden_states;
         sd::Tensor<float> pooled;
 
@@ -943,8 +937,6 @@ struct SD3CLIPEmbedder : public Conditioner {
                 pooled = sd::ops::concat(pooled_l, pooled_g, 0);  // [768 + 1280]
             }
 
-            int64_t t1 = ggml_time_ms();
-            LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
             if (zero_out_masked) {
                 chunk_hidden_states.fill_(0.0f);
             }
@@ -1180,7 +1172,6 @@ struct FluxCLIPEmbedder : public Conditioner {
         auto& t5_tokens      = token_and_weights[1].first;
         auto& t5_weights     = token_and_weights[1].second;
 
-        int64_t t0 = ggml_time_ms();
         sd::Tensor<float> hidden_states;  // [N, n_token, 4096]
         sd::Tensor<float> pooled;         // [768,]
 
@@ -1243,8 +1234,6 @@ struct FluxCLIPEmbedder : public Conditioner {
                 chunk_hidden_states = sd::Tensor<float>::zeros({4096, static_cast<int64_t>(chunk_len)});
             }
 
-            int64_t t1 = ggml_time_ms();
-            LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
             if (!hidden_states.empty()) {
                 hidden_states = sd::ops::concat(hidden_states, chunk_hidden_states, 1);
             } else {
@@ -1453,7 +1442,6 @@ struct T5CLIPEmbedder : public Conditioner {
         auto& t5_weights       = std::get<1>(token_and_weights);
         auto& t5_attn_mask_vec = std::get<2>(token_and_weights);
 
-        int64_t t0                     = ggml_time_ms();
         sd::Tensor<float> t5_attn_mask = sd::Tensor<float>::from_vector(t5_attn_mask_vec);
         sd::Tensor<float> hidden_states;
 
@@ -1487,9 +1475,6 @@ struct T5CLIPEmbedder : public Conditioner {
                                              .reshape_({1, static_cast<int64_t>(chunk_mask.size())});
                 chunk_hidden_states.masked_fill_(chunk_mask_tensor < 0.0f, 0.0f);
             }
-
-            int64_t t1 = ggml_time_ms();
-            LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
 
             if (!hidden_states.empty()) {
                 hidden_states = sd::ops::concat(hidden_states, chunk_hidden_states, 1);
@@ -1793,8 +1778,6 @@ struct AnimaConditioner : public Conditioner {
 
     SDCondition get_learned_condition(int n_threads,
                                       const ConditionerParams& conditioner_params) override {
-        int64_t t0 = ggml_time_ms();
-
         auto tokenized     = tokenize(conditioner_params.text, conditioner_params.raw, conditioner_params.system_prompt);
         auto& qwen_tokens  = std::get<0>(tokenized);
         auto& qwen_weights = std::get<1>(tokenized);
@@ -1818,9 +1801,6 @@ struct AnimaConditioner : public Conditioner {
         hidden_states         = sd::apply_token_weights(std::move(hidden_states), qwen_weights);
         auto t5_ids_tensor    = sd::Tensor<int32_t>::from_vector(t5_tokens);
         auto t5_weight_tensor = sd::Tensor<float>::from_vector(t5_weights);
-
-        int64_t t1 = ggml_time_ms();
-        LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
 
         SDCondition result;
         result.c_crossattn  = std::move(hidden_states);
@@ -2417,8 +2397,6 @@ struct LTXAVEmbedder : public Conditioner {
 
     SDCondition get_learned_condition(int n_threads,
                                       const ConditionerParams& conditioner_params) override {
-        int64_t t0 = ggml_time_ms();
-
         std::string prompt = conditioner_params.raw ? std::string{} : sd::prompt_templates::with_system("", conditioner_params.system_prompt, sd::prompt_templates::RoleFormat::Gemma);
         std::pair<int, int> prompt_attn_range;
         prompt_attn_range.first = static_cast<int>(prompt.size());
@@ -2435,9 +2413,6 @@ struct LTXAVEmbedder : public Conditioner {
         auto prepared = connectors->compute(n_threads, hidden_states);
         if (prepared.first.empty() || prepared.second.empty())
             return {};
-
-        int64_t t1 = ggml_time_ms();
-        LOG_VERBOSE("computing LTXAV condition graph completed, taking %" PRId64 " ms", t1 - t0);
 
         SDCondition result;
         result.c_crossattn = std::move(prepared.first);

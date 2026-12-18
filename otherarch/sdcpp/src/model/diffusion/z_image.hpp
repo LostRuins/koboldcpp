@@ -710,10 +710,10 @@ namespace ZImage {
         ggml_backend_t compute_backend() const { return runtime_backend; }
         size_t extra_graph_size() const { return weight_adapter ? weight_adapter->get_extra_graph_size() : 0; }
         void configure_branch(GGMLRunnerContext& ctx) const {
-            ctx.weight_adapter     = weight_adapter;
-            ctx.flash_attn_enabled = flash_attn_enabled;
-            ctx.linear_scale       = linear_scale;
-            ctx.attn_scale         = attn_scale;
+            ctx.weight_adapter = weight_adapter;
+            ctx.attn_type      = attn_type;
+            ctx.linear_scale   = linear_scale;
+            ctx.attn_scale     = attn_scale;
         }
     };
 

@@ -34,6 +34,7 @@ namespace sd::dgl {
         std::mutex mutex;
         RunEvents* active_run = nullptr;
         bool generating       = false;
+        bool probing_model    = false;
         RunCallbacks callbacks;
         FileAccessPolicy file_access;
         std::shared_ptr<SDBackendPool> backends = std::make_shared<SDBackendPool>();

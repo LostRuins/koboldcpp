@@ -507,20 +507,32 @@ weight scales; unsupported custom nodes fall back to CPU.
 ## SageAttention
 
 The `ggml_ext_sage_attn` entry point is declared and implemented in sd.cpp's
-graph construction helpers. It constructs `sd.sage_attn.v1` with explicit Q/K/V inputs
-and scale/mode attributes. ggml has no Sage-specific opcode, allocation rule, or
+graph construction helpers. It constructs `sd.sage_attn.v3` with explicit Q/K/V
+inputs, scale/mode/V-scale attributes, and, in INT8 mode only, an optional
+additive F16 mask. ggml has no Sage-specific opcode, allocation rule, or
 backend dispatch branch.
 
-`src/core/cuda/sage_attention.cu` and its `sageattention/` device headers own the
-CUDA implementation. Quantization and temporary attention output use scheduler
+Q/K/V are F32 or F16 `[head_dim, tokens, heads, batch]` views with contiguous
+rows and arbitrary higher strides, so the model's token-major projections are
+passed without permute, cast, or copy. Head-dimension padding, the V scale, and
+the output crop happen inside the kernels; the output is F32
+`[head_dim, heads, tokens, batch]`. A mask comes with a block classification
+from `sd.sage_mask_class.v1`, which marks each 64-key block of each row group
+as skipped, unmasked, or partially masked. The F16 mask and its classification
+are cached per graph, so layers that share a mask classify it once.
+
+`src/core/cuda/sage_attention.cu` adapts the ggml node to the ggml-independent
+launchers in `src/core/cuda/sage_kernels.cuh`; the `sageattention/` device headers
+hold the attention kernels, including the INT8 P·V kernel in `attn_int8.cuh`. Quantization and temporary attention output use scheduler
 workspace, rather than an oversized output tensor. The implementation obtains
 the backend stream through the public GPU service and converts the final FP16
 output with a local CUDA kernel. It retains the SM80 compatibility path and the
-SageAttention2/2++ toolkit and architecture requirements. Capability checks use
+SageAttention2/2++ toolkit and architecture requirements; the INT8 mode needs
+SM75. Capability checks use
 the application's compiled CUDA target as well as the physical device.
 
 CPU, HIP, MUSA, and Vulkan do not implement this NVIDIA-specific kernel. Existing
-model-level capability checks retain flash/default attention for unsupported
+model-level capability checks use flash attention for unsupported
 layers; a custom Sage node itself does not silently change algorithms.
 
 ## Sol-Attn
