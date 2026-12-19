@@ -466,11 +466,9 @@ static std::vector<int> GetEogIDs(FileFormat file_format, int32_t n_vocab)
     if(file_format == FileFormat::GGUF_GENERIC)
     {
         const llama_vocab * tmpvocab = llama_model_get_vocab(llama_get_model(llama_ctx_v4));
-        int eot = llama_vocab_eot(tmpvocab);
+        // llama.cpp excludes non-terminal EOTs such as GPT-OSS <|end|> from this set.
         std::set<int> eogs = tmpvocab->get_eogs();
-        if (eot >= 0) {
-            eogs.insert(eot);
-        }
+        // Keep explicit EOS overrides applied after vocabulary loading (e.g. RWKV).
         if (eos >= 0) {
             eogs.insert(eos);
         }
