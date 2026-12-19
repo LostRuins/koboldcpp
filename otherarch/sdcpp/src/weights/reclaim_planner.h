@@ -25,11 +25,13 @@ namespace sd::weights {
         // Bytes of the request's own weights that load again after the action.
         size_t reload_bytes = 0;
         // Only device originals whose merged copies are separate.
-        bool merge_source = false;
-        size_t next_use   = 0;
-        uint64_t last_use = 0;
-        size_t position   = SIZE_MAX;
-        bool shared       = false;
+        bool merge_source     = false;
+        size_t next_use       = 0;
+        uint64_t last_use     = 0;
+        size_t position       = SIZE_MAX;
+        bool shared           = false;
+        bool has_backing      = false;
+        bool matches_prefetch = false;
         std::vector<WeightId> weights;
 
         size_t net_bytes() const { return bytes - (reload_bytes < bytes ? reload_bytes : bytes); }
@@ -58,6 +60,9 @@ namespace sd::weights {
         const PriorityLimit* priority_limit                  = nullptr;
         // Position of a weight in the caller's preferred eviction order.
         std::unordered_map<WeightId, size_t> positions;
+        // Only a compute buffer of the same type and size can pass directly to an upload.
+        const void* prefetch_type = nullptr;
+        size_t prefetch_bytes     = 0;
         // Restricts the actions, e.g. to copies that end with a session.
         std::function<bool(const Allocation&)> filter;
     };

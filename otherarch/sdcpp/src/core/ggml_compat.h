@@ -33,4 +33,13 @@ bool ggml_graph_cpy_use_counts(const struct ggml_cgraph* src, struct ggml_cgraph
 #error "Patched ggml requires ggml-graph.h; select SD_USE_UPSTREAM_GGML for upstream compatibility"
 #endif
 
+#ifdef SD_USE_UPSTREAM_GGML
+inline bool ggml_backend_supports_ordered_submissions(ggml_backend_t) {
+    return false;
+}
+inline bool ggml_backend_supports_device_event_wait(ggml_backend_t) {
+    return false;
+}
+#endif
+
 #endif

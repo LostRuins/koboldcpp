@@ -1,6 +1,7 @@
 #include "core/execution_engine.h"
 
 #include <algorithm>
+#include <deque>
 #include <exception>
 #include <unordered_set>
 
@@ -48,7 +49,7 @@ namespace sd {
         ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr);
         std::vector<DeviceMemoryRequest> memory_requests(const std::vector<BackendBufferSize>& sizes, size_t pending_cache_bytes) const;
         bool fits(const std::vector<DeviceMemoryRequest>& requests, const std::vector<ggml_tensor*>& params, DeviceMemoryCheck check) const;
-        bool execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights);
+        bool execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights, bool defer_sync);
         bool execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
         bool is_multi_device() const { return !session_.extra_backends_.empty(); }
         void record_failure(AllocStatus status) {
@@ -463,7 +464,7 @@ namespace sd {
         return true;
     }
 
-    bool GraphExecution::execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights) {
+    bool GraphExecution::execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights, bool defer_sync) {
         if (sd_backend_is_cpu(session_.backend_)) {
             sd_backend_cpu_set_n_threads(session_.backend_, n_threads);
         }
@@ -503,6 +504,8 @@ namespace sd {
             weights.submit_queued(sd::weights::UploadPhase::AfterCompute);
             if (model_prefetch && !sd_backend_is_cpu(session_.backend_))
                 manager_->residency().prefetch_next_model();
+            if (defer_sync)
+                return true;
         }
         session_.workspace_.synchronize();
         if (status != GGML_STATUS_SUCCESS) {
@@ -624,6 +627,94 @@ namespace sd {
                 peak       = std::max(peak, session_.workspace_.bytes(backend));
             }
         };
+        const bool ordered = segmented && ggml_backend_supports_ordered_submissions(session_.backend_);
+        auto release_cuts  = [&](CachedTensors unused) {
+            if (!unused.empty() && manager && ordered) {
+                // The old pool limit counts these buffers as live. Refresh it before
+                // returning them, including the last segment's inputs at a step boundary.
+                manager->residency().trim_buffer_pool(memory_requests({{session_.backend_, 0}}, 0).front(), {});
+            }
+        };
+        const bool overlap = ordered && task_.debug_tensors.empty() && session_.cache_.outputs().empty();
+        CachedTensors unused_cut_outputs;
+        using GraphContext = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
+        struct SegmentCleanup {
+            GraphExecution& runner;
+            SegmentWeightPipeline& weights;
+            SegmentProgressScope& progress;
+            GraphContext context{nullptr, ggml_free};
+#ifndef SD_USE_UPSTREAM_GGML
+            struct Pending {
+                std::shared_ptr<ggml_backend_submission> submission;
+                std::vector<ggml_tensor*> leases;
+                GraphContext context{nullptr, ggml_free};
+                size_t completed = 0;
+            };
+            std::deque<Pending> pending;
+
+            bool defer(size_t completed) {
+                pending.emplace_back();
+                auto& item      = pending.back();
+                auto& workspace = runner.session_.workspace_;
+                auto* ticket    = workspace.defer_segment();
+                if (!ticket) {
+                    pending.pop_back();
+                    return false;
+                }
+                item.submission.reset(ticket, ggml_backend_submission_free);
+                const std::shared_ptr<ggml_backend_event> event(item.submission, ggml_backend_submission_event(ticket));
+                item.leases = weights.take_leases();
+                if (runner.manager_ && runner.manager_->residency().release_after(item.leases, runner.session_.backend_, event))
+                    item.leases.clear();
+                item.context   = std::move(context);
+                item.completed = completed;
+                // The next LoRA merge may need to reclaim this segment's
+                // entire allocation before it can even build its own graph.
+                if (!item.leases.empty())
+                    collect(true);
+                return true;
+            }
+
+            void retire() {
+                auto& item = pending.front();
+                // A queued upload can still own an alias to the submission event.
+                if (item.submission.use_count() > 1 && !ggml_backend_submission_ready(item.submission.get()))
+                    ggml_backend_event_synchronize(ggml_backend_submission_event(item.submission.get()));
+                item.submission.reset();
+                if (runner.manager_)
+                    runner.manager_->residency().release(item.leases);
+                const auto completed = item.completed;
+                pending.pop_front();
+                progress.computed(completed);
+            }
+
+            void collect(bool drain = false) {
+                while (!pending.empty() && (drain || ggml_backend_submission_ready(pending.front().submission.get())))
+                    retire();
+            }
+#else
+            bool defer(size_t) { return false; }
+            void collect(bool = false) {}
+#endif
+
+            bool finish() {
+                const bool ok = runner.session_.workspace_.segment_end();
+                collect(true);
+                weights.segment_end();
+                context.reset();
+                runner.sync_runtime_residency();
+                return ok;
+            }
+
+            ~SegmentCleanup() {
+                collect(true);
+                if (runner.session_.workspace_.active() && !finish()) {
+                    runner.last_compute_status_ = GGML_STATUS_FAILED;
+                    runner.failure_             = AllocStatus::Failed;
+                }
+            }
+        } active{*this, weights, segment_progress};
+
         for (size_t index = 0; index < plan.segments.size(); ++index) {
             const auto& segment = plan.segments[index];
             const bool last     = index + 1 == plan.segments.size();
@@ -639,7 +730,7 @@ namespace sd {
                 }
                 return false;
             };
-            auto unused_cut_outputs = session_.cut_cache_.prune(segment.live_cut_names);
+            unused_cut_outputs = session_.cut_cache_.prune(segment.live_cut_names);
             bindings.reset(segment);
             if (!bindings.bind_cached_inputs(segment, task_.description.c_str())) {
                 return fail_segment("input binding");
@@ -648,22 +739,7 @@ namespace sd {
             auto segment_graph            = segmented
                                                 ? ggml_graph_cut::build_segment_graph(graph, segment, &segment_context)
                                                 : graph;
-            struct SegmentCleanup {
-                GraphExecution& runner;
-                SegmentWeightPipeline& weights;
-                SegmentGraphBindings& bindings;
-                ggml_context* context;
-                ~SegmentCleanup() {
-                    if (!runner.session_.workspace_.segment_end()) {
-                        runner.last_compute_status_ = GGML_STATUS_FAILED;
-                        runner.failure_             = AllocStatus::Failed;
-                    }
-                    bindings.restore();
-                    weights.segment_end();
-                    ggml_free(context);
-                    runner.sync_runtime_residency();
-                }
-            } segment_cleanup{*this, weights, bindings, segment_context};
+            GraphContext context(segment_context, ggml_free);
 
             std::unordered_set<const ggml_tensor*> cache_outputs;
             if (segmented) {
@@ -677,8 +753,29 @@ namespace sd {
             }
             // Transfer storage from consumed cuts before releasing it to the bounded pool.
             session_.cut_cache_.bind_outputs(cache_outputs, &unused_cut_outputs);
-            unused_cut_outputs.clear();
+            if (!session_.workspace_.active())
+                release_cuts(std::move(unused_cut_outputs));
             auto measurement = segmented ? measure(segment_graph, &cache_outputs) : full_measurement;
+            if (session_.workspace_.active()) {
+                // A host write to the arena, or returning a cut to the general
+                // buffer pool, cannot be ordered by the compute stream alone.
+                bool host_input = false;
+                for (int i = 0; !host_input && i < ggml_graph_cut::leaf_count(segment_graph); ++i)
+                    host_input = task_.inputs.count(ggml_graph_cut::leaf_tensor(segment_graph, i)) != 0;
+                for (int i = 0; !host_input && i < ggml_graph_n_nodes(segment_graph); ++i)
+                    host_input = task_.inputs.count(ggml_graph_node(segment_graph, i)) != 0;
+                if (!host_input && unused_cut_outputs.empty() && active.defer(index)) {
+                    active.collect();
+                } else {
+                    if (!active.finish()) {
+                        last_compute_status_ = GGML_STATUS_FAILED;
+                        return fail_segment("previous segment synchronization");
+                    }
+                    segment_progress.computed(index);
+                    release_cuts(std::move(unused_cut_outputs));
+                }
+            }
+            active.context = std::move(context);
             if (!session_.workspace_.prepare(measurement)) {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                 return fail_segment("workspace preparation");
@@ -725,6 +822,13 @@ namespace sd {
                 if (weights.ensure_segment_capacity(index, quiet_requests, nullptr) == AllocStatus::Success) {
                     return AllocStatus::Success;
                 }
+#ifndef SD_USE_UPSTREAM_GGML
+                while (!active.pending.empty()) {
+                    active.retire();
+                    if (weights.ensure_segment_capacity(index, quiet_requests, nullptr) == AllocStatus::Success)
+                        return AllocStatus::Success;
+                }
+#endif
                 if (session_.workspace_.release_excess(measurement)) {
                     sync_runtime_residency();
                     requests = memory_requests(measurement.buffers, new_cache_bytes);
@@ -798,11 +902,21 @@ namespace sd {
                 return fail_segment("allocated capacity check");
             }
             copy_data_to_backend_tensor(segment_graph);
-            if (segmented && session_.prefetch_enabled_) {
-                auto requests = memory_requests(measurement.buffers, new_cache_bytes);
-                if (!requests.empty())
-                    weights.enqueue_ahead(index, requests.front());
-            }
+            auto scheduler        = session_.workspace_.scheduler();
+            const bool defer_sync = overlap && !last && !sd_get_backend_eval_callback() && new_cache_bytes == 0 &&
+                                    !cache_outputs.empty() && cache_outputs.size() == segment.output_node_indices.size() &&
+                                    ggml_backend_sched_get_n_splits(scheduler) == 1 &&
+                                    ggml_backend_sched_get_tensor_backend(scheduler, ggml_graph_node(graph, segment.output_node_indices.front())) == session_.backend_;
+            // A resident successor leaves only file read-ahead to plan. Keep the
+            // early upload slot for successors that still need device transfers.
+            const bool prefetch       = segmented && session_.prefetch_enabled_ && !last;
+            const bool defer_prefetch = prefetch && defer_sync && !weights.params(index + 1).empty() &&
+                                        manager && manager->residency().weights_ready(weights.params(index + 1));
+            auto enqueue              = [&]() {
+                weights.enqueue_ahead(index, memory_requests(measurement.buffers, new_cache_bytes).front());
+            };
+            if (prefetch && !defer_prefetch)
+                enqueue();
             if (scratch) {
                 // The scheduler now accounts for the scratch. Return it through the
                 // exact-size pool immediately before the extension requests it.
@@ -812,9 +926,13 @@ namespace sd {
             }
             LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
                       index + 1, plan.segments.size(), segment.group_name.c_str());
-            if (!execute_segment(segment_graph, n_threads, weights)) {
+            if (!execute_segment(segment_graph, n_threads, weights, defer_sync)) {
                 return fail_segment("execution");
             }
+            if (defer_prefetch)
+                enqueue();
+            if (defer_sync)
+                continue;
             auto cache_status = session_.cache_.capture(segment_graph);
             if (cache_status == AllocStatus::Success) {
                 cache_status = session_.cut_cache_.capture(graph, segment, task_.description.c_str());
@@ -835,14 +953,15 @@ namespace sd {
                     }
                 }
             }
-            if (!session_.workspace_.segment_end()) {
+            bindings.restore();
+            if (!active.finish()) {
                 last_compute_status_ = GGML_STATUS_FAILED;
                 return fail_segment("workspace synchronization");
             }
             segment_progress.computed(index + 1);
             // Final outputs and callbacks can still refer to cuts until this point.
             if (last) {
-                session_.cut_cache_.prune(segment.future_cut_names);
+                release_cuts(session_.cut_cache_.prune(segment.future_cut_names));
             }
         }
         if (segments_changed || peak_compute_bytes != session_.logged_compute_bytes_) {

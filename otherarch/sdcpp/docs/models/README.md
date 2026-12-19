@@ -107,6 +107,7 @@ model guide.
 - [LingBot-Video](lingbot_video.md)
 - [LTX-2.3 / LTX-2.5](ltx2.md)
 - [MiniMax-H3](minimax_h3.md)
+- [Pika H3 Flex](minimax_h3.md#pika-h3-flex)
 - [Wan2.1 / Wan2.2](wan.md)
 
 ## Image and video super-resolution
