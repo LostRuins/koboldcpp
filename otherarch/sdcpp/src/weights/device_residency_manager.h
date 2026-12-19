@@ -21,6 +21,12 @@ struct PrefetchBuffer {
     ggml_backend_buffer_type_t type = nullptr;
     size_t bytes                    = 0;
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
+    std::shared_ptr<ggml_backend_event> last_use;
+
+    ~PrefetchBuffer() {
+        if (buffer && last_use)
+            ggml_backend_event_synchronize(last_use.get());
+    }
 };
 
 struct DeviceMemoryRequest {

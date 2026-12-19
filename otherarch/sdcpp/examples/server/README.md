@@ -325,12 +325,24 @@ directory are denied.
 
 ### DGL model downloads
 
-Start the server with `--autodl on` to fetch missing files declared by
-[`# model-source:`](../../docs/dgl.md#model-sources)
-when a DGL job runs. The default is `off`. Both the configured model roots
-and the download write policy must allow the target. The working directory
-is writable by default for downloads. Repeat `--allow-download-dir` to
-authorize extra roots, including the target of a linked model directory.
+When a script declares its model files with
+[`# model-source:`](../../docs/dgl.md#model-sources), the DGL editor lists
+the declared files that are missing and the script still uses. Choose
+**Download** for one file or **Download all** to fetch them in the background.
+You can start more downloads while one runs. They wait their turn, and the panel
+marks their files as **Queued**. Each download shows its progress and a button to
+cancel it or remove it from the queue. The panel disappears once the files are
+present. After a page reload, the panel resumes showing running downloads. Downloads run separately from generation jobs. A declaration
+without `sha256` shows a link instead, so that you can download the file yourself.
+In form view, the panel also lists model inputs whose file is neither in the
+server's model list nor declared by `# model-source:`.
+
+Start the server with `--autodl on` to also fetch missing declared files
+automatically when a DGL job runs. The default is `off`, and the download
+button works either way. A download target must be inside a configured model
+directory: `--model-dir`, which defaults to `models`, `--lora-model-dir` or
+`--hires-upscalers-dir`. These directories accept downloads by default,
+including a linked model directory, which resolves to its target.
 
 ```powershell
 .\build\bin\Release\sd-server.exe --model-dir models --autodl on
@@ -340,9 +352,11 @@ authorize extra roots, including the target of a linked model directory.
 ./build/bin/sd-server --model-dir models --autodl on
 ```
 
-Automatic downloads are available to requests authenticated with a server API
-key and to loopback requests that send a same-origin `Origin` header. The job
-reports download progress before loading models.
+Downloads are available to requests authenticated with a server API key and to
+loopback requests that send a same-origin `Origin` header. Other clients see
+the missing files but cannot start a download. With `--autodl on`, the job
+reports download progress before loading models. See the
+[model file download endpoints](api.md#model-file-downloads).
 The [download concurrency and proxy settings](../cli/README.md#automatic-dgl-model-downloads)
 also apply to the server.
 Set `HF_TOKEN` in the server process environment to authenticate downloads from
