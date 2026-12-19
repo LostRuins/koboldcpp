@@ -7,6 +7,7 @@
 #include "llama-adapter.cpp"
 #include "llama-arch.cpp"
 #include "llama-batch.cpp"
+#include "llama-vocab-regex.cpp"
 #include "llama-vocab.cpp"
 #include "llama-grammar.cpp"
 #include "llama-sampler.cpp"
