@@ -1038,7 +1038,7 @@ namespace sd::weights {
                 .push_back(state);
         }
         size_t host_left = 0;
-        if (host_bytes > 0 && !fits_host_capacity_after_prefetch_reclaim(host_bytes, true, 0, host_left)) {
+        if (host_bytes > 0 && !make_room_for_host_weights(host_bytes, host_left)) {
             // Reserve RAM for tensors the compute device cannot read directly from a device buffer.
             std::unordered_set<const ggml_tensor*> view_bases;
             for (auto* state : required_states) {
@@ -1444,6 +1444,24 @@ namespace sd::weights {
             }
             store_.release_lease(*state);
         }
+    }
+
+    bool Residency::release_after(const std::vector<ggml_tensor*>& tensors, ggml_backend_t backend,
+                                  const std::shared_ptr<ggml_backend_event>& event) {
+        std::vector<TensorState*> states;
+        if (!resolve(tensors, states))
+            return false;
+        for (const auto* state : states) {
+            if (!state->staged() || state->compute_copy()->compute_backend != backend ||
+                state->applied_epoch() != UINT64_MAX || state->cached_lora())
+                return false;
+        }
+        // Only the last read on this stream matters. Exact-size handoffs wait
+        // on the upload stream, all other releases wait before freeing storage.
+        for (auto* state : states)
+            state->compute_copy()->last_use = event;
+        finish_compute_backend_usage(states);
+        return true;
     }
 
     void Residency::release(const std::vector<ggml_tensor*>& tensors) {

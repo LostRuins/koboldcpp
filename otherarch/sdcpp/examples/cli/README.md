@@ -206,8 +206,13 @@ environment to a [Hugging Face access token](https://huggingface.co/docs/hub/en/
 with read access to the repository. Use a `https://huggingface.co/` download URL.
 The token is sent to that HTTPS origin only.
 
-Set `--download-threads N` to control concurrency. Rerun the command to resume
-an interrupted download when the remote server supports byte ranges. Set
+Files download one at a time, and `--download-threads N` sets the number of
+connections for each file. A dropped connection resumes
+from the saved bytes. After two consecutive retries that save no new data, the
+download fails. Rerun the command to resume an interrupted download when the
+remote server supports byte ranges. Partial
+downloads are kept in a `.dgl-download-cache` directory next to the target,
+which is removed once it no longer holds any partial download. Set
 `HTTPS_PROXY` to an HTTP proxy URL such as `http://localhost:8080`, and use
 `NO_PROXY` for direct connections. Both variables accept lowercase spellings.
 Use `SSL_CERT_FILE` to specify a custom CA bundle.
