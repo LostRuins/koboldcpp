@@ -348,9 +348,13 @@ namespace sd::dgl::models {
                                              ? std::vector<float>{step.semantic_sigma * TIMESTEPS, base_times.front()}
                                          : separate_audio_time ? process_ltxav_video_timesteps(base_times, step.base, step.mask)
                                                                : process_timesteps(base_times, step.base, step.mask);
-        auto input                     = x * scaling[2];
-        if (step.mask_input)
-            step.blend_mask(input);
+        sd::Tensor<float> scaled;
+        if (scaling[2] != 1.f || (step.mask_input && !step.mask.empty())) {
+            scaled = x * scaling[2];
+            if (step.mask_input)
+                step.blend_mask(scaled);
+        }
+        const auto& input = scaled.empty() ? x : scaled;
         sd::Tensor<float> cached;
         if (step.cache && step.cache->before_condition(&condition, input, &cached)) {
             return {std::move(cached), scaling[0], scaling[1]};

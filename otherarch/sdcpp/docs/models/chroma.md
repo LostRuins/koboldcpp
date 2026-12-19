@@ -64,23 +64,23 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/chroma/chroma-unlocked-v40-txt2img.dgl) | Chroma Unlocked v40. |
+| [Text to image](../../dgl-templates/chroma/chroma-unlocked-v40-txt2img.dgl) | Chroma Unlocked v40. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\chroma\chroma-unlocked-v40-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\chroma\chroma-unlocked-v40-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/chroma/chroma-unlocked-v40-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/chroma/chroma-unlocked-v40-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -102,7 +102,7 @@ For example:
 .\bin\Release\sd-cli.exe `
   --diffusion-model ..\models\diffusion_models\chroma-unlocked-v40-q8_0.gguf `
   --vae ..\models\vae\ae.sft `
-  --t5xxl ..\models\text_encoders\t5xxl_fp16.safetensors `
+  --t5xxl ..\models\clip\t5xxl_fp16.safetensors `
   --model-args chroma_use_dit_mask=false `
   -p "a lovely cat holding a sign says 'chroma.cpp'" `
   --cfg-scale 4.0 `
@@ -117,7 +117,7 @@ For example:
 ./bin/sd-cli \
   --diffusion-model ../models/diffusion_models/chroma-unlocked-v40-q8_0.gguf \
   --vae ../models/vae/ae.sft \
-  --t5xxl ../models/text_encoders/t5xxl_fp16.safetensors \
+  --t5xxl ../models/clip/t5xxl_fp16.safetensors \
   --model-args chroma_use_dit_mask=false \
   -p "a lovely cat holding a sign says 'chroma.cpp'" \
   --cfg-scale 4.0 \

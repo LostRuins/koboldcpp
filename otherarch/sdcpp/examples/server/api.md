@@ -69,9 +69,13 @@ Current endpoints include:
 ## Model management
 
 All three API families share the server's execution context and its component
-cache. The command-line model supplies the initial configuration. Native image
-and video jobs can select a recipe and component files in the request. Video
-requests with an explicit recipe require that recipe to declare
+cache. The command-line model supplies the initial configuration. When `--model`
+or `--diffusion-model` is set, the server probes the model family before
+listening and exits with an error if the probe fails. Model components are
+loaded on demand.
+
+Native image and video jobs can select a recipe and component files in the
+request. Video requests with an explicit recipe require that recipe to declare
 `defaults.video_frames`. The worker probes the selected model family and checks
 that it supports the requested mode before applying the selection. A probe or
 mode check failure is reported on the job and preserves the current model.
@@ -92,7 +96,7 @@ model and its defaults when the job starts.
 | Method | Endpoint | Response / behavior |
 | --- | --- | --- |
 | GET | `/sdcpp/v1/recipes` | `{recipes: [...], errors: [...]}` |
-| GET | `/sdcpp/v1/model-files` | `{files: [{id, name, category, root, relative_path}], errors: [...]}` |
+| GET | `/sdcpp/v1/model-files` | `{files: [{id, name, category, root, relative_path, path}], errors: [...]}` |
 | POST | `/sdcpp/v1/models/refresh` | Rescan recipes and files; return `{errors: [...]}` |
 | GET | `/sdcpp/v1/models/status` | Current model configuration (`configured` or `empty`), recipe, components and revision |
 
@@ -125,7 +129,9 @@ The display `name` omits the physical category directory (including aliases such
 as `Stable-diffusion`). Duplicate display paths use the full absolute file path,
 with the source directories before the filename and no hash suffix.
 `root` is an opaque source identifier, and
-`relative_path` is the file path beneath that root. Duplicate canonical files
+`relative_path` is the file path beneath that root. `path` joins the
+`--model-dir` value as configured with `relative_path`, so DGL scripts can load
+the file with it. Duplicate canonical files
 appear only once, using the first root that discovers them. Categories depend
 on directories, never on filename suffixes such as `.vae.safetensors`.
 
@@ -452,7 +458,7 @@ Currently supported top-level request fields:
 | `n` | `integer` | Number of images |
 | `size` | `string` | Format `WIDTHxHEIGHT` |
 | `output_format` | `string` | `png`, `jpeg`, or `webp` |
-| `output_compression` | `integer` | Range is clamped to `0..100` |
+| `output_compression` | `integer` | Range is clamped to `0..100`; `webp` at 100 is lossless |
 
 Native extension fields:
 
@@ -489,6 +495,11 @@ Native extension fields:
 Uploaded images are decoded at their original dimensions. The first decoded
 image establishes the generation dimensions if `size` is omitted. Input
 geometry follows the selected model's default input rules.
+
+Uploads are reference images by default. With a multipart `mask` or a
+`mask_image` in `sd_cpp_extra_args`, the first successfully decoded upload
+also serves as the `init_image` for inpainting. An explicit `init_image`
+takes precedence. Overriding `ref_images` changes only the references.
 
 Reference encoding follows the model defaults. Custom resizing, cropping and
 reference conditioning require a DGL program.
@@ -780,7 +791,8 @@ can finish before decoding, ADetailer, or output encoding finishes.
 | `progress.pass` | `integer` | Sampling pass number within the job; zero before sampling |
 | `progress.completed` | `integer \| null` | Completed units in the current stage/pass |
 | `progress.total` | `integer \| null` | Actual total units, or null when unknown |
-| `progress.unit` | `string \| null` | `steps` for sampling, `images` for image output encoding; null when uncounted |
+| `progress.unit` | `string \| null` | `steps` for sampling, `images` for image output encoding, `bytes` for model downloads; null when uncounted |
+| `progress.rate` | `number \| null` | Smoothed download speed in bytes per second while `unit` is `bytes`. It excludes bytes reused from checkpoints and is null before the first measurement, when no data has arrived for 3 seconds, and for other stages. |
 | `progress.stage_elapsed_ms` | `integer` | Elapsed time in the current stage/detail/pass |
 | `progress.elapsed_ms` | `integer` | Job execution time, excluding queue time; zero before execution |
 
@@ -1298,6 +1310,8 @@ HTTP-only output fields:
 | --- | --- |
 | `output_format` | `string` |
 | `output_compression` | `integer` |
+
+`webp` at `output_compression` 100, the default, is encoded losslessly; lower values give lossy WebP. `png` is always lossless and `jpeg` always lossy.
 
 ### Optional Field Handling
 
@@ -1821,30 +1835,58 @@ over the configured listener. `root` selects `input` or `assets` in the
 server's working directory, or `output` for the directory selected by
 `--output-dir` (`output/` in the working directory by default). `path` is a
 slash-separated relative path within the selected directory. Supported formats
-are PNG, JPEG, GIF, WebP, WebM, MP4, and AVI. The endpoint supports HTTP byte
+are PNG, JPEG, GIF, WebP, WebM, MP4, AVI, WAV, MP3, FLAC, and Ogg. The endpoint supports HTTP byte
 ranges and sends `Cache-Control: no-store`.
 
 The server returns `403` when access is denied or the server was started with
 `--no-media-view`. Unavailable paths, links, and unsupported files return
 `404`.
 
+`GET /sdcpp/v1/media-files` lists media files under `input/` and `assets/` in
+the server's working directory, up to 10,000 files. Links are skipped. Each
+entry in `files` has `root` (`input` or `assets`), a slash-separated `path`, and
+`kind` (`image`, `video`, or `audio`). The endpoint returns `403` when media
+view is disabled.
+
+### Read a DGL source from media
+
+`POST /sdcpp/v1/media/metadata` accepts a raw image or video with
+`Content-Type: application/octet-stream`.
+`GET /sdcpp/v1/media/metadata?root=output&path=result.png` applies the same
+inspection to a file accessible through media view. Both are limited to
+256 MiB.
+
+Both requests read the embedded script without parsing or running it. A
+detected script returns `{ "status": "found", "source": "..." }`. The other
+statuses are `missing`, `unsupported`, and `invalid`. Malformed media
+containers return HTTP 422.
+
 ## DGL editor API
 
 These endpoints follow the server's access rules and `--listen-ip`. The server
-uses `./dgl` in the working directory unless `--dgl-dir` is set.
+stores personal scripts in `./dgl` in the working directory unless `--dgl-dir`
+is set. Built-in templates are embedded in the server and available through the
+read endpoints below.
 
 | Method and path | Request or response |
 | --- | --- |
-| GET /sdcpp/v1/dgl/scripts | Returns directory and a list of scripts |
-| GET /sdcpp/v1/dgl/script?name=example.dgl | Returns the script as source |
-| POST /sdcpp/v1/dgl/script | Saves UTF-8 source with the given name. Pass previous_source to update an existing script. A conflict returns HTTP 409. |
-| POST /sdcpp/v1/dgl/jobs | Queues the source and optional named inputs. Returns a job ID and `poll_url` with HTTP 202. |
+| GET /sdcpp/v1/dgl/scripts | Returns `directory` and `scripts`, an array of relative paths to scripts in the workspace and its subdirectories. |
+| GET /sdcpp/v1/dgl/script?name=wan%2Fexample.dgl | Returns the script as `source`. |
+| POST /sdcpp/v1/dgl/script | Saves UTF-8 `source` at the relative path `name`, creating missing directories. Pass `previous_source` to update an existing script. A conflict returns HTTP 409. |
+| GET /sdcpp/v1/dgl/templates | Returns `templates`, an array of IDs such as `sd/sd1-5-txt2img.dgl`. |
+| GET /sdcpp/v1/dgl/template?id=sd%2Fsd1-5-txt2img.dgl | Returns the template as `source`. An unknown ID returns HTTP 404. |
+| POST /sdcpp/v1/dgl/jobs | Queues the source with optional named inputs and preview settings. Returns a job ID and `poll_url` with HTTP 202. |
+| POST /sdcpp/v1/dgl/models/check | Reports each `# model-source:` declaration in `source` without network access. See [Model file downloads](#model-file-downloads). |
+| POST /sdcpp/v1/dgl/downloads | Queues a download of missing declared model files. Returns a `dgl_download` job ID and `poll_url` with HTTP 202. |
 | GET /sdcpp/v1/jobs/{id} | Returns job status and progress, plus any error or result with tensor descriptions and inline encoded media |
 | POST /sdcpp/v1/jobs/{id}/cancel | Cancels a queued job or requests cancellation of a running job |
 
-Send an `application/json` body with the `source` string and an optional
-`inputs` object. Supply one entry for each parameter in `fn main(...)` and use
-the parameter name as the key. Each entry is an object with `type` and `value`.
+Script paths use `/` between folders and end in `.dgl`. The server lists and
+opens files within `--dgl-dir` and skips symbolic links and junctions inside it.
+
+To queue a job, send an `application/json` body with the `source` string and an
+optional `inputs` object. Supply one entry for each parameter in `fn main(...)`
+and use the parameter name as the key. Each entry is an object with `type` and `value`.
 For a script without parameters, omit `inputs` or pass an empty object.
 
 - For `"type": "string"`, `value` is a JSON string. It can be empty and
@@ -1869,10 +1911,18 @@ output format.
 }
 ```
 
+Set the optional `preview` field to `proj`, `tae` or `vae` to receive
+intermediate images in the job's `preview` object while the script samples. The
+default is `none`. `preview_interval` follows the
+[preview interval semantics](#preview-interval-semantics). The `tae` and `vae`
+modes use the decoder that the script supplies with
+[`preview(decoder=...)`](../../docs/dgl.md#sampling-previews), and fall back to
+`proj` without one.
+
 Invalid source, missing or unknown input names, invalid input objects,
-incompatible input types, and malformed Base64 return HTTP 400 before the job
-is queued. Errors while running the script, such as invalid image data inside
-a valid Base64 input, appear in the job status.
+incompatible input types, malformed Base64, and invalid preview settings return
+HTTP 400 before the job is queued. Errors while running the script, such as
+invalid image data inside a valid Base64 input, appear in the job status.
 
 Failed jobs report `error.code` and `error.message`. When execution reports
 `out_of_memory`, the message includes the memory failure details available
@@ -1880,14 +1930,81 @@ from the runtime.
 
 Scripts share the component cache and execution settings used for generation.
 With `--autodl on`, API-key-authenticated DGL jobs and loopback jobs with a
-same-origin `Origin` header can download missing declared models. The job reports
-`progress.stage = "downloading"` with aggregate download progress, including
-bytes reused from checkpoints, and a total once the sizes of all pending files
-are known. Its detail shows the file name for a single download or the number
-of verified files for multiple downloads.
+same-origin `Origin` header can download missing declared models. Files
+download one at a time. The job reports `progress.stage = "downloading"` with
+byte progress for the current file, including bytes reused from checkpoints.
+Its detail shows the file name, prefixed with the file's position, such as
+`2/3: name`, when several files are pending. A job whose declared file another
+pending download expects with a different `sha256` is rejected with HTTP 409.
 Model reads are restricted to the configured model directories. Script writes
 are restricted to `--output-dir`, which defaults to `output/` in the server's
 working directory.
+
+### Model file downloads
+
+The Web UI uses these endpoints to offer a download button for missing model
+files declared by [`# model-source:`](../../docs/dgl.md#model-sources). They
+work without `--autodl`, which only controls downloads at the start of a DGL job.
+
+`POST /sdcpp/v1/dgl/models/check` takes an `application/json` body with the
+`source` string. It does not access the network:
+
+```json
+{
+  "download_allowed": true,
+  "models": [
+    {
+      "path": "models/vae/minimax_h3_audio_vae_fp32.safetensors",
+      "url": "https://huggingface.co/...",
+      "line": 5,
+      "state": "missing"
+    }
+  ]
+}
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `present` | The file exists. |
+| `missing` | The file is absent and can be downloaded. |
+| `no_digest` | The file is absent, and the declaration has no `sha256`, so the server will not download it. |
+| `blocked` | The file cannot be downloaded: it is outside the server's model directories, or its host or target directory is not allowed. `reason` explains why. Existence is not reported for paths outside the model directories. |
+
+`download_allowed` is `true` for requests authenticated with a server API key
+and for loopback requests that send a same-origin `Origin` header, on a server
+built with [OpenSSL support](../../docs/build.md#openssl-support). Otherwise
+`download_reason` explains why. A malformed declaration returns HTTP 400.
+
+`POST /sdcpp/v1/dgl/downloads` takes `source` and an optional non-empty `paths`
+array of declared paths. Without `paths`, it downloads every `missing` file. The server
+downloads only declared files and applies the host, digest and directory checks
+from [DGL model downloads](README.md#dgl-model-downloads). Downloads run on their
+own queue and do not wait for generation jobs. A request that matches a queued or
+running download returns that job instead of queuing another one, including
+after the job has finished some of its files. Downloads and
+DGL jobs with automatic downloads transfer one file at a time, and each file
+uses up to `--download-threads` connections, so that limit applies to the whole
+server. Queued requests can include several files, which download in order. A
+request waits while another one transfers, and it skips files that the other
+request finished. The server reserves each selected file and its `sha256` when it
+queues the request. Until the request ends, a download or an automatic-download
+DGL job that expects a different `sha256` for the same file is rejected with
+HTTP 409. After a download, the server refreshes the model file catalog.
+
+| Status | Meaning |
+| --- | --- |
+| `202 Accepted` | The response is the download job. Poll `poll_url` and cancel it with the job cancellation endpoint. |
+| `400 Bad Request` | The source is invalid, `paths` is empty, or a requested path is undeclared, `no_digest` or `blocked`. |
+| `403 Forbidden` | The request is not allowed to download. |
+| `501 Not Implemented` | The server was built without HTTPS download support. |
+| `409 Conflict` | No selected file is missing, or a pending download expects a different `sha256` for a selected file. |
+| `429 Too Many Requests` | The job queue is full. |
+
+The job reports `progress.stage = "downloading"` with byte progress for the
+current file and `progress.rate`. The detail has the same format as in DGL
+jobs. On success,
+`result.paths` lists the requested paths. A failed download reports
+`error.code = "download_failed"`.
 
 Cancellation returns the current job status with HTTP 200. A queued job
 becomes `cancelled` immediately. A running job sets the `cancel_requested`
@@ -1920,6 +2037,8 @@ The name of a root media dict is `result`.
 The script encodes media once. After execution releases the generation lock,
 the server converts returned bytes to Base64 once, before publishing
 `completed`. Polling returns the stored metadata and inline Base64 media.
+An image or video with embedded DGL source also includes
+`dgl: { source }` on its media item.
 
 Inline media share a 64 MiB raw-byte budget per job. An item that exceeds the
 remaining budget has no `b64_json`; it instead contains

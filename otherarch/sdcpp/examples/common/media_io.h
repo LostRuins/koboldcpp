@@ -24,7 +24,6 @@ inline sd_dgl_input_t media_path_input(const char* path) {
     return input;
 }
 std::vector<std::string> media_output_formats(const char* kind);
-std::optional<std::string> read_media_metadata(const std::string& path, const std::string& format, bool raw, bool brief, bool structural);
 
 // parameters is the executed DGL source; empty disables generation metadata.
 std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format,

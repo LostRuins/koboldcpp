@@ -19,6 +19,7 @@ enum class AsyncJobKind {
     ImgGen,
     VidGen,
     Dgl,
+    DglDownload,
 };
 
 enum class AsyncJobStatus {
@@ -41,6 +42,9 @@ struct AsyncJobProgress {
     int64_t total                                       = 0;
     std::chrono::steady_clock::time_point stage_started = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point finished{};
+    // Transfer rate in bytes per second while downloading.
+    double rate = 0;
+    std::chrono::steady_clock::time_point rate_updated{};
 };
 
 struct DglJobInput {
@@ -65,8 +69,14 @@ struct AsyncGenerationJob {
     VidGenJobRequest vid_gen;
     std::string dgl_source;
     std::vector<DglJobInput> dgl_inputs;
-    bool dgl_allow_download = false;
+    bool dgl_allow_download      = false;
+    std::string dgl_preview_mode = "none";
+    int dgl_preview_interval     = 1;
     json dgl_result_info;
+    std::vector<std::string> download_paths;
+    std::string download_key;
+    // Held from submission until the job no longer needs its downloads.
+    DGLModelSources::Reservation download_reservation;
     std::vector<std::string> result_images_b64;
     json result_generation_info;
     std::string result_media_b64;
@@ -90,6 +100,9 @@ struct AsyncJobManager {
     std::unordered_map<std::string, std::shared_ptr<AsyncGenerationJob>> jobs;
     std::unordered_map<std::string, int64_t> expired_jobs;
     std::deque<std::string> queue;
+    // Downloads run on their own worker so they never hold the generation context.
+    std::deque<std::string> download_queue;
+    std::condition_variable download_cv;
     uint64_t next_id              = 0;
     bool stop                     = false;
     size_t max_pending_jobs       = 64;
@@ -126,3 +139,4 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
                          json& output_info,
                          std::string& error_message);
 void async_job_worker(ServerRuntime& runtime);
+void download_job_worker(ServerRuntime& runtime);
