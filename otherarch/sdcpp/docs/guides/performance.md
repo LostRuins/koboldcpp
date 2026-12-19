@@ -172,7 +172,25 @@ must reduce the effective tile size. Execution failures are not retried.
 `--temporal-tiling` remains independent of spatial tiling. The original MiniMax-H3
 video VAE uses spatial tiling (256x256 pixels and 25% overlap by default) and its own
 temporal windows. With `--vae-tiling`, its overlap follows `--vae-tile-overlap` and
-explicit spatial sizes are honored. [Sol-H3-VAE](../models/minimax_h3.md#sol-h3-vae-decoding)
+explicit spatial sizes are honored.
+
+With the bundled ggml, CUDA, HIP, MUSA and Vulkan can split and blend spatial
+tiles on the GPU during VAE decoding. This applies to AutoEncoderKL (including
+SD, SDXL and FLUX), TAESD, TAEHV for Wan and Qwen Image, Mage, Wan (including
+Qwen Image), LTX, Hunyuan Video and the original H3 video and image decoders.
+The same path runs when a memory retry enables spatial tiling. The decoder
+processes one spatial tile at a time and copies the result to the host in the
+requested output format.
+
+The GPU workspace includes the latent and an FP32 output buffer. For video,
+the original H3 decoder only needs a rolling window. Other video decoders
+reserve space for the full output and process temporal chunks in order within
+each spatial tile. If the workspace does not fit, the decoder falls back to
+host-side tiling with the same tile settings. SeedVR2, Sol-H3, the tiny H3
+decoder and VAE encoding still use host-side tiling, as do other backends and
+upstream ggml builds.
+
+[Sol-H3-VAE](../models/minimax_h3.md#sol-h3-vae-decoding)
 decodes the whole clip by default and supports opt-in spatial and block-aligned
 temporal tiling. Tiling may affect output quality.
 

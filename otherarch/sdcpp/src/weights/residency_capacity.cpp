@@ -58,7 +58,10 @@ namespace sd::weights {
         if (available.fits(true)) {
             return AllocStatus::Success;
         }
-        if (sd_backend_is(request.compute_backend, "Vulkan") && available.fits_budget()) {
+        // A speculative handoff can still be waiting on the previous segment.
+        // Draining the queue here would stall submission of the current segment.
+        const bool busy_handoff = prefetch_buffer && prefetch_buffer->last_use;
+        if (!busy_handoff && sd_backend_is(request.compute_backend, "Vulkan") && available.fits_budget()) {
             ggml_backend_synchronize(request.compute_backend);
             sd_backend_clear_buffer_cache(request.compute_backend);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);

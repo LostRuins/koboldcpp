@@ -37,12 +37,14 @@ namespace sd::dgl::ops {
         return output;
     }
 
-    Tensor<float> decode_vae(models::VAE& model, const Tensor<float>& latent, const VAEOptions& options) {
+    Tensor<float> decode_vae(models::VAE& model, const Tensor<float>& latent, const VAEOptions& options, Tensor<uint8_t>* packed) {
         models::Model::ExecutionScope scope(model);
         scope.require_ready();
         models::CircularAxesScope axes(model, options.circular_x, options.circular_y);
         VAETilingScope tiling(model, options);
         model.validate_vae_latent(latent);
+        if (packed)
+            *packed = {};
         if (latent.dim() == 4 && latent.shape().back() > 1) {
             Tensor<float> video;
             for (int64_t i = 0; i < latent.shape().back(); ++i) {
@@ -64,8 +66,8 @@ namespace sd::dgl::ops {
             }
             return video;
         }
-        auto output = model.decode_vae_latents(latent, latent.dim() == 5);
-        if (output.empty())
+        auto output = model.decode_vae_latents(latent, latent.dim() == 5, packed);
+        if (output.empty() && (!packed || packed->empty()))
             throw std::runtime_error("VAE did not return pixels");
         return output;
     }

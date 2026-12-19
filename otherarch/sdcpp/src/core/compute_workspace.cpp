@@ -4,6 +4,7 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -47,7 +48,8 @@ namespace sd {
     void ComputeWorkspace::set_extra_backends(const std::vector<ggml_backend_t>& backends) {
         if (extra_backends_ != backends) {
             GGML_ASSERT(!active_);
-            release();
+            if (!release())
+                throw std::runtime_error("cannot change backends while scheduler cleanup is pending");
             extra_backends_ = backends;
         }
     }
@@ -122,7 +124,8 @@ namespace sd {
             if (scheduler_ != nullptr) {
                 LOG_DEBUG("releasing workspace to grow scheduler capacity from %zu to %zu tensors", scheduler_capacity_, capacity);
             }
-            release_scheduler();
+            if (!release_scheduler())
+                return AllocStatus::Failed;
             // Retain enough host metadata for the largest segment seen before a workspace trim.
             size_t reserved_capacity = std::max(capacity, scheduler_capacity_);
             scheduler_               = make_scheduler(reserved_capacity, ensure_host_memory);
@@ -399,9 +402,21 @@ namespace sd {
                             ggml_backend_buft_is_host(buft) ? "RAM" : "VRAM",
                             ggml_backend_name(backend));
             }
-            ggml_backend_sched_free(scheduler_);
+            // A failed synchronization leaves the remaining allocations owned
+            // by the scheduler. Keep them accounted for and retry before reuse.
+            try {
+                ggml_backend_sched_free(scheduler_);
+            } catch (const std::exception& error) {
+                scheduler_capacity_ = 0;
+                LOG_ERROR("%s scheduler cleanup failed: %s", ggml_backend_name(backend_), error.what());
+                return false;
+            } catch (...) {
+                scheduler_capacity_ = 0;
+                LOG_ERROR("%s scheduler cleanup failed: unknown exception", ggml_backend_name(backend_));
+                return false;
+            }
+            scheduler_ = nullptr;
         }
-        scheduler_ = nullptr;
         peak_scheduler_bytes_.clear();
         return true;
     }

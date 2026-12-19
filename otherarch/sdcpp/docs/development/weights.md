@@ -389,19 +389,29 @@ writing host inputs into the arena or returning cuts to the general pool
 requires waiting for earlier work. Evaluation callbacks and output capture
 keep the synchronous path.
 
-A completion event keeps each submission's graph context, extension plan
-and weight leases alive. Ordinary unmerged compute copies can instead
-record their last reader and hand an exact-size buffer to a later upload.
-Weights that still need their leases, including merged LoRA targets, are
-released before preparing the next segment so it can reclaim their space.
+A completion event keeps each submission's graph context and extension plan
+alive. Compute copies and unshared weights read directly from storage on
+the same device queue can record their last reader and release their leases
+immediately. This includes read-only weights with the current LoRA version.
+During a merge or on a version mismatch the runner keeps the leases until
+the segment finishes. Replacing or freeing storage waits for the last reader.
+On CUDA, ROCm and Vulkan, an evicted compute copy can hand its buffer
+and last-reader event to a pending upload of the same size and buffer type.
 
 Device-side event waits are a separate capability. The upload queue waits
 for the last reader before overwriting a buffer. For uploads from persistent
-host storage, the compute queue waits for the upload event. The same event
-protects the host allocation and its registration until the copy completes.
+host storage or a merged LoRA cache, the compute queue waits for the upload
+event. The same event protects the host allocation and its registration until
+the copy completes, even if the cache is evicted immediately after upload
+submission.
 Without device-side waits, the host waits for the corresponding event.
-Windows CUDA also waits on the host before overwriting a busy destination,
-after submitting the next block, to avoid serializing copies under WDDM.
+Vulkan and Windows CUDA submit the current segment before waiting on the
+host for the last reader of a reused buffer. This keeps Vulkan upload
+events on the transfer queue for both direct and staged uploads and
+avoids serializing CUDA copies under WDDM. The compute queue can still
+wait on the upload event. If Vulkan prefetch cannot use a buffer after
+reclaim hands it off, the job keeps its memory charged until it releases
+the buffer after submission or during cancellation.
 
 CUDA, ROCm, MUSA and Metal provide both capabilities when events are
 available. Vulkan enables them for asynchronous execution without forced
