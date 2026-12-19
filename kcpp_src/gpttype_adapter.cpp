@@ -2386,6 +2386,7 @@ static ReasoningBudgetTokenSequences get_reasoning_budget_token_sequences()
             budget_exceeded = "\n(Reasoning budget exceeded)\nTime to respond now.\n<|END_THINKING|>";
             break;
         case llm_arch::LLM_ARCH_MISTRAL3:
+        case llm_arch::LLM_ARCH_NEMOCHONK:
             start = "[THINK]";
             end = "[/THINK]";
             budget_exceeded = "\n(Reasoning budget exceeded)\nTime to respond now.\n[/THINK]";
