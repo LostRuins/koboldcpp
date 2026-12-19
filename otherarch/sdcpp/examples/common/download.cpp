@@ -1,8 +1,7 @@
 #include "download.h"
 
 #include <algorithm>
-#include <atomic>
-#include <future>
+#include <charconv>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -42,6 +41,33 @@ namespace sd::download {
         return true;
     }
 
+    bool available() {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    std::string url_host(std::string_view url) {
+        if (ascii_lowercase(url.substr(0, 8)) != "https://")
+            throw std::runtime_error("expected an HTTPS URL");
+        url.remove_prefix(8);
+        auto host        = url.substr(0, url.find_first_of("/?#"));
+        const auto colon = host.find(':');
+        if (colon != std::string_view::npos) {
+            const auto text = host.substr(colon + 1);
+            int port        = 0;
+            const auto end  = std::from_chars(text.data(), text.data() + text.size(), port);
+            if (end.ec != std::errc{} || end.ptr != text.data() + text.size() || port <= 0 || port > 65535)
+                throw std::runtime_error("invalid URL port");
+            host = host.substr(0, colon);
+        }
+        if (!valid_host(host))
+            throw std::runtime_error("invalid URL hostname");
+        return ascii_lowercase(host);
+    }
+
     bool fetch(const std::vector<Request>& requests, const HostCheck& check_host, int threads, const Events& events, const BearerAuth& auth) {
         if (requests.empty())
             return true;
@@ -51,89 +77,48 @@ namespace sd::download {
         if (!check_host)
             throw std::invalid_argument("missing download host policy");
 
-        struct FileProgress {
-            int64_t completed    = 0;
-            int64_t total        = 0;
-            uint64_t transferred = 0;
-            bool finished        = false;
-        };
-        std::vector<FileProgress> files(requests.size());
+        // Files download one at a time so each can use every connection. Progress covers the
+        // current file, and the transferred count accumulates across files for rate estimates.
+        uint64_t transferred_before = 0;
         std::mutex output_mutex;
-        const auto report = [&] {
-            if (!events.progress)
-                return;
-            Progress progress;
-            progress.files_total = files.size();
-            bool totals_known    = true;
-            constexpr auto limit = std::numeric_limits<int64_t>::max();
-            for (const auto& file : files) {
-                progress.completed += std::min(file.completed, limit - progress.completed);
-                progress.transferred += std::min(file.transferred, std::numeric_limits<uint64_t>::max() - progress.transferred);
-                if ((!file.finished && file.total == 0) || file.total > limit - progress.total)
-                    totals_known = false;
-                else
-                    progress.total += file.total;
-                progress.files_completed += file.finished;
+        Progress progress;
+        progress.files_total = requests.size();
+        const auto cancelled = [&] { return events.cancelled && events.cancelled(); };
+        for (size_t index = 0; index < requests.size() && !cancelled(); ++index) {
+            const auto& request  = requests[index];
+            const auto name      = request.path.filename().u8string();
+            progress.detail      = requests.size() == 1 ? name : std::to_string(index + 1) + "/" + std::to_string(requests.size()) + ": " + name;
+            uint64_t transferred = 0;
+            // A file that is already present reports no progress, so it must not show the previous file's.
+            progress.completed = 0;
+            progress.total     = 0;
+            const FileEvents transfer{cancelled,
+                                      [&](const std::string& message) {
+                                          std::lock_guard<std::mutex> lock(output_mutex);
+                                          if (events.log)
+                                              events.log(message);
+                                      },
+                                      [&](int64_t completed, int64_t total, uint64_t file_transferred) {
+                                          std::lock_guard<std::mutex> lock(output_mutex);
+                                          transferred          = file_transferred;
+                                          progress.completed   = completed;
+                                          progress.total       = total;
+                                          progress.transferred = transferred_before + transferred;
+                                          if (events.progress)
+                                              events.progress(progress);
+                                      }};
+            try {
+                if (!fetch_file(request, check_host, threads, transfer, auth))
+                    return false;
+            } catch (const std::exception& error) {
+                const auto context = request.error_context.empty() ? request.path.u8string() : request.error_context;
+                throw std::runtime_error(context + ": " + error.what());
             }
-            if (!totals_known)
-                progress.total = 0;
-            progress.detail = files.size() == 1 ? requests.front().path.filename().u8string()
-                                                : std::to_string(progress.files_completed) + "/" + std::to_string(files.size()) + " files";
-            events.progress(progress);
-        };
-        const auto log = [&](const std::string& message) {
-            std::lock_guard<std::mutex> lock(output_mutex);
-            if (events.log)
-                events.log(message);
-        };
-        std::atomic<bool> stopped{false};
-        std::atomic<size_t> next{0};
-        const auto cancelled = [&] { return stopped.load() || (events.cancelled && events.cancelled()); };
-        const int workers    = static_cast<int>(std::min<size_t>(threads, requests.size()));
-        const auto worker    = [&](int slot) {
-            const int file_threads = threads / workers + (slot < threads % workers ? 1 : 0);
-            while (!cancelled()) {
-                const auto index = next.fetch_add(1);
-                if (index >= requests.size())
-                    return;
-                const auto& request = requests[index];
-                const FileEvents transfer{cancelled, log, [&](int64_t completed, int64_t total, uint64_t transferred) {
-                                              std::lock_guard<std::mutex> lock(output_mutex);
-                                              files[index] = {completed, total, transferred, false};
-                                              report();
-                                          }};
-                try {
-                    if (!fetch_file(request, check_host, file_threads, transfer, auth)) {
-                        stopped.store(true);
-                        return;
-                    }
-                    std::lock_guard<std::mutex> lock(output_mutex);
-                    auto& file    = files[index];
-                    file.total    = file.completed;
-                    file.finished = true;
-                    report();
-                } catch (const std::exception& error) {
-                    stopped.store(true);
-                    const auto context = request.error_context.empty() ? request.path.u8string() : request.error_context;
-                    throw std::runtime_error(context + ": " + error.what());
-                } catch (...) {
-                    stopped.store(true);
-                    throw;
-                }
-            }
-        };
-
-        std::vector<std::future<void>> background;
-        background.reserve(workers - 1);
-        try {
-            for (int slot = 1; slot < workers; ++slot)
-                background.push_back(std::async(std::launch::async, worker, slot));
-            worker(0);
-            for (auto& task : background)
-                task.get();
-        } catch (...) {
-            stopped.store(true);
-            throw;
+            transferred_before += transferred;
+            progress.files_completed = index + 1;
+            progress.total           = progress.completed;
+            if (events.progress)
+                events.progress(progress);
         }
         return !cancelled();
 #else

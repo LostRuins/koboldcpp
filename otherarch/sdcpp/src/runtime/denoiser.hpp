@@ -1888,9 +1888,16 @@ static sd::Tensor<float> sample_euler(denoise_cb_t model,
         if (denoised_opt.pred.empty()) {
             return {};
         }
-        sd::Tensor<float> denoised = std::move(denoised_opt.pred);
-        sd::Tensor<float> d        = (x - denoised) / sigma;
-        x += d * (sigmas[i + 1] - sigma);
+        const auto& denoised = denoised_opt.pred;
+        const float dt       = sigmas[i + 1] - sigma;
+        if (denoised.shape() != x.shape()) {
+            x += ((x - denoised) / sigma) * dt;
+            continue;
+        }
+        sd::tensor_for_each(x.numel(), [&](int64_t j) {
+            const float d = (x.data()[j] - denoised.data()[j]) / sigma;
+            x.data()[j] += d * dt;
+        });
     }
     return x;
 }

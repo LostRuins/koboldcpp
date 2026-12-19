@@ -131,6 +131,16 @@ namespace sd::weights {
 
     PrefetchPlan Residency::plan_prefetch(
         const std::vector<ggml_tensor*>& tensors, bool files_only) const {
+        // Distant segments only need file reads. Avoid displacing the current segment's
+        // resolved states when all their weights already have a copy.
+        if (files_only && std::all_of(tensors.begin(), tensors.end(), [&](const auto* tensor) {
+                const auto it = store_.tensor_index().find(tensor);
+                if (it == store_.tensor_index().end())
+                    return false;
+                const auto& state = *it->second;
+                return (state.loaded() || state.staged()) && !has_lora_int8_pair(state);
+            }))
+            return {};
         std::vector<TensorState*> states;
         if (!resolve(tensors, states))
             return {};
