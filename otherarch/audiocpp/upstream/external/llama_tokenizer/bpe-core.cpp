@@ -1,6 +1,7 @@
 #include "bpe-core.h"
 
-#include "unicode.h"
+#include "src/llama-vocab.h"
+#include "src/unicode.h"
 
 #include <algorithm>
 #include <cctype>
@@ -88,15 +89,8 @@ struct fragment_buffer_variant {
     const uint64_t length;
 };
 
-struct llm_tokenizer_bpe {
-    explicit llm_tokenizer_bpe(PreTokenizerType pre_type);
-
-    std::vector<std::string> regex_exprs;
-    bool byte_encode = true;
-};
-
 struct llm_tokenizer_bpe_session {
-    llm_tokenizer_bpe_session(const BpeVocabulary & vocab, const llm_tokenizer_bpe & tokenizer)
+    llm_tokenizer_bpe_session(const BpeVocabulary & vocab, const llama_vocab_bpe_pre & tokenizer)
         : vocab(vocab), tokenizer(tokenizer) {}
 
     void tokenize(const std::string & text, std::vector<int32_t> & output);
@@ -105,7 +99,7 @@ private:
     void add_new_bigram(int left, int right);
 
     const BpeVocabulary & vocab;
-    const llm_tokenizer_bpe & tokenizer;
+    const llama_vocab_bpe_pre & tokenizer;
     std::vector<llm_symbol> symbols;
     std::vector<llm_symbol> symbols_final;
     llm_bigram_bpe::queue work_queue;
@@ -118,204 +112,58 @@ std::string pair_key(const std::string & left, const std::string & right) {
     return key;
 }
 
-llm_tokenizer_bpe::llm_tokenizer_bpe(PreTokenizerType pre_type) {
+llama_vocab_pre_type to_llama_pre_type(PreTokenizerType pre_type) {
     switch (pre_type) {
-        case PreTokenizerType::Llama3:
-            regex_exprs = {
-                "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::Jais2:
-            regex_exprs = {
-                "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s{512}(?!\\S)|\\s{256}(?!\\S)|\\s{128}(?!\\S)|\\s{64}(?!\\S)|\\s{32}(?!\\S)|\\s{16}(?!\\S)|\\s{8}(?!\\S)|\\s{4}(?!\\S)|\\s{1,2}(?!\\S)|\\s{1}",
-            };
-            break;
-        case PreTokenizerType::Dbrx:
-        case PreTokenizerType::Smaug:
-            regex_exprs = {
-                "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::DeepseekLlm:
-            regex_exprs = {
-                "[\r\n]",
-                "\\s?[A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃]+",
-                "\\s?[!-/:-~！-／：-～‘-‟　-。]+",
-                "\\s+$",
-                "[一-龥ࠀ-一가-퟿]+",
-                "\\p{N}+",
-            };
-            break;
-        case PreTokenizerType::Deepseek3Llm:
-        case PreTokenizerType::HunyuanDense:
-        case PreTokenizerType::JoyaiLlm:
-            regex_exprs = {
-                "\\p{N}{1,3}",
-                "[一-龥぀-ゟ゠-ヿ]+",
-                "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::Youtu:
-            regex_exprs = {
-                "[가-힣ㄱ-ㆎ]+|[！…“”‘’—：；，、-〿︰-﹏]+|[ㄅ-ㄯ]+|[一-龥぀-ゟ゠-ヿ]+",
-                "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::DeepseekCoder:
-            regex_exprs = {
-                "[\r\n]",
-                "\\s?\\p{L}+",
-                "\\s?\\p{P}+",
-                "[一-龥ࠀ-一가-퟿]+",
-                "\\p{N}",
-            };
-            break;
-        case PreTokenizerType::Falcon:
-            regex_exprs = {
-                "[\\p{P}\\$\\+<=>\\^~\\|`]+",
-                "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)",
-                "[0-9][0-9][0-9]",
-            };
-            break;
-        case PreTokenizerType::Starcoder:
-        case PreTokenizerType::Refact:
-        case PreTokenizerType::CommandR:
-        case PreTokenizerType::Smollm:
-        case PreTokenizerType::Codeshell:
-        case PreTokenizerType::Exaone:
-        case PreTokenizerType::Minerva:
-            regex_exprs = {
-                "\\p{N}",
-                "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)",
-            };
-            break;
-        case PreTokenizerType::Gpt2:
-        case PreTokenizerType::Mpt:
-        case PreTokenizerType::Olmo:
-        case PreTokenizerType::Jais:
-        case PreTokenizerType::Trillion:
-        case PreTokenizerType::GraniteDocling:
-            regex_exprs = {
-                "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)",
-            };
-            break;
-        case PreTokenizerType::StableLm2:
-        case PreTokenizerType::Qwen2:
-        case PreTokenizerType::Hunyuan:
-        case PreTokenizerType::SolarOpen:
-            regex_exprs = {
-                "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::Qwen35:
-            regex_exprs = {
-                "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::Poro:
-        case PreTokenizerType::Bloom:
-        case PreTokenizerType::Gpt3Finnish:
-            regex_exprs = {
-                " ?[^(\\s|.,!?…。，、।۔،)]+",
-            };
-            break;
-        case PreTokenizerType::Chatglm4:
-            regex_exprs = {
-                "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::Viking:
-            regex_exprs = {
-                " ?[^(\\s|.,!?…。，、।۔،)]+",
-                "\\p{N}",
-            };
-            break;
-        case PreTokenizerType::Tekken:
-            regex_exprs = {
-                "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::Chameleon:
-            regex_exprs = {
-                "<sentinel:[0-9]+>",
-                "(IMGIMG)((A|B|C|D|E|F|G|H|I){1,4})Z",
-                "([\\t\\n]|    |  )",
-                "\\p{N}",
-                "[\\p{P}!-/:-@\\[-`{-~]",
-                "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)",
-            };
-            break;
-        case PreTokenizerType::Gpt4o:
-        case PreTokenizerType::MinimaxM2:
-            regex_exprs = {
-                "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::TinyAya:
-            regex_exprs = {
-                "\\d{1,3}(?=(?:\\d{3})*\\b)",
-                "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::KimiK2:
-            regex_exprs = {
-                "\\p{Han}+",
-            };
-            break;
-        case PreTokenizerType::SuperBpe:
-            regex_exprs = {
-                "\\p{N}+",
-                "(?=(\\d{3})+(?!\\d))",
-            };
-            break;
-        case PreTokenizerType::BailingMoe:
-            regex_exprs = {
-                "'(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::SeedCoder:
-            regex_exprs = {
-                "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1}| ?[^\\s\\p{L}\\p{N}\\r\\n]+|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::Grok2:
-            regex_exprs = {
-                "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::Afmoe:
-            regex_exprs = {
-                "\\p{AFMoE_digits}",
-                "[一-鿿㐀-䶿豈-﫿぀-ゟ゠-ヿ･-ﾟ⼀-⿟เ-๿຀-໿ក-៿က-႟ꩠ-ꩿꧠ-꧿가-힯ᄀ-ᇿ]+",
-                "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::ExaoneMoe:
-            regex_exprs = {
-                "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?(?:\\p{L}\\p{M}*(?: \\p{L}\\p{M}*)*)+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]?|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+",
-            };
-            break;
-        case PreTokenizerType::Gemma4:
-            regex_exprs = {
-                "[^\\n]+|[\\n]+",
-            };
-            byte_encode = false;
-            break;
-        case PreTokenizerType::SarvamMoe:
-            regex_exprs = {
-                "[^\\n]+|[\\n]+",
-            };
-            byte_encode = false;
-            break;
-        default:
-            regex_exprs = {
-                "[\\p{P}\\$\\+<=>\\^~\\|]+",
-                "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)",
-                "\\p{N}+",
-                "[0-9][0-9][0-9]",
-            };
-            break;
+        case PreTokenizerType::Llama3:           return LLAMA_VOCAB_PRE_TYPE_LLAMA3;
+        case PreTokenizerType::Jais2:            return LLAMA_VOCAB_PRE_TYPE_JAIS2;
+        case PreTokenizerType::Dbrx:             return LLAMA_VOCAB_PRE_TYPE_DBRX;
+        case PreTokenizerType::Smaug:            return LLAMA_VOCAB_PRE_TYPE_SMAUG;
+        case PreTokenizerType::DeepseekLlm:      return LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_LLM;
+        case PreTokenizerType::Deepseek3Llm:     return LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM;
+        case PreTokenizerType::HunyuanDense:     return LLAMA_VOCAB_PRE_TYPE_HUNYUAN_DENSE;
+        case PreTokenizerType::JoyaiLlm:         return LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM;
+        case PreTokenizerType::Youtu:            return LLAMA_VOCAB_PRE_TYPE_YOUTU;
+        case PreTokenizerType::DeepseekCoder:    return LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_CODER;
+        case PreTokenizerType::Falcon:           return LLAMA_VOCAB_PRE_TYPE_FALCON;
+        case PreTokenizerType::Starcoder:        return LLAMA_VOCAB_PRE_TYPE_STARCODER;
+        case PreTokenizerType::Refact:           return LLAMA_VOCAB_PRE_TYPE_REFACT;
+        case PreTokenizerType::CommandR:         return LLAMA_VOCAB_PRE_TYPE_COMMAND_R;
+        case PreTokenizerType::Smollm:           return LLAMA_VOCAB_PRE_TYPE_SMOLLM;
+        case PreTokenizerType::Codeshell:        return LLAMA_VOCAB_PRE_TYPE_CODESHELL;
+        case PreTokenizerType::Exaone:           return LLAMA_VOCAB_PRE_TYPE_EXAONE;
+        case PreTokenizerType::Minerva:          return LLAMA_VOCAB_PRE_TYPE_MINERVA;
+        case PreTokenizerType::Gpt2:             return LLAMA_VOCAB_PRE_TYPE_GPT2;
+        case PreTokenizerType::Mpt:              return LLAMA_VOCAB_PRE_TYPE_MPT;
+        case PreTokenizerType::Olmo:             return LLAMA_VOCAB_PRE_TYPE_OLMO;
+        case PreTokenizerType::Jais:             return LLAMA_VOCAB_PRE_TYPE_JAIS;
+        case PreTokenizerType::Trillion:         return LLAMA_VOCAB_PRE_TYPE_TRILLION;
+        case PreTokenizerType::GraniteDocling:   return LLAMA_VOCAB_PRE_TYPE_GRANITE_DOCLING;
+        case PreTokenizerType::StableLm2:        return LLAMA_VOCAB_PRE_TYPE_STABLELM2;
+        case PreTokenizerType::Qwen2:            return LLAMA_VOCAB_PRE_TYPE_QWEN2;
+        case PreTokenizerType::Hunyuan:          return LLAMA_VOCAB_PRE_TYPE_HUNYUAN;
+        case PreTokenizerType::SolarOpen:        return LLAMA_VOCAB_PRE_TYPE_SOLAR_OPEN;
+        case PreTokenizerType::Qwen35:           return LLAMA_VOCAB_PRE_TYPE_QWEN35;
+        case PreTokenizerType::Poro:             return LLAMA_VOCAB_PRE_TYPE_PORO;
+        case PreTokenizerType::Bloom:            return LLAMA_VOCAB_PRE_TYPE_BLOOM;
+        case PreTokenizerType::Gpt3Finnish:      return LLAMA_VOCAB_PRE_TYPE_GPT3_FINNISH;
+        case PreTokenizerType::Chatglm4:         return LLAMA_VOCAB_PRE_TYPE_CHATGLM4;
+        case PreTokenizerType::Viking:           return LLAMA_VOCAB_PRE_TYPE_VIKING;
+        case PreTokenizerType::Tekken:           return LLAMA_VOCAB_PRE_TYPE_TEKKEN;
+        case PreTokenizerType::Chameleon:        return LLAMA_VOCAB_PRE_TYPE_CHAMELEON;
+        case PreTokenizerType::Gpt4o:            return LLAMA_VOCAB_PRE_TYPE_GPT4O;
+        case PreTokenizerType::MinimaxM2:        return LLAMA_VOCAB_PRE_TYPE_MINIMAX_M2;
+        case PreTokenizerType::TinyAya:          return LLAMA_VOCAB_PRE_TYPE_TINY_AYA;
+        case PreTokenizerType::KimiK2:           return LLAMA_VOCAB_PRE_TYPE_KIMI_K2;
+        case PreTokenizerType::SuperBpe:         return LLAMA_VOCAB_PRE_TYPE_SUPERBPE;
+        case PreTokenizerType::BailingMoe:       return LLAMA_VOCAB_PRE_TYPE_BAILINGMOE;
+        case PreTokenizerType::SeedCoder:        return LLAMA_VOCAB_PRE_TYPE_SEED_CODER;
+        case PreTokenizerType::Grok2:            return LLAMA_VOCAB_PRE_TYPE_GROK_2;
+        case PreTokenizerType::Afmoe:            return LLAMA_VOCAB_PRE_TYPE_AFMOE;
+        case PreTokenizerType::ExaoneMoe:        return LLAMA_VOCAB_PRE_TYPE_EXAONE_MOE;
+        case PreTokenizerType::Gemma4:           return LLAMA_VOCAB_PRE_TYPE_GEMMA4;
+        case PreTokenizerType::SarvamMoe:        return LLAMA_VOCAB_PRE_TYPE_SARVAM_MOE;
     }
+    return LLAMA_VOCAB_PRE_TYPE_DEFAULT;
 }
 
 void llm_tokenizer_bpe_session::add_new_bigram(int left, int right) {
@@ -341,7 +189,7 @@ void llm_tokenizer_bpe_session::add_new_bigram(int left, int right) {
 
 void llm_tokenizer_bpe_session::tokenize(const std::string & text, std::vector<int32_t> & output) {
     int final_prev_index = -1;
-    const auto word_collection = unicode_regex_split(text, tokenizer.regex_exprs, tokenizer.byte_encode);
+    const auto word_collection = llama_vocab_regex_split(text, tokenizer.regexes, tokenizer.byte_encode);
 
     symbols_final.clear();
     for (const auto & word : word_collection) {
@@ -564,7 +412,7 @@ std::vector<int32_t> tokenize_bpe(const BpeVocabulary & vocab, const std::string
     if (text.empty()) {
         return {};
     }
-    llm_tokenizer_bpe tokenizer(vocab.pre_type);
+    const auto tokenizer = llama_vocab_get_bpe_pre(to_llama_pre_type(vocab.pre_type));
     llm_tokenizer_bpe_session session(vocab, tokenizer);
 
     std::forward_list<fragment_buffer_variant> fragment_buffer;

@@ -919,6 +919,7 @@ AUDIOCPP_POSIX_DEFINES += -D_XOPEN_SOURCE=700
 endif
 
 $(OBJS_AUDIOCPP): $(HEADERS_AUDIOCPP)
+otherarch/audiocpp/upstream/external/llama_tokenizer/bpe-core.o: src/llama-vocab.h src/llama-vocab-regex.h src/unicode.h
 
 # cJSON for audiocpp
 otherarch/audiocpp/upstream/external/cJSON/cJSON.o otherarch/audiocpp/upstream/src/framework/io/json.o: Makefile
