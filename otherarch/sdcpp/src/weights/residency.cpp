@@ -493,6 +493,8 @@ namespace sd::weights {
             BackendBuffer buffer{nullptr, ggml_backend_buffer_free};
             HostPin pin;
             std::vector<CachedLoraWeight> weights;
+
+            ~HostBlock() { pin.wait_upload(); }
         };
         auto host = std::make_shared<HostBlock>();
         host->weights.resize(states.size());
@@ -1452,14 +1454,27 @@ namespace sd::weights {
         if (!resolve(tensors, states))
             return false;
         for (const auto* state : states) {
-            if (!state->staged() || state->compute_copy()->compute_backend != backend ||
-                state->applied_epoch() != UINT64_MAX || state->cached_lora())
+            const auto epoch = state->applied_epoch();
+            if (state->resource->applying_loras_ || (epoch != UINT64_MAX && epoch != state->resource->current_lora_epoch_))
+                return false;
+            if (const auto* copy = state->compute_copy()) {
+                if (copy->compute_backend != backend)
+                    return false;
+                continue;
+            }
+            const auto* storage = state->storage_copy();
+            if (!storage || !storage->buffer || storage->shared || state->params_backend() != backend ||
+                state->compute_backend != backend || state->split_buffer_type || ggml_backend_buffer_is_host(storage->buffer))
                 return false;
         }
         // Only the last read on this stream matters. Exact-size handoffs wait
         // on the upload stream, all other releases wait before freeing storage.
-        for (auto* state : states)
-            state->compute_copy()->last_use = event;
+        for (const auto* state : states) {
+            if (const auto* copy = state->compute_copy())
+                copy->last_use = event;
+            else
+                state->storage_copy()->last_use = event;
+        }
         finish_compute_backend_usage(states);
         return true;
     }

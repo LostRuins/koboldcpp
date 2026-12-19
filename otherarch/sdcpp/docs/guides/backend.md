@@ -106,13 +106,18 @@ Use `--list-devices` to see the device names available on the system.
 
 ### Row split (`--split-mode row`)
 
-`--split-mode` selects how a multi-device module distributes its weights:
-`layer` (the default, described above) or `row`. It accepts a single mode or
-per-module assignments:
+Use `--split-mode layer` (the default) for CUDA. Both the bundled GGML and
+current upstream GGML lack CUDA row split support. If you request `row` on
+CUDA with either build, sd.cpp logs a warning and uses layer split, including
+its weight loading and LoRA settings.
+
+Row split requires all devices to belong to the same GGML backend registry
+and the backend to provide a compatible split buffer. For example, with two
+SYCL devices you can choose one mode or assign modes per module.
 
 ```shell
-sd-cli -m model.safetensors -p "a cat" --backend "diffusion=cuda0&cuda1" --split-mode row
-sd-cli -m model.safetensors -p "a cat" --backend "diffusion=cuda0&cuda1,te=cuda0&cuda1" --split-mode diffusion=row,te=layer
+sd-cli -m model.safetensors -p "a cat" --backend "diffusion=sycl0&sycl1" --split-mode row
+sd-cli -m model.safetensors -p "a cat" --backend "diffusion=sycl0&sycl1,te=sycl0&sycl1" --split-mode diffusion=row,te=layer
 ```
 
 
@@ -120,13 +125,9 @@ In row mode the module keeps executing on its main (first listed) device, but
 its transformer-block matmul weights are allocated in the backend's row-split
 buffer type, which slices each weight's rows across the listed devices in
 proportion to free memory and runs those matmuls on all devices in parallel.
-Compared to a layer split this uses all GPUs within every layer (instead of
-sequentially device by device) at the cost of a cross-device reduction per
-matmul - usually the faster option when the devices have fast interconnect.
-
-Row split requires a compatible split-buffer export from the linked GGML
-backend. If it is unavailable (or the listed devices belong to different backend
-registries), the module falls back to a layer split.
+The devices exchange data for each split matmul, so performance depends on
+the interconnect. If the devices are incompatible or no weights are eligible,
+the module falls back to layer split.
 Embeddings, normalization weights, biases and other non-block tensors stay in
 regular buffers on the main device.
 
@@ -136,7 +137,7 @@ GGML does not expose exact shard allocation sizes, the managed budget currently
 counts a split buffer's full size on each participating device. This is a
 conservative bound and can reject otherwise feasible layouts.
 
-LoRA mode `merge` cannot patch row-split tensors. With `--split-mode row`,
+LoRA mode `merge` cannot patch row-split tensors. When row split is active,
 `--lora-apply-mode auto` selects `forward`.
 
 ## Automatic placement (`--auto-fit on|off`)
@@ -151,8 +152,8 @@ the discrete GPU with the largest positive memory budget (the first device on a
 tie), falling back to integrated GPUs when no discrete GPU has a positive budget.
 An integrated GPU's shared system memory does not give it priority over a discrete
 GPU. Explicit assignments such as `--backend Vulkan1` still select that device.
-It then checks whether the weights fit the remaining memory budgets and moves
-components to other GPUs when they do not. The plan is printed with `-v`.
+It then checks whether the weights fit the remaining memory budgets and can
+move components to other discrete GPUs. The plan is printed with `-v`.
 
 ```shell
 sd-cli -m model.safetensors -p "a cat" --auto-fit on
@@ -192,10 +193,12 @@ Auto-fit plans with whole-component weight sizes and a compute reserve of
 their runtime backend as their params backend; weights that do not fit move to
 RAM, then disk, as described in [weight residency](#weight-residency). When the
 main GPU and the RAM available for weights cannot hold all weights, components
-other than `diffusion` move to another GPU, starting from the lowest priority in
-`diffusion`, `te`, `vae` order. A component moves only to a GPU whose remaining
-budget holds all of its weights and compute reserve, and it then runs there and
-keeps its weights there. Components with an explicit `--backend` assignment are
+other than `diffusion` can move to another discrete GPU, starting from the lowest
+priority in `diffusion`, `te`, `vae` order. Auto-fit skips integrated GPUs for
+these moves because they share system RAM. The target GPU must have enough
+remaining budget for all of the component's weights and compute reserve.
+The component then runs there and keeps its weights there.
+Components with an explicit `--backend` assignment are
 not moved. A GPU exposed by several backends, such as CUDA and Vulkan, counts
 once. Auto-fit prefers CUDA when both CUDA and Vulkan expose the same GPU.
 

@@ -13,6 +13,8 @@ struct DeviceMemoryRequest;
 struct PrefetchBuffer;
 
 namespace sd::weights {
+    struct StagedBuffer;
+
     constexpr size_t MAX_WEIGHT_BLOCK_BYTES = 1024ULL * 1024ULL * 1024ULL;
     constexpr size_t HOST_WEIGHT_BLOCK_BYTES = 512ULL * 1024 * 1024;
 
@@ -99,6 +101,7 @@ namespace sd::weights {
         void read_ahead(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan);
         std::vector<ggml_tensor*> file_uploads(const PrefetchPolicy& policy) const;
         void prepare_uploads(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer, bool upload_file);
+        void defer_release(PrefetchReservations& reservations, ggml_backend_t backend, PrefetchBuffer& buffer);
         bool has_uploads() const { return !uploads_.empty(); }
         bool submit(WeightTransfer& uploader, UploadPhase phase);
         void commit(WeightStore& store, const PrefetchPolicy& policy, uint64_t epoch, ggml_backend_t consumer = nullptr);
@@ -107,7 +110,7 @@ namespace sd::weights {
         void drop_host();
         bool drop_host_staging();
 
-        bool empty() const { return entries_.empty(); }
+        bool empty() const { return entries_.empty() && !deferred_release_; }
         bool has_file() const { return host_ != nullptr; }
         bool has_completed_host_read() const;
         bool has_queued_host_read() const;
@@ -148,6 +151,7 @@ namespace sd::weights {
         std::map<TensorState*, Entry> entries_;
         mutable std::mutex upload_mutex_;
         std::vector<std::unique_ptr<UploadGroup>> uploads_;
+        std::unique_ptr<StagedBuffer> deferred_release_;
         std::unique_ptr<HostBatch> host_;
     };
 }

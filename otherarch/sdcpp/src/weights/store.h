@@ -143,6 +143,8 @@ namespace sd::weights {
         std::vector<TensorState*> states;
         bool shared = false;
         HostPin pin;
+        mutable std::weak_ptr<ggml_backend_event> last_use;
+        void wait_for_readers();
     };
 
     inline HostPin* TensorState::host_pin(const CachedLoraWeight* merged) const {
