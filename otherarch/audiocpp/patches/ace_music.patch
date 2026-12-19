@@ -1,0 +1,764 @@
+--- a/include/engine/framework/modules/gated_delta_net_module.h
++++ b/include/engine/framework/modules/gated_delta_net_module.h
+@@ -17,10 +17,9 @@
+     int64_t conv_kernel = 0;
+     float norm_epsilon = 1e-6F;
+     bool round_bf16_activations = false;
+-    RMSNormLowering norm_lowering = RMSNormLowering::Default;
+     GatedDeltaNetQkNorm qk_norm = GatedDeltaNetQkNorm::L2;
+     float qk_epsilon = 1e-6F;
+-    ggml_prec projection_precision = GGML_PREC_DEFAULT;
++    ggml_prec projection_precision = GGML_PREC_UNDEFINED;
+ };
+ 
+ struct GatedDeltaNetWeights {
+--- a/include/engine/models/ace_music/decoder.h
++++ b/include/engine/models/ace_music/decoder.h
+@@ -6,12 +6,10 @@
+ 
+ namespace engine::models::ace_music {
+ 
+-enum class DecoderImpl { Ggml, Cudnn };
+-
+ class Decoder {
+ public:
+     Decoder(core::ExecutionContext & execution, std::shared_ptr<const Assets> assets,
+-            DecoderImpl implementation = DecoderImpl::Ggml, int64_t tile_frames = 0);
++            int64_t tile_frames = 0);
+     ~Decoder();
+     // Latents are frame-major [frames, 128]. Emit contiguous stereo PCM pieces;
+     // previously emitted samples remain owned by their original decoder chunk.
+--- a/include/engine/models/ace_music/hybrid_stack.h
++++ b/include/engine/models/ace_music/hybrid_stack.h
+@@ -4,7 +4,7 @@
+ 
+ namespace engine::models::ace_music {
+ 
+-enum class StackKind { Causal, Diffusion };
++enum class StackKind { Causal, Text, Diffusion };
+ 
+ struct LayerState {
+     core::TensorValue key, value, recurrent, convolution;
+--- a/include/engine/models/ace_music/text_encoders.h
++++ b/include/engine/models/ace_music/text_encoders.h
+@@ -15,11 +15,13 @@
+ public:
+     TextEncoders(core::ExecutionContext & execution, std::shared_ptr<const Assets> assets,
+                  assets::TensorStorageType storage);
++    ~TextEncoders();
+     TextConditioning encode(const std::string & prompt, const std::string & lyrics);
+ 
+ private:
+     std::shared_ptr<const Assets> assets_;
+-    modules::Qwen35DecoderRuntime prompt_, lyrics_;
++    struct Tower;
++    std::unique_ptr<Tower> prompt_, lyrics_;
+ };
+ 
+ } // namespace engine::models::ace_music
+--- a/model_specs/ace_music.json
++++ b/model_specs/ace_music.json
+@@ -9,14 +9,21 @@
+     "music"
+   ],
+   "modes": [
+-    "offline",
+-    "streaming"
++    "offline"
+   ],
+   "languages": [
+     "auto"
+   ],
+   "options": {
+     "request": [
++      {
++        "name": "stop_after",
++        "type": "enum",
++        "description": "Return a render plan or complete the song.",
++        "values": ["semantic", "audio"],
++        "default": "audio",
++        "required": false
++      },
+       {
+         "name": "lyrics",
+         "type": "string",
+@@ -88,7 +95,7 @@
+       {
+         "name": "mem_saver",
+         "type": "bool",
+-        "description": "Shortcut for CPU text encoding and waveform decoder tiles capped at 64 latent frames. Independent controls are exec_plan.text_encoder.backend and decoder_tile_frames.",
++        "description": "Shortcut for CPU text encoding and waveform decoder tiles capped at 64 latent frames.",
+         "default": false,
+         "required": false
+       },
+@@ -107,13 +114,6 @@
+         "description": "Weight storage; native retains package precision.",
+         "preset": "weight_type_full",
+         "default": "native",
+-        "required": false
+-      },
+-      {
+-        "name": "exec_plan",
+-        "type": "string",
+-        "description": "JSON execution plan. text_encoder.impl is ggml; its backend defaults to the model backend and may be cpu. decoder.impl is ggml or cudnn. CUDA defaults to cudnn when compiled with GGML_CUDA_CUDNN_CONV2D; other builds use ggml. Explicit cudnn requires CUDA and compiled support.",
+-        "default": "{}",
+         "required": false
+       }
+     ],
+--- a/src/framework/modules/gated_delta_net_module.cpp
++++ b/src/framework/modules/gated_delta_net_module.cpp
+@@ -124,7 +124,11 @@
+     const auto gate_shape = core::TensorShape::from_dims({batch, steps, config_.value_heads, 1});
+     beta = core::reshape_tensor(ctx, beta, gate_shape);
+     decay = core::reshape_tensor(ctx, decay, gate_shape);
+-    auto * delta = ggml_gated_delta_net(g, query.tensor, key.tensor, value.tensor, decay.tensor, beta.tensor, state.tensor);
++    // KoboldCpp GGML expects an explicit square state per head and sequence.
++    auto * matrix = ggml_reshape_4d(g, state.tensor, config_.value_head_dim, config_.key_head_dim,
++                                   config_.value_heads, batch);
++    auto * delta = ggml_gated_delta_net_ext(g, query.tensor, key.tensor, value.tensor, decay.tensor,
++                                          beta.tensor, matrix, nullptr, nullptr, nullptr, nullptr, false);
+     auto output = core::wrap_tensor(ggml_view_2d(g, delta, vd, rows, vd * sizeof(float), 0),
+         core::TensorShape::from_dims({rows, vd}));
+     auto next_state = core::wrap_tensor(ggml_view_1d(g, delta, ggml_nelements(state.tensor), rows * vd * sizeof(float)),
+@@ -135,7 +139,7 @@
+     z = core::reshape_tensor(ctx, core::ensure_backend_addressable_layout(ctx, z),
+         core::TensorShape::from_dims({rows * config_.value_heads, config_.value_head_dim}));
+     output = core::reshape_tensor(ctx, core::ensure_backend_addressable_layout(ctx, output), z.shape);
+-    output = round(RMSNormModule({config_.value_head_dim, config_.norm_epsilon, true, false}, config_.norm_lowering)
++    output = round(RMSNormModule({config_.value_head_dim, config_.norm_epsilon, true, false})
+         .build(ctx, output, weights.norm));
+     z = round(SiluModule{}.build(ctx, z));
+     output = round(MulModule{}.build(ctx, output, z));
+--- a/src/models/ace_music/assets.cpp
++++ b/src/models/ace_music/assets.cpp
+@@ -25,7 +25,6 @@
+     const auto & rope = value.require("rope_parameters");
+     config.rope_theta = rope.require("rope_theta").as_f32();
+     config.partial_rotary_factor = rope.require("partial_rotary_factor").as_f32();
+-    config.lazy_decode_cache = true;
+     // Some towers omit tokenizer/output-head metadata: they consume embeddings.
+     if (const auto * vocab = value.find("vocab_size"))
+         config.vocab_size = vocab->as_i64();
+--- a/src/models/ace_music/decoder.cpp
++++ b/src/models/ace_music/decoder.cpp
+@@ -32,7 +32,6 @@
+ public:
+     core::ExecutionContext & execution;
+     std::shared_ptr<const Assets> assets;
+-    DecoderImpl implementation;
+     core::BackendWeightStore store;
+     modules::LinearWeights bottleneck_first, bottleneck_second, bottleneck_shortcut;
+     TensorValue alpha, inverse_beta, second_alpha, second_inverse_beta;
+@@ -46,19 +45,12 @@
+     audio::STFTConfig stft;
+     std::vector<float> window;
+ 
+-    Impl(core::ExecutionContext & e, std::shared_ptr<const Assets> a, DecoderImpl selected, int64_t requested_frames)
+-        : execution(e), assets(std::move(a)), implementation(selected),
++    Impl(core::ExecutionContext & e, std::shared_ptr<const Assets> a, int64_t requested_frames)
++        : execution(e), assets(std::move(a)),
+           store(e.backend(), e.backend_type(), "ace_music.decoder.weights", 2 * 1024 * 1024) {
+         tile_frames = requested_frames ? requested_frames : assets->decoder_chunk_frames;
+         if (tile_frames <= assets->decoder_chunk_overlap || tile_frames > assets->decoder_chunk_frames)
+             throw std::invalid_argument("ACE Music decoder_tile_frames must exceed the decoder overlap and not exceed its checkpoint chunk_frames");
+-        if (implementation == DecoderImpl::Cudnn) {
+-            if (e.backend_type() != core::BackendType::Cuda)
+-                throw std::invalid_argument("ACE Music decoder=cudnn requires the CUDA backend");
+-#ifndef GGML_CUDA_CUDNN_CONV2D
+-            throw std::runtime_error("ACE Music decoder=cudnn requires a build with GGML_CUDA_CUDNN_CONV2D=ON");
+-#endif
+-        }
+         const auto & source = *assets->decoder;
+         const auto tensor = [&](const std::string & name) {
+             return store.load_tensor(source, name, assets::TensorStorageType::Native,
+@@ -112,11 +104,7 @@
+         config.kernel_width = shape.dims[3];
+         config.padding_height = config.padding_width = padding;
+         config.use_bias = weights.bias.has_value();
+-        config.cuda_cudnn = implementation == DecoderImpl::Cudnn;
+-        if (ctx.backend_type == core::BackendType::Vulkan)
+-            config.impl = modules::Conv2dImpl::Direct;
+-        config.implicit_gemm = ctx.backend_type == core::BackendType::Metal;
+-        if (ctx.backend_type == core::BackendType::Cuda && !config.cuda_cudnn) {
++        {
+             // Bound im2col storage without changing the decoder's audio windows.
+             constexpr int64_t column_budget = 256 * 1024 * 1024;
+             const auto row_bytes = x.shape.dims[3] * config.in_channels *
+@@ -248,8 +236,15 @@
+                     complex[destination] = values[static_cast<size_t>(t * bins + f)];
+                     complex[destination + 1] = values[static_cast<size_t>((steps + t) * bins + f)];
+                 }
++            // The FFT library's process-wide worker pool joins its threads at
++            // shutdown, which deadlocks during Windows DLL teardown.
++#ifdef _WIN32
++            constexpr size_t fft_threads = 1;
++#else
++            const auto fft_threads = execution.config().threads;
++#endif
+             const auto waveform = audio::ISTFT().compute(complex, window, 1, bins + 1, steps,
+-                samples + assets->hop_size / 2, stft, execution.config().threads);
++                samples + assets->hop_size / 2, stft, fft_threads);
+             for (int64_t i = 0; i < samples; ++i)
+                 stereo[static_cast<size_t>(2 * i + side)] = waveform.values[static_cast<size_t>(i)];
+         }
+@@ -284,9 +279,8 @@
+     }
+ };
+ 
+-Decoder::Decoder(core::ExecutionContext & execution, std::shared_ptr<const Assets> assets, DecoderImpl implementation,
+-                 int64_t tile_frames)
+-    : impl_(std::make_unique<Impl>(execution, std::move(assets), implementation, tile_frames)) {}
++Decoder::Decoder(core::ExecutionContext & execution, std::shared_ptr<const Assets> assets, int64_t tile_frames)
++    : impl_(std::make_unique<Impl>(execution, std::move(assets), tile_frames)) {}
+ Decoder::~Decoder() = default;
+ void Decoder::decode(const std::vector<float> & latent, int64_t start_sample,
+                      const std::function<void(const std::vector<float> &)> & emit) {
+--- a/src/models/ace_music/denoiser.cpp
++++ b/src/models/ace_music/denoiser.cpp
+@@ -4,6 +4,7 @@
+ #include "engine/framework/core/backend_weight_store.h"
+ #include "engine/framework/core/prepared_graph.h"
+ #include "engine/framework/modules/conditioning_modules.h"
++#include "engine/framework/modules/activation_modules.h"
+ #include "engine/framework/modules/linear_module.h"
+ #include "engine/framework/modules/lookup_modules.h"
+ #include "engine/framework/modules/primitive_modules.h"
+@@ -118,8 +119,13 @@
+         auto prefix = modules::ConcatModule({1}).build(ctx, project(ctx, prompt_input, prompt_projection),
+                                                       project(ctx, lyric_input, lyric_projection));
+         prefix = modules::ConcatModule({1}).build(ctx, prefix, null_vocal);
+-        auto time = modules::TimestepEmbeddingModule({256, hidden, 1e-5F, modules::TimestepEmbeddingNorm::None})
+-            .build(ctx, time_input, time_embedding);
++        // ACE uses the cosine/sine timestep MLP without trailing RMS normalization.
++        auto * phase = ggml_mul(ctx.ggml, time_embedding.freqs.tensor, time_input.tensor);
++        auto time = core::wrap_tensor(ggml_concat(ctx.ggml, ggml_cos(ctx.ggml, phase),
++            ggml_sin(ctx.ggml, phase), 0), TensorShape::from_dims({256}));
++        time = modules::LinearModule({256, hidden, true}).build(ctx, time, time_embedding.fc1);
++        time = modules::SiluModule().build(ctx, time);
++        time = modules::LinearModule({hidden, hidden, true}).build(ctx, time, time_embedding.fc2);
+         time = core::reshape_tensor(ctx, time, TensorShape::from_dims({1, 1, hidden}));
+         prefix = modules::ConcatModule({1}).build(ctx, prefix, time);
+         auto x = modules::ConcatModule({1}).build(ctx, prefix, audio);
+--- a/src/models/ace_music/hybrid_stack.cpp
++++ b/src/models/ace_music/hybrid_stack.cpp
+@@ -39,6 +39,7 @@
+ public:
+     modules::Qwen35DecoderConfig config;
+     StackKind kind;
++    ggml_prec precision;
+     core::BackendWeightStore store;
+     modules::GatedDeltaNetModule delta_net;
+     modules::GatedFeedForwardModule feed_forward;
+@@ -50,14 +51,19 @@
+          modules::Qwen35DecoderConfig c, const std::string & prefix,
+          const std::string & norm_name, StackKind k, assets::TensorStorageType storage)
+         : config(std::move(c)), kind(k),
++          precision(k == StackKind::Text &&
++                    assets::resolve_tensor_storage_type(source, prefix + ".embed_tokens.weight", storage) ==
++                        assets::TensorStorageType::F16 ? GGML_PREC_F32 : GGML_PREC_UNDEFINED),
+           store(execution.backend(), execution.backend_type(), "ace_music." + prefix + ".weights", 8 * 1024 * 1024),
+           delta_net({config.hidden_size, config.linear_key_head_dim, config.linear_num_key_heads,
+                      config.linear_value_head_dim, config.linear_num_value_heads,
+-                     config.linear_conv_kernel_dim, config.rms_norm_eps}),
++                     config.linear_conv_kernel_dim, config.rms_norm_eps, false,
++                     modules::GatedDeltaNetQkNorm::L2, 1e-6F, precision}),
+           feed_forward([&] {
+               modules::GatedFeedForwardConfig f;
+               f.hidden_size = config.hidden_size;
+               f.intermediate_size = config.intermediate_size;
++              f.projection_precision = precision;
+               f.activation = modules::GatedFeedForwardActivation::Silu;
+               return f;
+           }()) {
+@@ -123,7 +129,7 @@
+     }
+ 
+     TensorValue project(core::ModuleBuildContext & ctx, const TensorValue & x, const modules::LinearWeights & weights) {
+-        return modules::LinearModule({weights.weight.shape.dims[1], weights.weight.shape.dims[0], false})
++        return modules::LinearModule({weights.weight.shape.dims[1], weights.weight.shape.dims[0], false, precision})
+             .build(ctx, x, weights);
+     }
+ 
+@@ -200,12 +206,13 @@
+             query = rope(ctx, norm(ctx, query, full.query_norm), positions);
+             key = rope(ctx, norm(ctx, key, full.key_norm), positions);
+             if (state.key.valid()) {
+-                result.state.key = modules::FastKVSetRowsModule().build_block(ctx, state.key, key, indices);
+-                result.state.value = modules::FastKVSetRowsModule().build_block(ctx, state.value, value, indices);
++                const modules::FastKVSetRowsModule update({modules::FastKVSetRowsMode::BackendViewOptimized});
++                result.state.key = update.build_block(ctx, state.key, key, indices);
++                result.state.value = update.build_block(ctx, state.value, value, indices);
+                 key = result.state.key;
+                 value = result.state.value;
+             }
+-            mixed = attend(ctx, query, key, value, mask, kind == StackKind::Causal && !state.key.valid());
++            mixed = attend(ctx, query, key, value, mask, kind != StackKind::Diffusion && !state.key.valid());
+             mixed = core::reshape_tensor(ctx, core::ensure_backend_addressable_layout(ctx, mixed),
+                                           TensorShape::from_dims({1, steps, config.heads * config.head_dim}));
+             gate = core::reshape_tensor(ctx, core::ensure_backend_addressable_layout(ctx, gate), mixed.shape);
+--- a/src/models/ace_music/session.cpp
++++ b/src/models/ace_music/session.cpp
+@@ -8,14 +8,14 @@
+ #include "engine/framework/runtime/options.h"
+ #include "engine/framework/runtime/session_base.h"
+ #include "engine/framework/runtime/spec_backed_model.h"
+-#include "engine/framework/runtime/streaming_tts_session.h"
++#include "engine/framework/runtime/streaming_audio.h"
+ #include "engine/framework/sampling/hf_sampler.h"
+ #include "engine/framework/text/utf8.h"
+ 
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
+-#include <functional>
++#include <utility>
+ #include <limits>
+ #include <random>
+ #include <regex>
+@@ -26,8 +26,7 @@
+ 
+ constexpr const char * kFamily = "ace_music";
+ 
+-class Session final : public runtime::RuntimeSessionBase, public runtime::IOfflineVoiceTaskSession,
+-                      public runtime::StreamingTtsSessionBase {
++class Session final : public runtime::RuntimeSessionBase, public runtime::IOfflineVoiceTaskSession {
+     runtime::TaskSpec task_;
+     std::shared_ptr<const Assets> assets_;
+     std::shared_ptr<const model_spec::ModelContract> contract_;
+@@ -49,11 +48,10 @@
+     }
+ 
+     std::vector<int32_t> sample_stage(const std::string & prefix, const std::string & stage,
+-                                     uint64_t seed, int64_t depth, int64_t maximum,
+-                                     const std::function<void(int32_t, bool)> & consume = {}) {
++                                     uint64_t seed, int64_t depth, int64_t maximum) {
+         auto ids = assets_->lm_tokenizer->encode(prefix, true);
+         if (static_cast<int64_t>(ids.size()) + maximum > 24576)
+-            throw runtime::InvalidRequestError("ACE Music prompt and generation exceed the 24576-token context");
++            throw std::invalid_argument("ACE Music prompt and generation exceed the 24576-token context");
+         const auto offset = stage == "music" ? std::min({music_first_, eos_, im_end_}) : 0;
+         const auto count = stage == "music" ? std::max({music_last_, eos_, im_end_}) - offset + 1 : 0;
+         auto scores = lm_->prefill(ids, depth, static_cast<int64_t>(ids.size()) + maximum, offset, count);
+@@ -94,8 +92,6 @@
+             generated.push_back(selected);
+             const bool finished = selected == eos_ || selected == im_end_ ||
+                                   (stage == "plan" && selected == think_end_) || i + 1 == maximum;
+-            if (consume)
+-                consume(selected, finished);
+             if (finished)
+                 break;
+             if (stage == "abc" && assets_->lm_tokenizer->decode(generated).find("</abc>") != std::string::npos)
+@@ -113,7 +109,7 @@
+         : RuntimeSessionBase(options), task_(task), assets_(std::move(assets)), contract_(std::move(contract)) {
+         runtime::validate_spec_backed_session_options(options, *contract_, kFamily, "ACE Music");
+         if (task.task != runtime::VoiceTaskKind::AudioGeneration)
+-            throw runtime::InvalidRequestError("ACE Music requires the gen task");
++            throw std::invalid_argument("ACE Music requires the gen task");
+     }
+     std::string family() const override { return "ace_music"; }
+     runtime::VoiceTaskKind task_kind() const override { return task_.task; }
+@@ -124,24 +120,15 @@
+             auto & execution = execution_context();
+             const auto storage = assets::parse_tensor_storage_type(
+                 runtime::find_option(options().options, {"weight_type"}).value_or("native"));
+-            const char * decoder_default = "ggml";
+-#ifdef GGML_CUDA_CUDNN_CONV2D
+-            if (execution.backend_type() == core::BackendType::Cuda)
+-                decoder_default = "cudnn";
+-#endif
+-            const auto plan = runtime::parse_exec_plan(options().options, "exec_plan",
+-                {{"decoder", decoder_default, {{"ggml", {execution.backend_type()}, {}, {}, {}},
+-                                               {"cudnn", {core::BackendType::Cuda}, {}, {}, {}}}},
+-                 {"text_encoder", "ggml", {{"ggml", {execution.backend_type(), core::BackendType::Cpu}, {}, {}, {}}}}});
+             const auto mem_saver = runtime::parse_bool_option(
+                 runtime::find_option(options().options, {"mem_saver"}).value_or("false"), "mem_saver");
+             auto tile_frames = runtime::parse_int_option(options().options, {"decoder_tile_frames"})
+                 .value_or(assets_->decoder_chunk_frames);
+             if (tile_frames <= assets_->decoder_chunk_overlap || tile_frames > assets_->decoder_chunk_frames)
+-                throw runtime::InvalidRequestError("ACE Music decoder_tile_frames must exceed the decoder overlap and not exceed its checkpoint chunk_frames");
++                throw std::invalid_argument("ACE Music decoder_tile_frames must exceed the decoder overlap and not exceed its checkpoint chunk_frames");
+             std::unique_ptr<core::ExecutionContext> encoder_execution;
+             const auto encoder_backend = mem_saver ? core::BackendType::Cpu :
+-                plan.at("text_encoder").backend.value_or(execution.backend_type());
++                execution.backend_type();
+             if (encoder_backend == core::BackendType::Cpu && execution.backend_type() != core::BackendType::Cpu)
+                 encoder_execution = std::make_unique<core::ExecutionContext>(
+                     core::BackendConfig{core::BackendType::Cpu, 0, execution.config().threads});
+@@ -150,8 +137,7 @@
+             auto lm = std::make_unique<LanguageModel>(execution, assets_, storage);
+             auto encoders = std::make_unique<TextEncoders>(encoder_execution ? *encoder_execution : execution, assets_, storage);
+             auto dit = std::make_unique<Denoiser>(execution, assets_, storage);
+-            auto decoder = std::make_unique<Decoder>(execution, assets_,
+-                plan.at("decoder").impl == "cudnn" ? DecoderImpl::Cudnn : DecoderImpl::Ggml, tile_frames);
++            auto decoder = std::make_unique<Decoder>(execution, assets_, tile_frames);
+             silence_ = assets_->dit->require_f32("silence_latents", {1, 10000, 128});
+             sampling_policy_ = sampling::resolve_torch_cuda_sampling_policy(execution.backend_type(),
+                 execution.config().device, "ace_music.rng", "ACE Music",
+@@ -174,19 +160,11 @@
+ 
+     runtime::TaskResult run(const runtime::TaskRequest & request) override {
+         if (task_.mode != runtime::RunMode::Offline)
+-            throw runtime::InvalidRequestError("ACE Music run requires an offline session");
+-        return generate(request, false);
+-    }
+-
+-private:
+-    runtime::TaskResult generate_stream(const runtime::TaskRequest & request) override { return generate(request, true); }
+-    void reset_stream_state() override {}
+-
+-    runtime::TaskResult generate(const runtime::TaskRequest & request, bool streaming) {
++            throw std::invalid_argument("ACE Music run requires an offline session");
+         require_prepared("ACE Music generation");
+         runtime::validate_spec_backed_request_options(request.options, request.option_arrays, *contract_, "ACE Music");
+-        if (!request.text_input || request.text_input->text.empty() || request.audio_input)
+-            throw runtime::InvalidRequestError("ACE Music requires a caption as text and does not accept audio input");
++        if ((request.input_artifacts.empty() && (!request.text_input || request.text_input->text.empty())) || request.audio_input)
++            throw std::invalid_argument("ACE Music requires a caption as text and does not accept audio input");
+         const auto started = std::chrono::steady_clock::now();
+         const auto seed = runtime::parse_u32_option(request.options, {"seed"}).value_or(42);
+         const auto duration = runtime::parse_positive_finite_float_option(request.options, {"duration_sec"}).value_or(30);
+@@ -195,78 +173,117 @@
+         const auto solver = runtime::find_option(request.options, {"sampler_mode"}).value_or("ab3");
+         const bool score = runtime::parse_bool_option(
+             runtime::find_option(request.options, {"generate_score"}).value_or("false"), "generate_score");
+-        if (duration > 600 || duration < .08 || steps < 1)
+-            throw runtime::InvalidRequestError("ACE Music duration_sec must be 0.08–600 and num_inference_steps must be positive");
+-        auto lyrics = runtime::find_option(request.options, {"lyrics"}).value_or("");
+-        if (lyrics.empty())
+-            lyrics = "[Instrumental]";
+-        const std::string user = "# Caption\n" + request.text_input->text + "\n\n# Lyric\n" + lyrics + "\n";
+-        if (text::utf8_codepoint_count(user, "ACE Music prompt") > 4096)
+-            throw runtime::InvalidRequestError("ACE Music caption and lyrics must fit a 4096-character prompt");
+-        const auto chat = "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n"
+-            "<|im_start|>user\n" + user + "\n\n# Reference\nnone\nuse_abc: " + (score ? "true" : "false") +
+-            "<|im_end|>\n<|im_start|>assistant\n";
+-        std::string plan;
+-        io::ConfigMap metadata;
+-        const auto duration_text = io::json::stringify_number(duration);
+-        for (int attempt = 0; attempt < 5; ++attempt) {
+-            const auto tokens = sample_stage(chat + plan, "plan", seed, depth, 1024);
+-            plan += assets_->lm_tokenizer->decode(tokens);
+-            const auto end = plan.find("</think>");
+-            if (end == std::string::npos)
+-                throw std::runtime_error("ACE Music language model did not close its plan");
+-            plan.resize(end + 8);
+-            const std::regex duration_line(R"((^|\n)duration:[^\n]*)");
+-            std::smatch match;
+-            if (!std::regex_search(plan, match, duration_line) ||
+-                std::regex_replace(match.str(), std::regex(R"(^\s*duration:\s*)"), "") != duration_text) {
+-                size_t cut = match.empty() ? plan.find("</think>") : static_cast<size_t>(match.position());
+-                if (!match.empty() && plan[cut] == '\n')
+-                    ++cut;
+-                plan = plan.substr(0, cut) + "duration: " + duration_text + "\n";
+-                continue;
+-            }
+-            auto body = plan.substr(0, plan.size() - 8);
+-            if (body.rfind("<think>", 0) == 0)
+-                body.erase(0, 7);
+-            metadata = io::yaml::parse_scalar_mapping(body);
+-            break;
+-        }
+-        if (metadata.empty())
+-            throw std::runtime_error("ACE Music failed to produce a complete duration-conditioned plan");
+-        const auto field = [&](const std::string & key) {
+-            const auto found = metadata.find(key);
+-            return found == metadata.end() || found->second.empty() || found->second == "unknown" ? "N/A" : found->second;
+-        };
+-        const auto caption = field("caption") == "N/A" ? request.text_input->text : field("caption");
+-        auto language = runtime::find_option(request.options, {"language"}).value_or("auto");
+-        if (language == "auto")
+-            language = field("language");
+-        language = assets_->lyric_language->resolve(language, lyrics);
+-        const auto prompt = "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n" +
+-            caption + "\n\n# Metas\n- bpm: " + field("bpm") + "\n- timesignature: " + field("timesignature") +
+-            "\n- keyscale: " + field("keyscale") + "\n- duration: " +
+-            std::to_string(static_cast<int64_t>(std::ceil(duration))) + " seconds\n<|endoftext|>\n";
+-        const auto lyric = "# Languages\n" + language + "\n\n# Lyric\n" + lyrics + "<|endoftext|>\n";
+-        auto prefix = chat + plan;
+-        if (score) {
+-            const auto tokens = sample_stage(prefix + "\n<abc>\n", "abc", seed, depth, 8192);
+-            auto abc = assets_->lm_tokenizer->decode(tokens);
+-            const auto end = abc.find("</abc>");
+-            if (end == std::string::npos)
+-                throw std::runtime_error("ACE Music language model did not close its ABC score");
+-            prefix += "\n<abc>\n" + abc.substr(0, end + 6);
+-        }
+-        prefix += "\n\n";
+-        const auto maximum = static_cast<int64_t>(std::floor(duration * 25));
++        if (duration > 600 || duration < .08F || steps < 1)
++            throw std::invalid_argument("ACE Music duration_sec must be 0.08 to 600 and num_inference_steps must be positive");
++        const bool plan_only = runtime::find_option(request.options, {"stop_after"}).value_or("audio") == "semantic";
+         std::vector<int32_t> codes;
++        std::string prompt, lyric;
++        if (!request.input_artifacts.empty()) {
++            const auto & artifact = request.input_artifacts.front();
++            if (plan_only || artifact.id != "ace_music_plan" || artifact.payload.size() > 1024 * 1024)
++                throw std::invalid_argument("Invalid ACE Music render plan");
++            const auto saved = io::json::parse(std::string(
++                reinterpret_cast<const char *>(artifact.payload.data()), artifact.payload.size()));
++            prompt = saved.require("prompt").as_string();
++            lyric = saved.require("lyric").as_string();
++            const auto & frames = saved.require("codes").as_array();
++            if (frames.size() < 2 || frames.size() > 15000 || prompt.size() > 65536 || lyric.size() > 65536)
++                throw std::invalid_argument("Invalid ACE Music plan dimensions");
++            for (const auto & frame : frames) {
++                const double id = frame.as_number();
++                if (!(id >= 0 && id < 32768 && std::floor(id) == id))
++                    throw std::invalid_argument("Invalid ACE Music semantic code");
++                codes.push_back(static_cast<int32_t>(id));
++            }
++        } else {
++            auto lyrics = runtime::find_option(request.options, {"lyrics"}).value_or("");
++            if (lyrics.empty())
++                lyrics = "[Instrumental]";
++            const std::string user = "# Caption\n" + request.text_input->text + "\n\n# Lyric\n" + lyrics + "\n";
++            if (text::utf8_codepoint_count(user, "ACE Music prompt") > 4096)
++                throw std::invalid_argument("ACE Music caption and lyrics must fit a 4096-character prompt");
++            const auto chat = "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n"
++                "<|im_start|>user\n" + user + "\n\n# Reference\nnone\nuse_abc: " + (score ? "true" : "false") +
++                "<|im_end|>\n<|im_start|>assistant\n";
++            std::string plan;
++            io::ConfigMap metadata;
++            const auto duration_text = io::json::stringify_number(duration);
++            for (int attempt = 0; attempt < 5; ++attempt) {
++                const auto tokens = sample_stage(chat + plan, "plan", seed, depth, 1024);
++                plan += assets_->lm_tokenizer->decode(tokens);
++                const auto end = plan.find("</think>");
++                if (end == std::string::npos)
++                    throw std::runtime_error("ACE Music language model did not close its plan");
++                plan.resize(end + 8);
++                const std::regex duration_line(R"((^|\n)duration:[^\n]*)");
++                std::smatch match;
++                if (!std::regex_search(plan, match, duration_line) ||
++                    std::regex_replace(match.str(), std::regex(R"(^\s*duration:\s*)"), "") != duration_text) {
++                    size_t cut = match.empty() ? plan.find("</think>") : static_cast<size_t>(match.position());
++                    if (!match.empty() && plan[cut] == '\n')
++                        ++cut;
++                    plan = plan.substr(0, cut) + "duration: " + duration_text + "\n";
++                    continue;
++                }
++                auto body = plan.substr(0, plan.size() - 8);
++                if (body.rfind("<think>", 0) == 0)
++                    body.erase(0, 7);
++                metadata = io::yaml::parse_scalar_mapping(body);
++                break;
++            }
++            if (metadata.empty())
++                throw std::runtime_error("ACE Music failed to produce a complete duration-conditioned plan");
++            const auto field = [&](const std::string & key) {
++                const auto found = metadata.find(key);
++                return found == metadata.end() || found->second.empty() || found->second == "unknown" ? "N/A" : found->second;
++            };
++            const auto caption = field("caption") == "N/A" ? request.text_input->text : field("caption");
++            auto language = runtime::find_option(request.options, {"language"}).value_or("auto");
++            if (language == "auto")
++                language = field("language");
++            language = assets_->lyric_language->resolve(language, lyrics);
++            prompt = "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n" +
++                caption + "\n\n# Metas\n- bpm: " + field("bpm") + "\n- timesignature: " + field("timesignature") +
++                "\n- keyscale: " + field("keyscale") + "\n- duration: " +
++                std::to_string(static_cast<int64_t>(std::ceil(duration))) + " seconds\n<|endoftext|>\n";
++            lyric = "# Languages\n" + language + "\n\n# Lyric\n" + lyrics + "<|endoftext|>\n";
++            auto prefix = chat + plan;
++            if (score) {
++                const auto tokens = sample_stage(prefix + "\n<abc>\n", "abc", seed, depth, 8192);
++                auto abc = assets_->lm_tokenizer->decode(tokens);
++                const auto end = abc.find("</abc>");
++                if (end == std::string::npos)
++                    throw std::runtime_error("ACE Music language model did not close its ABC score");
++                prefix += "\n<abc>\n" + abc.substr(0, end + 6);
++            }
++            prefix += "\n\n";
++            const auto maximum = static_cast<int64_t>(std::floor(duration * 25.0F));
++            for (const auto id : sample_stage(prefix, "music", uint64_t(seed) + 1, depth, maximum)) {
++                if (id >= music_first_ && id <= music_last_) codes.push_back(id - music_first_);
++            }
++            if (codes.size() < 2)
++                throw std::runtime_error("ACE Music language model generated fewer than two music frames");
++        }
++
++        runtime::TaskResult result;
++        if (plan_only) {
++            io::json::Value::Array frames;
++            frames.reserve(codes.size());
++            for (const auto id : codes) frames.push_back(io::json::Value::make_number(id));
++            auto saved = io::json::Value::make_object({
++                {"prompt", io::json::Value::make_string(prompt)},
++                {"lyric", io::json::Value::make_string(lyric)},
++                {"codes", io::json::Value::make_array(std::move(frames))}});
++            result.output_artifacts.push_back(runtime::make_text_artifact(
++                runtime::ArtifactKind::Custom, "ace_music_plan", io::json::stringify(saved)));
++            return result;
++        }
+         const auto text = encoders_->encode(prompt, lyric);
+-        runtime::TaskResult result;
+         result.audio_output = runtime::AudioBuffer{48000, 2, {}};
+         std::vector<float> retained, pending;
+         int64_t committed = 0;
+         bool first_audio = true;
+-        const auto publish = [&](std::vector<float> samples, bool final) {
++        const auto publish = [&](std::vector<float> samples) {
+             if (samples.empty())
+                 return;
+             if (first_audio) {
+@@ -275,31 +292,13 @@
+             }
+             runtime::AudioBuffer packet{48000, 2, std::move(samples)};
+             runtime::append_audio_buffer(*result.audio_output, packet);
+-            if (streaming && stream_event_sink()) {
+-                runtime::StreamEvent event;
+-                event.audio_output = std::move(packet);
+-                event.is_final = final;
+-                stream_event_sink()(event);
+-            }
+         };
+-        sample_stage(prefix, "music", uint64_t(seed) + 1, depth, maximum, [&](int32_t id, bool final) {
+-            if (id >= music_first_ && id <= music_last_)
+-                codes.push_back(id - music_first_);
+-            if (final && codes.size() < 2)
+-                throw std::runtime_error("ACE Music language model generated fewer than two music frames");
+-            const auto previous = static_cast<int64_t>(retained.size() / 128);
+-            const auto overlap = std::min<int64_t>(previous, 256);
+-            const auto start = previous - overlap;
+-            if (!final && static_cast<int64_t>(codes.size()) < start + 768)
+-                return;
+-            if (static_cast<int64_t>(codes.size()) == previous) {
+-                if (final) {
+-                    publish(std::move(pending), true);
+-                    pending.clear();
+-                }
+-                return;
+-            }
+-            const auto end = std::min<int64_t>(static_cast<int64_t>(codes.size()), start + 768);
++        // Offline rendering shares the exact same windows for fresh and imported codes.
++        const auto total = static_cast<int64_t>(codes.size());
++        for (int64_t start = 0; start < total; start += 512) {
++            const auto end = std::min<int64_t>(total, start + 768);
++            const bool final = end == total;
++            const int64_t overlap = start == 0 ? 0 : 256;
+             RenderRequest window;
+             window.music_tokens.assign(codes.begin() + start, codes.begin() + end);
+             window.reference.assign(retained.begin() + start * 128, retained.end());
+@@ -322,7 +321,7 @@
+                         pcm[2 * i + channel] = (1 - weight) * pending[2 * frame + channel] + weight * pcm[2 * i + channel];
+                 }
+                 const auto count = std::min(pcm.size(), offset < stable_samples ? stable_samples - offset : size_t{0});
+-                publish({pcm.begin(), pcm.begin() + count}, final && offset + count == stable_samples);
++                publish({pcm.begin(), pcm.begin() + count});
+                 next_pending.insert(next_pending.end(), pcm.begin() + count, pcm.end());
+                 offset += pcm.size();
+             });
+@@ -330,7 +329,8 @@
+             committed = stable_end * 1920;
+             retained.resize(static_cast<size_t>(start * 128));
+             retained.insert(retained.end(), latent.begin(), latent.end());
+-        });
++            if (final) break;
++        }
+         debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(started));
+         debug::trace_log_scalar("ace_music.audio.frames", codes.size());
+         return result;
+--- a/src/models/ace_music/text_encoders.cpp
++++ b/src/models/ace_music/text_encoders.cpp
+@@ -1,31 +1,73 @@
+ #include "engine/models/ace_music/text_encoders.h"
+ 
++#include "engine/models/ace_music/hybrid_stack.h"
++#include "engine/framework/core/backend_weight_store.h"
++#include "engine/framework/core/prepared_graph.h"
++#include "engine/framework/modules/lookup_modules.h"
++
++#include <algorithm>
++#include <limits>
++#include <numeric>
+ #include <stdexcept>
+ 
+ namespace engine::models::ace_music {
+-namespace {
+ 
+-modules::Qwen35DecoderConfig encoder_config(const Assets & assets, const std::string & prefix,
+-                                           assets::TensorStorageType storage) {
+-    auto config = assets.text_encoder;
+-    config.weight_prefix = prefix;
+-    config.lm_head_prefix.clear();
+-    config.tie_word_embeddings = false;
+-    if (assets::resolve_tensor_storage_type(*assets.dit, prefix + ".embed_tokens.weight", storage) ==
+-        assets::TensorStorageType::F16)
+-        config.projection_precision = GGML_PREC_F32;
+-    return config;
+-}
++// The text towers only need a causal forward pass. Reuse the music LM's
++// Qwen3.5 layers without its recurrent loop, decode cache or output head.
++struct TextEncoders::Tower {
++    core::ExecutionContext & execution;
++    const modules::Qwen35DecoderConfig & config;
++    HybridStack stack;
++    core::BackendWeightStore store;
++    core::TensorValue embedding;
+ 
+-} // namespace
++    Tower(core::ExecutionContext & e, const Assets & assets, const std::string & name,
++          assets::TensorStorageType storage)
++        : execution(e), config(assets.text_encoder),
++          stack(e, *assets.dit, config, name, name + ".norm", StackKind::Text, storage),
++          store(e.backend(), e.backend_type(), name + ".embedding", 1024 * 1024) {
++        embedding = store.load_tensor(*assets.dit, name + ".embed_tokens.weight", storage,
++                                      {config.vocab_size, config.hidden_size});
++        store.upload();
++    }
++
++    std::vector<float> encode(const std::vector<int32_t> & ids) {
++        using core::TensorShape;
++        const int64_t n = ids.size();
++        core::PreparedGraph graph(execution, {"ace_music.text", 64 * 1024 * 1024, 65536});
++        auto & ctx = graph.build_context();
++        auto tokens = core::make_tensor(ctx, GGML_TYPE_I32, TensorShape::from_dims({n}));
++        auto positions = core::make_tensor(ctx, GGML_TYPE_I32, tokens.shape);
++        auto mask = core::make_tensor(ctx, GGML_TYPE_F16, TensorShape::from_dims({1, 1, n, n}));
++        for (const auto & input : {tokens, positions, mask}) ggml_set_input(input.tensor);
++        auto x = modules::EmbeddingModule({config.vocab_size, config.hidden_size}).build(ctx, tokens, embedding);
++        x = core::reshape_tensor(ctx, x, TensorShape::from_dims({1, n, config.hidden_size}));
++        for (int64_t i = 0; i < config.layers; ++i)
++            x = stack.layer(ctx, i, x, positions, mask).hidden;
++        x = stack.normalize(ctx, x);
++        ggml_set_output(x.tensor);
++        ggml_build_forward_expand(graph.graph(), x.tensor);
++        graph.allocate();
++        std::vector<int32_t> indices(n);
++        std::iota(indices.begin(), indices.end(), 0);
++        std::vector<float> causal(n * n, -std::numeric_limits<float>::infinity());
++        for (int64_t i = 0; i < n; ++i)
++            std::fill_n(causal.begin() + i * n, i + 1, 0.0f);
++        core::write_tensor_i32(tokens, ids);
++        core::write_tensor_i32(positions, indices);
++        core::write_tensor_float(mask, causal);
++        graph.compute();
++        return core::read_tensor_f32(x.tensor);
++    }
++};
+ 
+ TextEncoders::TextEncoders(core::ExecutionContext & execution, std::shared_ptr<const Assets> assets,
+                            assets::TensorStorageType storage)
+     : assets_(std::move(assets)),
+-      prompt_(assets_->dit, encoder_config(*assets_, "prompt_encoder", storage), execution,
+-              256 * 1024 * 1024, 8 * 1024 * 1024, storage),
+-      lyrics_(assets_->dit, encoder_config(*assets_, "lyrics_encoder", storage), execution,
+-              256 * 1024 * 1024, 8 * 1024 * 1024, storage) {}
++      prompt_(std::make_unique<Tower>(execution, *assets_, "prompt_encoder", storage)),
++      lyrics_(std::make_unique<Tower>(execution, *assets_, "lyrics_encoder", storage)) {}
++
++TextEncoders::~TextEncoders() = default;
+ 
+ TextConditioning TextEncoders::encode(const std::string & prompt, const std::string & lyrics) {
+     auto prompt_ids = assets_->dit_tokenizer->encode(prompt, true);
+@@ -40,8 +82,8 @@
+     TextConditioning result;
+     result.prompt_tokens = static_cast<int64_t>(prompt_ids.size());
+     result.lyric_tokens = static_cast<int64_t>(lyric_ids.size());
+-    result.prompt = prompt_.forward_embeddings(prompt_.token_embedding(prompt_ids), result.prompt_tokens).hidden;
+-    result.lyrics = lyrics_.forward_embeddings(lyrics_.token_embedding(lyric_ids), result.lyric_tokens).hidden;
++    result.prompt = prompt_->encode(prompt_ids);
++    result.lyrics = lyrics_->encode(lyric_ids);
+     return result;
+ }
+ 

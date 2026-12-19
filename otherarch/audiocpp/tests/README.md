@@ -1,7 +1,15 @@
-# Offline ACE Music graph compatibility probe
+# ACE Music checks
+
+With a local KoboldCpp server running an ACE Music V1 Flash GGUF on port
+5001, run `python otherarch/audiocpp/tests/ace_music.py`. Use `--port` to
+select another local port. This submits a four-second song request with lyrics,
+checks the plan's code range and length, renders stereo PCM and reuses the
+same plan for mono MP3.
+
+## Offline graph compatibility probe
 
 The standalone test uses the vendored Audio.cpp backend and KoboldCpp GGML.
-The compatibility header is outside the normal build and sync trees.
+The compatibility header is included by the ACE Music build and lives outside the sync tree.
 It covers the single-backend calls used by ACE Music at Audio.cpp d5d3981d.
 The offline model uses independent graphs with persistent state. Scheduler
 regions, graph slicing, and a separate MoE runtime are unnecessary for this

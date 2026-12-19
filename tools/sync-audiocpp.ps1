@@ -2,9 +2,10 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $SourceRoot,
 
-    [ValidateSet("supertonic", "yue2", "sheetsage2", "qwen3_asr", "audio8_asr", "sense_asr", "mms_forced_aligner", "fish_audio", "maya1", "chatterbox", "chatterbox_turbo", "kitten_tts2", "soprano_tts", "cosyvoice3", "pocket_tts", "vibevoice", "voxcpm2", "voxcpm1", "omnivoice", "breeze_tts", "ming3_tts", "neutts", "tiny_voca", "qwen3_tts", "all")]
+    [ValidateSet("supertonic", "yue2", "sheetsage2", "qwen3_asr", "audio8_asr", "sense_asr", "mms_forced_aligner", "fish_audio", "maya1", "chatterbox", "chatterbox_turbo", "kitten_tts2", "soprano_tts", "cosyvoice3", "pocket_tts", "vibevoice", "voxcpm2", "voxcpm1", "omnivoice", "breeze_tts", "ming3_tts", "neutts", "tiny_voca", "ace_music", "qwen3_tts", "all")]
     [string[]] $Component = @("all"),
 
+    [string] $GitExecutable = "git",
     [switch] $ModelSourcesOnly
 )
 
@@ -591,11 +592,55 @@ foreach ($name in $Component) {
         [void] $selected.Add("breeze_tts")
         [void] $selected.Add("ming3_tts")
         [void] $selected.Add("neutts")
+        Write-Warning "Sync ace_music separately with -ModelSourcesOnly from an Audio.cpp Git checkout."
         # tiny_voca uses a separate pinned revision. Sync it independently.
         Write-Warning "Sync tiny_voca separately from f79c8806 with -ModelSourcesOnly."
         [void] $selected.Add("qwen3_tts")
     } else {
         [void] $selected.Add($name)
+    }
+}
+
+# ACE Music needs a different framework revision than the other families.
+# Stage only its pinned files, and verify the compatibility patch before copying.
+if ($selected.Contains("ace_music")) {
+    if (-not $ModelSourcesOnly -or $selected.Count -ne 1) {
+        throw "Sync ace_music alone with -ModelSourcesOnly."
+    }
+    $revision = "453520877bd85f59703336fb9ca33ce11ecc8291"
+    $paths = @(
+        "model_specs/ace_music.json",
+        "include/engine/models/ace_music",
+        "src/models/ace_music",
+        "include/engine/framework/modules/gated_delta_net_module.h",
+        "src/framework/modules/gated_delta_net_module.cpp"
+    )
+    $stage = Join-Path ([IO.Path]::GetTempPath()) ("kcpp-ace-" + [guid]::NewGuid())
+    $archive = Join-Path $stage "upstream.zip"
+    $snapshot = Join-Path $stage "source"
+    $patch = Join-Path $stage "ace_music.patch"
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    try {
+        & $GitExecutable -C $sourceRoot -c core.autocrlf=false archive --format=zip -o $archive $revision -- @paths
+        if ($LASTEXITCODE) { throw "Cannot export Audio.cpp $revision from $sourceRoot" }
+        Expand-Archive -LiteralPath $archive -DestinationPath $snapshot
+        $diff = [IO.File]::ReadAllText((Join-Path $repoRoot "otherarch/audiocpp/patches/ace_music.patch"))
+        [IO.File]::WriteAllText($patch, $diff.Replace("`r`n", "`n"), $utf8)
+        & $GitExecutable -C $snapshot apply $patch
+        if ($LASTEXITCODE) { throw "ACE Music compatibility patch failed" }
+        $sourceRoot = $snapshot
+        foreach ($path in $paths) {
+            if (Test-Path -LiteralPath (Join-Path $sourceRoot $path) -PathType Container) {
+                Copy-AudioCppTree $path
+            } else {
+                Copy-AudioCppFile $path
+            }
+        }
+    } finally {
+        if ((Resolve-Path -LiteralPath $stage).Path -eq [IO.Path]::GetFullPath($stage)) {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
     }
 }
 
@@ -1086,4 +1131,6 @@ foreach ($loader in $transcriptionLoaders) {
     $utf8WithoutBom)
 
 Write-Host "Synchronized Audio.cpp components [$($selected -join ', ')] into $vendorRoot"
-Write-Host "Reapply and review files in otherarch/audiocpp/patches after every synchronization."
+if (-not $selected.Contains("ace_music")) {
+    Write-Host "Reapply and review files in otherarch/audiocpp/patches after every synchronization."
+}

@@ -16,6 +16,7 @@ target_include_directories(audiocpp
         ${AUDIOCPP_ROOT}/include
         ${AUDIOCPP_ROOT}/generated
     PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/compat
         ${AUDIOCPP_ROOT}/external/cJSON
         ${AUDIOCPP_ROOT}/external/llama_tokenizer
         ${AUDIOCPP_ROOT}/external/libyaml/include

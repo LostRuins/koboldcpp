@@ -34,6 +34,15 @@ Run the repository script against an Audio.cpp checkout or source snapshot:
 ./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component yue2 -ModelSourcesOnly
 ```
 
+Sync `ace_music` separately from an Audio.cpp Git checkout with history.
+The script exports revision `453520877bd85f59703336fb9ca33ce11ecc8291`
+and applies `patches/ace_music.patch` in a temporary directory. It leaves the
+source checkout untouched. Use `-GitExecutable` if Git is outside PATH.
+
+```powershell
+./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component ace_music -ModelSourcesOnly
+```
+
 Sync `tiny_voca` separately from Audio.cpp commit
 `f79c88068a37319eaee105108a1941e471dea8a7` in a separate checkout.
 This revision includes the optimized waveform head and standalone Dizione
@@ -66,6 +75,10 @@ exact upstream commit cannot be recorded until a real checkout is supplied.
 - `supertonic`: offline generation through `otherarch/tts_adapter.cpp`, with
   GGUF and safetensors-package discovery, all ten built-in voices, language,
   seed, and the existing WAV/MP3 output path.
+- `ace_music` supports ACE Music V1 Flash offline generation with captions,
+  optional lyrics, an optional ABC planning stage, and 48 kHz stereo audio.
+  One self-contained GGUF supplies all components. Reference audio, streaming
+  and batching are unsupported.
 - `yue2`: generation through `otherarch/acestep/music_adapter.cpp`. The
   existing planner call stops after ABC/semantic generation and returns a
   self-contained continuation JSON; the render call consumes it and runs NAR
@@ -137,6 +150,27 @@ Pass a Supertonic GGUF file, or the root of its safetensors package, as the
 normal TTS model path. `custom_speaker_voice` accepts `M1` through `M5` and `F1`
 through `F5`; speaker seeds 1 through 10 map to the same presets when no custom
 voice is supplied.
+
+Pass an [ACE Music V1 Flash GGUF](https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF)
+as `--musicllm` alone. The model is identified by its embedded family,
+`ace_music`. See the [model license](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE)
+for the terms covering these weights. The GGUF is not distributed with KoboldCpp.
+
+Send a request to `/api/extra/music/generate` for direct audio output.
+Leave lyrics empty for instrumental music.
+
+```json
+{"caption":"Acoustic piano and brushed drums","duration_sec":15,"seed":42}
+```
+
+To reuse a plan, send the same request to `/api/extra/music/prepare` and
+pass the returned JSON to `/api/extra/music/generate`. Its `ace_music_plan`
+contains the formatted text conditions and 25 Hz semantic codes. Replan
+after changing the caption, lyrics, language, duration or loop depth. You
+can change `num_inference_steps` (default 15), `sampler_mode` (`ab3` or
+`euler`), `stereo` and `use_mp3` without replanning. `--musiclowvram` runs
+the text encoders on CPU and caps decoder tiles at 64 frames. The language
+model, diffusion and decoder weights remain resident.
 
 Pass the YuE2 model GGUF as `musicllm_filename` (`--musicllm`) and its VAE GGUF
 as `musicvae_filename` (`--musicvae`). KoboldCpp supplies the Qwen tokenizer

@@ -1,3 +1,232 @@
+    {"ace_music", R"AUDIOCPP_SPEC({
+  "schema_version": 1,
+  "family": "ace_music",
+  "display_name": "ACE Music V1 Flash",
+  "description": "Text-conditioned music and singing with a looped hybrid language model, flow-matching DiT and stereo spectral decoder.",
+  "category": "audio_generation",
+  "status": "experimental",
+  "tasks": [
+    "music"
+  ],
+  "modes": [
+    "offline"
+  ],
+  "languages": [
+    "auto"
+  ],
+  "options": {
+    "request": [
+      {
+        "name": "stop_after",
+        "type": "enum",
+        "description": "Return a render plan or complete the song.",
+        "values": ["semantic", "audio"],
+        "default": "audio",
+        "required": false
+      },
+      {
+        "name": "lyrics",
+        "type": "string",
+        "description": "Lyrics with optional section labels; empty selects instrumental music.",
+        "required": false
+      },
+      {
+        "name": "duration_sec",
+        "type": "float",
+        "description": "Requested music duration in seconds.",
+        "min": 0.08,
+        "max": 600,
+        "default": 30,
+        "required": false
+      },
+      {
+        "name": "language",
+        "type": "string",
+        "description": "Lyric language code; auto uses the model's plan, with zxx for instrumental music.",
+        "default": "auto",
+        "required": false
+      },
+      {
+        "name": "generate_score",
+        "type": "bool",
+        "description": "Generate an ABC score before the music-token stage.",
+        "default": false,
+        "required": false
+      },
+      {
+        "name": "seed",
+        "type": "int",
+        "description": "Generation seed.",
+        "min": 0,
+        "max": 4294967295,
+        "default": 42,
+        "required": false
+      },
+      {
+        "name": "num_inference_steps",
+        "type": "int",
+        "description": "Flow solver intervals.",
+        "min": 1,
+        "default": 15,
+        "required": false
+      },
+      {
+        "name": "sampler_mode",
+        "type": "enum",
+        "description": "Flow integration method.",
+        "values": [
+          "euler",
+          "ab3"
+        ],
+        "default": "ab3",
+        "required": false
+      },
+      {
+        "name": "loop_depth",
+        "type": "int",
+        "description": "Number of visits to the shared language-model core, each with independent cache state.",
+        "min": 1,
+        "max": 3,
+        "default": 2,
+        "required": false
+      }
+    ],
+    "session": [
+      {
+        "name": "mem_saver",
+        "type": "bool",
+        "description": "Shortcut for CPU text encoding and waveform decoder tiles capped at 64 latent frames.",
+        "default": false,
+        "required": false
+      },
+      {
+        "name": "decoder_tile_frames",
+        "type": "int",
+        "description": "Waveform decoder tile length in latent frames, including its 32-frame context overlap. Smaller tiles reduce activation memory. mem_saver caps this value at 64.",
+        "min": 33,
+        "max": 128,
+        "default": 128,
+        "required": false
+      },
+      {
+        "name": "weight_type",
+        "type": "enum",
+        "description": "Weight storage; native retains package precision.",
+        "preset": "weight_type_full",
+        "default": "native",
+        "required": false
+      }
+    ],
+    "load": []
+  },
+  "package_defaults": {
+    "download": {
+      "kind": "huggingface_snapshot",
+      "repo": "audio-cpp/ACE-Music-V1-Flash-GGUF",
+      "revision": "main",
+      "gated": false
+    }
+  },
+  "packages": [
+    {
+      "id": "ace_music_v1_flash_q8_0",
+      "display_name": "ACE Music V1 Flash Q8_0",
+      "format": "gguf",
+      "precision": "q8_0",
+      "target_directory": "ACE-Music-V1-Flash-GGUF",
+      "files": [
+        "ace-music-v1-flash-q8_0.gguf"
+      ],
+      "default": true
+    },
+    {
+      "id": "ace_music_v1_flash_q4_0",
+      "display_name": "ACE Music V1 Flash Q4_0",
+      "format": "gguf",
+      "precision": "q4_0",
+      "target_directory": "ACE-Music-V1-Flash-GGUF",
+      "files": [
+        "ace-music-v1-flash-q4_0.gguf"
+      ]
+    },
+    {
+      "id": "ace_music_v1_flash_f16",
+      "display_name": "ACE Music V1 Flash F16",
+      "format": "gguf",
+      "precision": "f16",
+      "target_directory": "ACE-Music-V1-Flash-GGUF",
+      "files": [
+        "ace-music-v1-flash-f16.gguf"
+      ]
+    }
+  ],
+  "dependencies": [],
+  "capabilities": {
+    "music": [
+      "instrumental",
+      "lyrics"
+    ]
+  },
+  "ui": {
+    "recommended_package": "ace_music_v1_flash_q8_0",
+    "tags": [
+      "Music",
+      "GGUF"
+    ],
+    "docs": [
+      "docs/models/ace_music.md"
+    ]
+  },
+  "sources": [
+    {
+      "format": "gguf",
+      "roots": {
+        "model": ".",
+        "weights": "$gguf"
+      },
+      "files": {
+        "config": "model:config.json",
+        "language_config": "model:lyric_language.json",
+        "lm_config": "model:lm/config.json",
+        "lm_tokenizer": "model:lm/tokenizer.json",
+        "lm_tokenizer_config": "model:lm/tokenizer_config.json",
+        "loop_config": "model:lm/loop/config.json",
+        "dit_config": "model:dit/config.json",
+        "dit_tokenizer": "model:dit/tokenizer/tokenizer.json",
+        "dit_tokenizer_config": "model:dit/tokenizer/tokenizer_config.json",
+        "decoder_config": "model:decoder/config.json"
+      },
+      "tensors": {
+        "lm": {
+          "source": "weights:",
+          "prefix": "lm"
+        },
+        "loop": {
+          "source": "weights:",
+          "prefix": "loop"
+        },
+        "dit": {
+          "source": "weights:",
+          "prefix": "dit"
+        },
+        "decoder": {
+          "source": "weights:",
+          "prefix": "decoder"
+        },
+        "language": {
+          "source": "weights:",
+          "prefix": "language"
+        }
+      }
+    }
+  ],
+  "runtime": {
+    "tags": [
+      "gguf"
+    ]
+  }
+}
+)AUDIOCPP_SPEC"},
     {"audio8_asr", R"AUDIOCPP_SPEC({
   "family": "audio8_asr",
   "display_name": "Audio8-ASR-0.1B",
