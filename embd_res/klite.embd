@@ -2085,7 +2085,7 @@ Current version indicated by LITEVER below.
       box-shadow: 0 4px 8px rgba(0,0,0,0.15);
       display:none;
       flex-direction: column;
-      min-width: 100px;
+      min-width: 120px;
       padding: 4px;
     }
 	.branchmenu button {
@@ -28579,6 +28579,34 @@ Current version indicated by LITEVER below.
 	{
 		corpo_retry_chunk(idx);
 	}
+	function classic_branch_turn(idx)
+	{
+		if(synchro_pending_stream != "" || pending_response_id != "") { return; }
+		let currctx = concat_gametext(false, "", "", "", false);
+		let turns = repack_instruct_history(replace_instruct_placeholders(currctx), true);
+		if(!turns[idx]) { return; }
+
+		let history = [];
+		for(let i=0;i<=idx;++i)
+		{
+			let turn = turns[i];
+			if(!turn.msg) { continue; }
+			let start = turn.issystem ? get_instructsysplaceholder() :
+				(turn.myturn ? get_instructstartplaceholder() : get_instructendplaceholder());
+			let end = "";
+			if(localsettings.separate_end_tags)
+			{
+				end = turn.issystem ? get_instructsysplaceholder_end() :
+					(turn.myturn ? get_instructstartplaceholder_end() : get_instructendplaceholder_end());
+			}
+			history.push(start + turn.msg + end);
+		}
+		if(turns[idx].myturn && history.length)
+		{
+			history[history.length-1] += get_instructendplaceholder();
+		}
+		clone_new_branch(history);
+	}
 	function copy_turn(idx, allow_blank=false)
 	{
 		let chatunits = [];
@@ -28624,6 +28652,10 @@ Current version indicated by LITEVER below.
 		popcontent += `<button type="button" onclick="copy_turn(${idx}, true)">Copy Turn</button>`;
 		popcontent += `<button type="button" onclick="classic_delete_turn(${idx})">Delete Turn</button>`;
 		popcontent += `<button type="button" onclick="classic_retry_turn(${idx})">Retry Turn</button>`;
+		if(alt_gametext_branches.length < max_branches)
+		{
+			popcontent += `<button type="button" onclick="classic_branch_turn(${idx})">Branch Turn</button>`;
+		}
 		popcontent += `<button type="button" onclick="">Cancel</button>`;
 		popupMenu.innerHTML = popcontent;
 
@@ -31044,7 +31076,7 @@ Current version indicated by LITEVER below.
 		}
 	}
 
-	function clone_new_branch()
+	function clone_new_branch(history = null)
 	{
 		if(!allow_redo_undo())
 		{
@@ -31057,9 +31089,8 @@ Current version indicated by LITEVER below.
 			{
 				alt_gametext_branches.push(null);
 			}
-			let newbranch = gametext_arr.slice();
-			alt_gametext_branches.push(newbranch);
-			switch_branch(alt_gametext_branches.length-1,false);
+			alt_gametext_branches.push(history !== null ? history : gametext_arr.slice());
+			switch_branch(alt_gametext_branches.length-1,history !== null);
 		}
 		refresh_branches();
 	}

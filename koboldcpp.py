@@ -6922,6 +6922,13 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                         if tcarg is not None and not isinstance(tcarg, str):
                             tc["function"]["arguments"] = json.dumps(tcarg)
                     recvtxt = extract_toolcall_prose_prefix_content(strip_address_headers(recvtxt))
+                    # A tool call can end reasoning without a separate closing tag.
+                    if recvtxt and not reasoningtxt and api_format in (4, 8, 9):
+                        for pair in thinkformats:
+                            if recvtxt.startswith(pair["start"]):
+                                reasoningtxt = recvtxt[len(pair["start"]):]
+                                recvtxt = None
+                                break
                     currfinishreason = "tool_calls"
                     utfprint(f"\nExecute Toolcall: {json.dumps(tool_calls)}",1)
         if recvtxt:
