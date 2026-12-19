@@ -8,7 +8,6 @@
 #include "core/util.h"
 #include "executor.h"
 #include "model_value.h"
-#include "weights/memory_budget.h"
 
 namespace sd::dgl {
     static constexpr size_t MiB = 1024ULL * 1024;
@@ -75,8 +74,8 @@ namespace sd::dgl {
         place_models();
         if (!models_.empty()) {
             LOG_VERBOSE("auto-fit plan: %zu models, %zu phases, %.2f MiB RAM for weights", models_.size(), graph.phases.size(), ram_budget_ / double(MiB));
-            for (const auto& [device, bytes] : budgets_)
-                LOG_VERBOSE("  %s: available weight/compute budget %.2f MiB", device_names_.at(device).c_str(), bytes / double(MiB));
+            for (const auto& [device, budget] : budgets_)
+                LOG_VERBOSE("  %s: available weight/compute budget %.2f MiB", budget.name.c_str(), budget.bytes / double(MiB));
             for (const auto& entry : models_) {
                 const auto& memory = entry.memory;
                 const auto compute = memory.compute_backends.empty() ? "(none)" : ggml_backend_name(memory.compute_backends.front());
@@ -152,7 +151,6 @@ namespace sd::dgl {
     void RunPlan::update_budgets() {
         SDBackendManager backends(state_.context.backends);
         budgets_.clear();
-        device_names_.clear();
         const auto& models = *state_.context.models;
         ram_budget_        = models.available_ram_for_fit().weights;
         // GPU budgets only steer modules computed on a GPU. Querying a GPU's memory creates its
@@ -166,9 +164,7 @@ namespace sd::dgl {
         for (const auto& budget : sd::weights::gpu_device_budgets(models.max_vram(), [&](auto device, auto free, auto total) {
                  return models.available_vram_for_fit(backends.existing_backend(device), free, total);
              })) {
-            const auto key     = sd::weights::physical_device_key(budget.device);
-            budgets_[key]      = budget.bytes;
-            device_names_[key] = budget.name;
+            budgets_[sd::weights::physical_device_key(budget.device)] = budget;
         }
     }
 
@@ -272,7 +268,7 @@ namespace sd::dgl {
             for (const auto& [device, reserve] : current.reserve) {
                 const auto params = current.params.find(device);
                 const auto need   = add_size(params == current.params.end() ? 0 : params->second, reserve);
-                const auto budget = budgets_.at(device);
+                const auto budget = budgets_.at(device).bytes;
                 overflow          = add_size(overflow, need > budget ? need - budget : 0);
             }
             return overflow <= ram_budget_;
@@ -285,12 +281,13 @@ namespace sd::dgl {
             std::string best;
             size_t best_free = 0;
             for (const auto& [device, budget] : budgets_) {
-                if (device == device_of(entry))
+                // An integrated GPU shares the RAM that this move is meant to free.
+                if (device == device_of(entry) || ggml_backend_dev_type(budget.device) == GGML_BACKEND_DEVICE_TYPE_IGPU)
                     continue;
                 const auto params  = others.params.count(device) ? others.params.at(device) : 0;
                 const auto reserve = std::max(others.reserve.count(device) ? others.reserve.at(device) : 0, entry.reserve);
                 const auto used    = add_size(params, reserve);
-                const auto free    = budget > used ? budget - used : 0;
+                const auto free    = budget.bytes > used ? budget.bytes - used : 0;
                 if (entry.memory.params_bytes <= free && (best.empty() || free > best_free)) {
                     best      = device;
                     best_free = free;
@@ -329,7 +326,7 @@ namespace sd::dgl {
             if (chosen == moves.end())
                 chosen = moves.begin();
             tried.insert(chosen->first);
-            move_model(chosen->first, device_names_.at(chosen->second));
+            move_model(chosen->first, budgets_.at(chosen->second).name);
         }
     }
 

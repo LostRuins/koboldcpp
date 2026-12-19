@@ -181,9 +181,13 @@ namespace sd::dgl {
     }
 
     Value vae_decode(Values& args, RunState&) {
-        auto& engine = *object<VAE>(args, "vae");
-        auto output  = ops::decode_vae(engine, float_tensor(args, "latent"), vae_options(args));
-        return get_string(args, "dtype") == "f32" ? tensor_value(std::move(output)) : image_to_u8(output);
+        auto& engine    = *object<VAE>(args, "vae");
+        const bool fp32 = get_string(args, "dtype") == "f32";
+        sd::Tensor<uint8_t> packed;
+        auto output = ops::decode_vae(engine, float_tensor(args, "latent"), vae_options(args), fp32 ? nullptr : &packed);
+        if (!packed.empty())
+            return Value::object(make_tensor(std::move(packed)));
+        return fp32 ? tensor_value(std::move(output)) : image_to_u8(output);
     }
 
     Value latent_shape(Values& args, RunState&) {
