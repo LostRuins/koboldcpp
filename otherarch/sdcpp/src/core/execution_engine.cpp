@@ -1139,6 +1139,11 @@ namespace sd {
         if (session.executing_ || task.graph == nullptr || !start(session)) {
             return {};
         }
+        // Backend cleanup can throw before the runner's guard discards the graph.
+        struct ExecutionGuard {
+            bool& executing;
+            ~ExecutionGuard() { executing = false; }
+        } guard{session.executing_};
         session.executing_ = true;
         ComputeResult result;
         try {
@@ -1165,7 +1170,6 @@ namespace sd {
             result.output = {};
             session.workspace_.release();
         }
-        session.executing_ = false;
         sync_residency(session);
         return result;
     }

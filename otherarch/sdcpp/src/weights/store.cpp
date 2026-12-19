@@ -95,8 +95,15 @@ namespace sd::weights {
         }
     }
 
+    void ParamsStorageBlock::wait_for_readers() {
+        pin.wait_upload();
+        if (auto event = last_use.lock())
+            ggml_backend_event_synchronize(event.get());
+        last_use.reset();
+    }
+
     void WeightStore::replace_storage_buffer(ParamsStorageBlock& block, ggml_backend_buffer_t buffer, ggml_backend_t location) {
-        block.pin.wait_upload();
+        block.wait_for_readers();
         for (auto* state : block.states)
             state->move_to(location);
         block.pin = {};
@@ -234,7 +241,7 @@ namespace sd::weights {
     }
 
     void WeightStore::free_params_storage_block(ParamsStorageBlock& block, bool use_model_file) {
-        block.pin.wait_upload();
+        block.wait_for_readers();
         use_model_file = use_model_file || below_home(block);
         if (use_model_file) {
             // The active compute copy can outlive its host source. Clear the saved binding

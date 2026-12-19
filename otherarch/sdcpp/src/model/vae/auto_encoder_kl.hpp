@@ -681,6 +681,7 @@ struct AutoEncoderKL : public VAE {
                   SDVersion version                                   = VERSION_SD1,
                   std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
         : VAE(version, backend, prefix, weight_manager), decode_only(decode_only) {
+        tile_decoder = TileDecoder::Image;
         if (sd_version_is_sd1(version) || sd_version_is_sd2(version)) {
             scale_factor = 0.18215f;
             shift_factor = 0.f;
@@ -732,9 +733,8 @@ struct AutoEncoderKL : public VAE {
         ae.get_param_tensors(tensors, weight_prefix);
     }
 
-    ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
+    ggml_cgraph* build_graph(ggml_tensor* z, bool decode_graph) override {
         ggml_cgraph* gf = ggml_new_graph(compute_ctx);
-        ggml_tensor* z  = make_input(z_tensor);
 
         auto runner_ctx = get_context();
 
@@ -750,7 +750,7 @@ struct AutoEncoderKL : public VAE {
                                bool decode_graph) override {
         GGML_ASSERT(!decode_only || decode_graph);
         auto get_graph = [&]() -> ggml_cgraph* {
-            return build_graph(z, decode_graph);
+            return build_graph(make_input(z), decode_graph);
         };
         return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), z.dim());
     }

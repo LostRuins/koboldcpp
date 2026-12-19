@@ -138,6 +138,7 @@ namespace sd::weights {
                 const bool admitted = reserve(uploads, !has_file_upload);
                 if (admitted || (has_file_upload && !resident.empty() && reserve(resident, true)))
                     job->prepare_uploads(policy_, resources, plan, buffer, admitted && has_file_upload);
+                job->defer_release(reservations_, request.compute_backend, buffer);
             }
         }
         if (job->has_uploads())

@@ -169,7 +169,8 @@ namespace sd::weights {
             if (entry.publication == PrefetchPublication::HostStorage)
                 entry.host_type = params_buffer_type_for(state);
         }
-        if (sd_backend_is(compute_backend, "CUDA") || sd_backend_is(compute_backend, "ROCm")) {
+        if (sd_backend_is(compute_backend, "CUDA") || sd_backend_is(compute_backend, "ROCm") ||
+            sd_backend_is(compute_backend, "Vulkan")) {
             const auto type      = ggml_backend_get_default_buffer_type(compute_backend);
             const auto alignment = ggml_backend_buft_get_alignment(type);
             for (const auto& entry : info.entries) {

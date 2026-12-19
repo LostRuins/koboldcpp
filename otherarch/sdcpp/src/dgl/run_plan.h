@@ -5,6 +5,7 @@
 
 #include "graph.h"
 #include "model_manager.h"
+#include "weights/memory_budget.h"
 
 namespace sd::dgl {
     struct RunState;
@@ -32,8 +33,7 @@ namespace sd::dgl {
         // An explicitly placed model and an automatically placed one can share a resource key.
         std::map<std::pair<std::string, bool>, size_t> identities_;
         // Keyed by physical GPU.
-        std::map<std::string, size_t> budgets_;
-        std::map<std::string, std::string> device_names_;
+        std::map<std::string, sd::weights::DeviceBudget> budgets_;
         size_t ram_budget_ = 0;
         std::string default_backend_;
 
