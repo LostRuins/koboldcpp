@@ -46,7 +46,7 @@ from context_management_koboldcpp import (
     KoboldCppContextManagement,
     make_native_compaction_generator,
 )
-from contextvault_batch import ContextVaultPayloadError, normalize_contextvault_batch_arguments
+from mcp_capabilities import MCPCapabilityRegistry, MCPConfigurationError, MCPCapabilityError
 from stream_write_retry import StreamWriteRetryMixin
 from generation_recovery import GenerationRecoveryStore
 import shutil
@@ -190,45 +190,93 @@ maxhordelen = default_genlen
 modelbusy = threading.Lock()
 
 
-def _contextvault_tools_provider():
-    """Return a snapshot of the already-connected MCP tool definitions."""
+def _mcp_connections_snapshot():
+    """Return a stable snapshot of the existing MCP connections."""
     with mcp_lock:
-        return [
-            dict(tool)
-            for conn in mcp_connections
-            for tool in conn.get("tools", [])
-            if isinstance(tool, dict) and isinstance(tool.get("name"), str)
-        ]
+        return list(mcp_connections)
 
 
-def _contextvault_tool_call(tool_name, arguments):
-    """Invoke an existing MCP tool without holding the global catalog lock."""
+def _mcp_capability_tool_call(server_name, tool_name, arguments):
+    """Invoke one exact server/tool route without holding the catalog lock."""
     selected_client = None
     with mcp_lock:
         for conn in mcp_connections:
-            if any(
-                isinstance(tool, dict) and tool.get("name") == tool_name
-                for tool in conn.get("tools", [])
-            ):
-                selected_client = conn.get("client")
-                break
+            if str(conn.get("name", "")) == str(server_name):
+                if any(isinstance(tool, dict) and tool.get("name") == tool_name for tool in conn.get("tools", [])):
+                    selected_client = conn.get("client")
+                    break
     if selected_client is None:
-        raise RuntimeError(f"No connected MCP server exposes ContextVault tool {tool_name!r}")
-    message = {
+        raise RuntimeError(f"MCP route is unavailable: {server_name}::{tool_name}")
+    return selected_client.send({
         "jsonrpc": "2.0",
         "id": random.randint(1000000, 999999999),
         "method": "tools/call",
         "params": {"name": tool_name, "arguments": arguments},
-    }
-    return selected_client.send(message)
+    })
+
+
+def _decode_capability_result(value):
+    """Unwrap an MCP tools/call response while preserving provider errors."""
+    if not isinstance(value, dict):
+        return {"status": "failed", "error": "MCP provider returned a non-object result."}
+    if value.get("error"):
+        return {"status": "failed", "error": str(value["error"].get("message", value["error"]))}
+    result = value.get("result", value)
+    if not isinstance(result, dict):
+        return {"status": "failed", "error": "MCP provider returned an invalid result object."}
+    if result.get("isError"):
+        texts = [item.get("text", "") for item in result.get("content", []) if isinstance(item, dict)]
+        return {"status": "failed", "error": "\n".join(texts) or "MCP tool reported an error."}
+    for item in result.get("content", []) if isinstance(result.get("content"), list) else []:
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+            try:
+                parsed = json.loads(item["text"])
+                return parsed if isinstance(parsed, dict) else {"status": "completed", "result": parsed}
+            except json.JSONDecodeError:
+                return {"status": "completed", "text": item["text"]}
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        return structured
+    return {"status": "completed", "result": result}
+
+
+# The registry extends the MCP connections already owned by KoboldCpp. It is
+# open-world: mappings are optional hints, never an allow-list.
+mcp_capability_registry = MCPCapabilityRegistry(_mcp_connections_snapshot, _mcp_capability_tool_call)
+
+
+def _invoke_optional_capability(capability_name, arguments):
+    if not mcp_capability_registry.configured(capability_name):
+        return {"status": "not_configured", "capability": capability_name}
+    try:
+        envelope = mcp_capability_registry.invoke_capability(capability_name, arguments)
+        return _decode_capability_result(envelope.get("result"))
+    except Exception as exc:
+        return {"status": "failed", "capability": capability_name, "error": str(exc)}
+
+
+def _external_archive_hook(payload):
+    return _invoke_optional_capability("conversation.archive", payload)
+
+
+def _external_persist_hook(payload):
+    return _invoke_optional_capability("compaction.persist", payload)
+
+
+def _external_context_policy():
+    policy = mcp_capability_registry.context_management_policy()
+    policy["archiveCapabilityConfigured"] = mcp_capability_registry.configured("conversation.archive")
+    policy["persistCapabilityConfigured"] = mcp_capability_registry.configured("compaction.persist")
+    return policy
 
 
 generation_recovery_store = GenerationRecoveryStore()
 
 context_management = KoboldCppContextManagement(
     model_lock=modelbusy,
-    context_vault_tools_provider=_contextvault_tools_provider,
-    context_vault_tool_call=_contextvault_tool_call,
+    external_archive=_external_archive_hook,
+    external_persist=_external_persist_hook,
+    external_policy=_external_context_policy,
 )
 token_count_lock = threading.Lock()
 detokenize_lock = threading.Lock()
@@ -268,6 +316,13 @@ savedata_obj = None
 savedata_lock = threading.Lock()
 mcp_connections = [] #every element is linked to one mcp source, contains obj {"client":obj, "tools":[]}
 mcp_lock = threading.Lock()
+mcp_reload_lock = threading.Lock()
+mcp_reload_state_lock = threading.Lock()
+mcp_reload_state = {
+    "status": "idle", "message": "No backend MCP reload has been requested.",
+    "started_at": None, "completed_at": None, "provider_count": 0,
+    "tool_count": 0, "providers": [],
+}
 MCP_AGENT_LAUNCH_WAIT_SECONDS = 10
 multiplayer_story_data_compressed = None #stores the full compressed story of the current multiplayer session
 multiplayer_turn_major = 1 # to keep track of when a client needs to sync their stories
@@ -7896,6 +7951,27 @@ Change Mode<br>
             return None
 
         clean_path = clean_path.rstrip('/')
+        if clean_path == '/api/extra/mcp/reload/status':
+            if not self.secure_endpoint():
+                return
+            with mcp_reload_state_lock:
+                payload = dict(mcp_reload_state)
+            response_body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            self.send_response(200)
+            self.send_header('content-length', str(len(response_body)))
+            self.end_headers(content_type='application/json')
+            self._write_http_bytes(response_body)
+            return
+        if clean_path in ('/api/extra/mcp/catalog', '/api/extra/mcp/capabilities'):
+            if not self.secure_endpoint():
+                return
+            payload = mcp_capability_registry.describe()
+            response_body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            self.send_response(200)
+            self.send_header('content-length', str(len(response_body)))
+            self.end_headers(content_type='application/json')
+            self._write_http_bytes(response_body)
+            return
         if clean_path.startswith('/api/extra/context-management/'):
             if not self.secure_endpoint():
                 return
@@ -8459,6 +8535,76 @@ Change Mode<br>
 
         self.path = self.path.rstrip('/')
         clean_path = self.path.split("?")[0] #for cases where we do not want query params
+        if clean_path.startswith('/api/extra/mcp/'):
+            if not self.secure_endpoint():
+                return
+            try:
+                data = json.loads(body or b'{}')
+                if not isinstance(data, dict):
+                    raise ValueError('MCP capability request body must be a JSON object')
+                if clean_path == '/api/extra/mcp/reload':
+                    if not args.mcpfile:
+                        raise ValueError('No MCP configuration file is configured for this KoboldCpp backend.')
+                    with mcp_reload_state_lock:
+                        current_status = mcp_reload_state.get('status')
+                        if current_status == 'running':
+                            payload = dict(mcp_reload_state)
+                            payload['accepted'] = False
+                            status_code = 409
+                        elif not mcp_reload_lock.acquire(False):
+                            payload = dict(mcp_reload_state)
+                            payload['accepted'] = False
+                            payload['message'] = 'A backend MCP load or reload is already in progress. Retry when the current discovery finishes.'
+                            status_code = 409
+                        else:
+                            started_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
+                            mcp_reload_state.update({
+                                'status': 'running',
+                                'message': 'Reloading configured MCP servers and rediscovering their tools.',
+                                'started_at': started_at,
+                                'completed_at': None,
+                                'provider_count': 0,
+                                'tool_count': 0,
+                                'providers': [],
+                            })
+                            threading.Thread(
+                                target=_run_backend_mcp_reload,
+                                args=(args,),
+                                daemon=True,
+                                name='KoboldCpp-MCP-Reload',
+                            ).start()
+                            payload = dict(mcp_reload_state)
+                            payload['accepted'] = True
+                            status_code = 202
+                elif clean_path == '/api/extra/mcp/discover':
+                    payload = mcp_capability_registry.discover(
+                        intent=str(data.get('intent', data.get('query', ''))),
+                        limit=data.get('limit', 10),
+                        provider=str(data.get('provider', '')),
+                        include_unclassified=data.get('include_unclassified', True) is not False,
+                    )
+                    status_code = 200
+                elif clean_path == '/api/extra/mcp/invoke':
+                    capability = str(data.get('capability', '')).strip()
+                    arguments = data.get('arguments', {})
+                    if not capability or not isinstance(arguments, dict):
+                        raise ValueError('capability and object-valued arguments are required')
+                    payload = mcp_capability_registry.invoke_capability(
+                        capability, arguments, route_id=data.get('route_id')
+                    )
+                    status_code = 200
+                else:
+                    status_code = 404
+                    payload = {'error': 'Unknown MCP capability endpoint', 'code': 'not_found'}
+            except Exception as exc:
+                status_code = 400
+                payload = {'error': str(exc), 'code': getattr(exc, 'code', 'invalid_request'), 'details': getattr(exc, 'details', {})}
+            response_body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            self.send_response(status_code)
+            self.send_header('content-length', str(len(response_body)))
+            self.end_headers(content_type='application/json')
+            self._write_http_bytes(response_body)
+            return
         if clean_path.startswith('/api/extra/context-management/'):
             if not self.secure_endpoint():
                 return
@@ -8919,24 +9065,13 @@ Change Mode<br>
                     }
                     response_body = (json.dumps(reply).encode())
                 elif method == "tools/list":
-                    reply = {
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "result": {"tools": []},
-                    }
-                    with mcp_lock:
-                        for conn in mcp_connections:
-                            currtools = conn["tools"]
-                            for tool in currtools:
-                                is_native_websearch = (
-                                    args.websearch and isinstance(tool, dict) and
-                                    tool.get("name", "") == KOBOLDCPP_WEBSEARCH_MCP_TOOL_NAME
-                                )
-                                if not is_native_websearch:
-                                    reply["result"]["tools"].append(tool)
+                    tools = mcp_capability_registry.exported_tools()
                     if args.websearch:
-                        reply["result"]["tools"].append(get_koboldcpp_websearch_mcp_tool())
-                    response_body = (json.dumps(reply).encode())
+                        native_tool = get_koboldcpp_websearch_mcp_tool()
+                        if not any(item.get("name") == native_tool.get("name") for item in tools if isinstance(item, dict)):
+                            tools.append(native_tool)
+                    reply = {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
+                    response_body = json.dumps(reply, ensure_ascii=False).encode()
                 elif method == "tools/call":
                     foundtool = False
                     callparams = tempbody.get("params", {})
@@ -8947,56 +9082,21 @@ Change Mode<br>
                         foundtool = True
                         mcpresp = call_koboldcpp_websearch_mcp(request_id, callparams)
                         response_body = json.dumps(mcpresp).encode()
+                    elif mcp_capability_registry.is_discovery_tool(callname):
+                        foundtool = True
+                        discovery = mcp_capability_registry.discovery_tool_call(callparams.get("arguments", {}))
+                        mcpresp = {"jsonrpc": "2.0", "id": request_id, "result": {"content": [{"type": "text", "text": json.dumps(discovery, ensure_ascii=False)}], "isError": False}}
+                        response_body = json.dumps(mcpresp, ensure_ascii=False).encode()
                     else:
-                        selected_client = None
-                        with mcp_lock:
-                            for conn in mcp_connections:
-                                currclient = conn.get("client")
-                                if currclient and any(
-                                    isinstance(tool, dict) and tool.get("name") == callname
-                                    for tool in conn.get("tools", [])
-                                ):
-                                    foundtool = True
-                                    selected_client = currclient
-                                    break
-
-                        validation_failed = False
-                        if foundtool and callname == "context_persist_research_batch":
-                            try:
-                                normalized_args, normalization_notes = normalize_contextvault_batch_arguments(
-                                    callparams.get("arguments", {})
-                                )
-                                callparams["arguments"] = normalized_args
-                                if normalization_notes:
-                                    print(
-                                        "[ContextVault] Normalized safe research-batch argument casing/defaults: "
-                                        + "; ".join(normalization_notes)
-                                    )
-                            except ContextVaultPayloadError as validation_error:
-                                validation_failed = True
-                                validation_payload = {
-                                    "status": "validation_error",
-                                    "error": str(validation_error),
-                                    "required_top_level": ["project_id", "summaries", "findings"],
-                                    "summary_required": ["node_type", "title", "summary"],
-                                    "finding_required": ["title", "conclusion"],
-                                    "reference_rule": "source_refs/evidence_refs must be arrays of exact ContextVault document_id/chunk_id strings; use [] when no source has been ingested.",
-                                    "retry_guidance": "Correct the indicated field and retry with the same batch_id if the previous call may have committed. Do not invent missing content or source IDs.",
-                                }
-                                mcpresp = {
-                                    "jsonrpc": "2.0",
-                                    "id": request_id,
-                                    "result": {
-                                        "content": [{"type": "text", "text": json.dumps(validation_payload, ensure_ascii=False)}],
-                                        "isError": True,
-                                    },
-                                }
-                                response_body = json.dumps(mcpresp, ensure_ascii=False).encode()
-                        if foundtool and not validation_failed:
-                            # Do not hold mcp_lock while waiting for the provider:
-                            # MCP clients have their own request/response locks.
-                            mcpresp = selected_client.send(tempbody)
-                            response_body = json.dumps(mcpresp).encode()
+                        try:
+                            mcpresp = mcp_capability_registry.call_exported(callname, callparams.get("arguments", {}))
+                            foundtool = True
+                            if isinstance(mcpresp, dict):
+                                mcpresp = dict(mcpresp)
+                                mcpresp["id"] = request_id
+                            response_body = json.dumps(mcpresp, ensure_ascii=False).encode()
+                        except MCPCapabilityError:
+                            foundtool = False
                     if not foundtool:
                         response_body = json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": "Tool not found"}}).encode()
                 else:
@@ -14498,87 +14598,342 @@ def register_koboldcpp():
     except Exception as e:
         print(f"Register Extensions: An error occurred: {e}")
 
-def load_mcp_async(args):
+def _close_mcp_connections_after_drain(connections, wait_seconds=180):
+    """Close retired stdio MCP processes only after their in-flight calls drain."""
+    for conn in connections or []:
+        client = conn.get("client") if isinstance(conn, dict) else None
+        process = getattr(client, "process", None)
+        if process is None:
+            continue
+        deadline = time.time() + max(1, int(wait_seconds))
+        pending_lock = getattr(client, "_pending_lock", None)
+        while time.time() < deadline:
+            try:
+                if pending_lock is None:
+                    break
+                with pending_lock:
+                    pending_count = len(getattr(client, "_pending", {}))
+                if pending_count == 0:
+                    break
+            except Exception:
+                break
+            time.sleep(0.25)
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+        except Exception as close_error:
+            print(f"[MCP] Could not close retired provider {conn.get('name', 'unknown')}: {close_error}")
+
+
+def _run_initial_mcp_load(initial_args):
+    """Serialize startup discovery against user-requested in-process reloads."""
+    with mcp_reload_lock:
+        return load_mcp_async(initial_args)
+
+
+def _run_backend_mcp_reload(reload_args):
+    """Background worker for the authenticated /api/extra/mcp/reload endpoint."""
+    global mcp_reload_state
+    try:
+        result = load_mcp_async(reload_args, replace_existing=True)
+        completed_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        with mcp_reload_state_lock:
+            mcp_reload_state.update({
+                'status': 'complete' if result.get('ok') else 'failed',
+                'message': result.get('message', 'Backend MCP reload finished.'),
+                'completed_at': completed_at,
+                'provider_count': int(result.get('provider_count', 0)),
+                'tool_count': int(result.get('tool_count', 0)),
+                'providers': result.get('providers', []),
+            })
+    except Exception as exc:
+        print(f"[MCP] Backend MCP reload failed: {exc}")
+        with mcp_reload_state_lock:
+            mcp_reload_state.update({
+                'status': 'failed',
+                'message': f"Backend MCP reload failed: {type(exc).__name__}: {exc}",
+                'completed_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            })
+    finally:
+        mcp_reload_lock.release()
+
+
+def load_mcp_async(args, replace_existing=False):
+    """Load and discover MCP providers; optionally atomically hot-swap live connections.
+
+    New connections are built and initialized off to the side. A reload never
+    clears the live provider list merely because a config file could not be
+    parsed or every newly configured server failed to initialize.
+    """
     global mcp_connections, mcp_lock
+    if not getattr(args, "mcpfile", None):
+        message = "No MCP configuration file is configured."
+        print(f"[MCP] {message}")
+        return {"ok": False, "message": message, "provider_count": len(_mcp_connections_snapshot()), "tool_count": 0, "providers": []}
+
     filepath = os.path.abspath(args.mcpfile)
     if not filepath.lower().endswith(".json"):
         filepath += ".json"
-        args.mcpfile += ".json"
     mcp_config_dir = os.path.dirname(filepath) or os.getcwd()
+    new_connections = []
+    provider_errors = []
+    kobold_config = {}
+
     try:
         print(f"MCP start loading json file at '{filepath}'...")
         with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
             loaded = json.load(f)
-            if not isinstance(loaded, dict):
-                raise ValueError("MCP config must be a JSON object")
-            servers = loaded.get("mcpServers")
-            if not isinstance(servers, dict):
-                serversVsCode = loaded.get("servers")
-                if isinstance(serversVsCode, dict):
-                    servers = serversVsCode
+        if not isinstance(loaded, dict):
+            raise ValueError("MCP config must be a JSON object")
+
+        # The optional Kobold namespace adds routing preferences and core hooks.
+        kobold_config = loaded.get("kobold", {})
+        if not isinstance(kobold_config, dict):
+            kobold_config = {}
+
+        servers = loaded.get("mcpServers")
+        if not isinstance(servers, dict):
+            servers_vs_code = loaded.get("servers")
+            if isinstance(servers_vs_code, dict):
+                servers = servers_vs_code
+            else:
+                raise ValueError("MCP config missing 'mcpServers' object")
+
+        for name, cfg in servers.items():
+            client = None
+            try:
+                print(f"Connecting to MCP Server {name}...")
+                if not isinstance(cfg, dict):
+                    raise ValueError(f"MCP server '{name}' must be an object")
+                mcpurl = cfg.get("url", "")
+                mcpcmd = cfg.get("command", "")
+                if mcpcmd and not mcpurl:
+                    mcpargs = cfg.get("args", [])
+                    mcpenv = cfg.get("env", {})
+                    client = MCPStdioClient(command=mcpcmd, largs=mcpargs, env=mcpenv, cwd=mcp_config_dir)
+                elif mcpurl:
+                    mcp_ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36'
+                    headers = dict(cfg.get("headers", {}) or {})
+                    headers.setdefault('User-Agent', mcp_ua)
+                    client = MCPHTTPClient(url=mcpurl, headers=headers)
                 else:
-                    raise ValueError("MCP config missing 'mcpServers' object")
-            for name, cfg in servers.items():
-                try:
-                    print(f"Connecting to MCP Server {name}...")
-                    if not isinstance(cfg, dict):
-                        raise ValueError(f"MCP server '{name}' must be an object")
-                    mcpurl = cfg.get("url", "")
-                    mcpcmd = cfg.get("command","")
-                    if mcpcmd and not mcpurl:
-                        mcpargs = cfg.get("args", [])
-                        mcpenv = cfg.get("env", {})
-                        client = MCPStdioClient(command=mcpcmd,largs=mcpargs,env=mcpenv,cwd=mcp_config_dir)
-                    elif mcpurl:
-                        mcp_ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36'
-                        headers = cfg.get("headers", {})
-                        headers.setdefault('User-Agent', mcp_ua)
-                        client = MCPHTTPClient(url=mcpurl, headers=headers)
-                    else:
-                        raise ValueError(f"MCP server '{name}' missing 'command' and 'url'")
-                    with mcp_lock:
-                        mcp_connections.append({"client":client,"tools":[],"name":name})
-                except Exception as e:
-                    print(f"MCP Init Error: {e}")
-            for conn in list(mcp_connections):
-                try:
-                    init_payload = {
-                        "jsonrpc": "2.0",
-                        "id": random.randint(1000000, 9999999),
-                        "method": "initialize",
-                        "params": {
-                            "protocolVersion": "2024-11-05",
-                            "capabilities": {},
-                            "clientInfo": {"name": "koboldcpp", "version": "1.0.0"}
-                        }
-                    }
-                    notif_payload = {
-                        "jsonrpc": "2.0",
-                        "method": "notifications/initialized"
-                    }
-                    toolget_payload = {
+                    raise ValueError(f"MCP server '{name}' missing 'command' and 'url'")
+                new_connections.append({
+                    "client": client, "tools": [], "name": name, "server_info": {},
+                    "discovery_status": "connecting", "last_error": "",
+                })
+            except Exception as exc:
+                provider_errors.append({"name": str(name), "status": "connection_failed", "tool_count": 0, "error": str(exc)[:500]})
+                print(f"MCP Init Error ({name}): {exc}")
+
+        # Initialize and discover tools only on the staged connections.
+        for conn in list(new_connections):
+            try:
+                init_payload = {
+                    "jsonrpc": "2.0",
+                    "id": random.randint(1000000, 9999999),
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "koboldcpp", "version": "1.0.0"},
+                    },
+                }
+                notif_payload = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                resp1 = conn["client"].send(init_payload)
+                if not isinstance(resp1, dict) or "result" not in resp1:
+                    conn["discovery_status"] = "initialize_failed"
+                    conn["last_error"] = str((resp1 or {}).get("error", "MCP initialize returned no result"))
+                    continue
+
+                conn["client"].send(notif_payload, await_response=False)
+                conn["server_info"] = resp1.get("result", {}).get("serverInfo", {})
+                discovered_tools = []
+                cursor = None
+                seen_cursors = set()
+                max_pages = 100
+                max_tools = 20000
+                for page_index in range(max_pages):
+                    page_payload = {
                         "jsonrpc": "2.0",
                         "id": random.randint(1000000, 9999999),
                         "method": "tools/list",
-                        "params": {}
+                        "params": {"cursor": cursor} if cursor else {},
                     }
+                    page_response = conn["client"].send(page_payload)
+                    page_result = page_response.get("result") if isinstance(page_response, dict) else None
+                    if not isinstance(page_result, dict) or not isinstance(page_result.get("tools"), list):
+                        raise RuntimeError(f"MCP tools/list page {page_index + 1} returned an invalid response")
+                    discovered_tools.extend(
+                        tool for tool in page_result["tools"]
+                        if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+                    )
+                    if len(discovered_tools) > max_tools:
+                        raise RuntimeError(f"MCP provider exceeded the {max_tools}-tool discovery safety limit")
+                    next_cursor = page_result.get("nextCursor")
+                    if not next_cursor:
+                        break
+                    next_cursor = str(next_cursor)
+                    if next_cursor in seen_cursors:
+                        raise RuntimeError("MCP tools/list pagination returned a repeated cursor")
+                    seen_cursors.add(next_cursor)
+                    cursor = next_cursor
+                else:
+                    raise RuntimeError(f"MCP tools/list exceeded the {max_pages}-page safety limit")
 
-                    resp1 = conn["client"].send(init_payload)
-                    if "result" not in resp1:
-                        continue
+                with mcp_lock:
+                    conn["tools"] = discovered_tools
+                    conn["discovery_status"] = "complete"
+                    conn["last_error"] = ""
+                print(f"[MCP] {conn.get('name')}: discovered {len(discovered_tools)} tools across paginated tools/list.")
+            except Exception as exc:
+                conn["discovery_status"] = "failed"
+                conn["last_error"] = str(exc)
+                print(f"MCP Setup Error ({conn.get('name', 'unknown')}): {exc}")
 
-                    conn["client"].send(notif_payload, await_response=False)
-                    resp2 = conn["client"].send(toolget_payload)
+        configured_count = len(servers)
+        successful_connections = sum(1 for conn in new_connections if conn.get("discovery_status") == "complete")
+        if replace_existing and configured_count > 0 and successful_connections == 0:
+            # Keep the currently working backend catalog if every replacement
+            # provider failed. The UI receives the diagnostics and can retry.
+            failed_provider_details = provider_errors + [
+                {"name": conn.get("name", "unknown"), "status": conn.get("discovery_status", "failed"),
+                 "tool_count": len(conn.get("tools", [])), "error": str(conn.get("last_error", ""))[:500]}
+                for conn in new_connections
+            ]
+            threading.Thread(
+                target=_close_mcp_connections_after_drain,
+                args=(new_connections,), daemon=True,
+                name="KoboldCpp-MCP-Candidate-Cleanup",
+            ).start()
+            return {
+                "ok": False,
+                "message": "All newly configured MCP providers failed to connect or initialize; the previously active backend MCP connections were kept unchanged.",
+                "provider_count": len(_mcp_connections_snapshot()),
+                "tool_count": sum(len(item.get("tools", [])) for item in _mcp_connections_snapshot()),
+                "providers": failed_provider_details,
+            }
 
-                    if "result" not in resp2 or "tools" not in resp2["result"]:
-                        continue
-                    with mcp_lock:
-                        conn["tools"] = resp2["result"]["tools"]
-                except Exception as e:
-                    print(f"MCP Setup Error: {e}")
-            print(f"Completed load of MCP json file at '{filepath}'.")
-    except Exception as e:
-        print(f"Failed to parse MCP json file at '{filepath}': {e}")
+        # Commit the new provider set atomically so new requests see either the
+        # old catalog or the replacement, never a half-built list. During a
+        # partial refresh, keep the prior working connection for any configured
+        # provider whose replacement failed; successful providers are still
+        # updated and providers removed from the config are retired.
+        old_connections = []
+        candidate_cleanup = []
+        if replace_existing:
+            previous_connections = _mcp_connections_snapshot()
+            previous_by_name = {str(item.get("name", "")): item for item in previous_connections}
+            candidates_by_name = {str(item.get("name", "")): item for item in new_connections}
+            errors_by_name = {str(item.get("name", "")): item for item in provider_errors}
+            committed_connections = []
+            provider_status = []
+            for configured_name in servers.keys():
+                name = str(configured_name)
+                candidate = candidates_by_name.get(name)
+                if candidate and candidate.get("discovery_status") == "complete":
+                    committed_connections.append(candidate)
+                    provider_status.append({
+                        "name": name, "status": "complete",
+                        "tool_count": len(candidate.get("tools", [])), "error": "",
+                    })
+                    continue
+
+                prior = previous_by_name.get(name)
+                error_text = (
+                    str(candidate.get("last_error", "")) if candidate else
+                    str(errors_by_name.get(name, {}).get("error", "Provider connection failed."))
+                )
+                if prior and prior.get("discovery_status") == "complete":
+                    committed_connections.append(prior)
+                    if candidate:
+                        candidate_cleanup.append(candidate)
+                    provider_status.append({
+                        "name": name, "status": "previous_connection_retained",
+                        "tool_count": len(prior.get("tools", [])),
+                        "error": error_text[:500],
+                    })
+                elif candidate:
+                    committed_connections.append(candidate)
+                    provider_status.append({
+                        "name": name, "status": candidate.get("discovery_status", "failed"),
+                        "tool_count": len(candidate.get("tools", [])),
+                        "error": error_text[:500],
+                    })
+                else:
+                    provider_status.append({
+                        "name": name, "status": "connection_failed", "tool_count": 0,
+                        "error": error_text[:500],
+                    })
+
+            committed_ids = {id(item) for item in committed_connections}
+            candidate_cleanup.extend(item for item in new_connections if id(item) not in committed_ids and item not in candidate_cleanup)
+            old_ids = {id(item) for item in previous_connections}
+            old_connections = [item for item in previous_connections if id(item) not in committed_ids]
+            with mcp_lock:
+                mcp_connections[:] = committed_connections
+        else:
+            with mcp_lock:
+                mcp_connections.extend(new_connections)
+            provider_status = [
+                {"name": conn.get("name", "unknown"),
+                 "status": conn.get("discovery_status", "unknown"),
+                 "tool_count": len(conn.get("tools", [])),
+                 "error": str(conn.get("last_error", ""))[:500]}
+                for conn in new_connections
+            ] + provider_errors
+
+        try:
+            mcp_capability_registry.configure(kobold_config)
+        except MCPConfigurationError as config_error:
+            print(f"[MCP Capabilities] Ignoring invalid optional kobold configuration: {config_error}")
+            mcp_capability_registry.configure({})
+
+        retired_connections = old_connections + candidate_cleanup
+        if retired_connections:
+            threading.Thread(
+                target=_close_mcp_connections_after_drain,
+                args=(retired_connections,), daemon=True,
+                name="KoboldCpp-MCP-Retired-Cleanup",
+            ).start()
+
+        summary = mcp_capability_registry.describe()
+        print(
+            f"Completed load of MCP json file at '{filepath}'. Open-world catalog: "
+            f"{summary.get('provider_count', 0)} providers, {summary.get('tool_count', 0)} tools, "
+            f"{summary.get('unclassified_count', 0)} unclassified."
+        )
+        retained_count = sum(1 for item in provider_status if item.get("status") == "previous_connection_retained")
+        return {
+            "ok": True,
+            "message": (
+                f"Loaded backend MCP configuration for {configured_count} provider(s); "
+                f"{successful_connections} replacement provider(s) completed discovery."
+                + (f" Retained {retained_count} previous working connection(s) where refresh failed." if retained_count else "")
+            ),
+            "provider_count": int(summary.get("provider_count", 0)),
+            "tool_count": int(summary.get("tool_count", 0)),
+            "providers": provider_status,
+        }
+    except Exception as exc:
+        if new_connections:
+            threading.Thread(
+                target=_close_mcp_connections_after_drain,
+                args=(new_connections,), daemon=True,
+                name="KoboldCpp-MCP-Failed-Cleanup",
+            ).start()
+        print(f"Failed to parse/load MCP json file at '{filepath}': {exc}")
+        return {
+            "ok": False,
+            "message": f"Failed to load MCP configuration: {type(exc).__name__}: {exc}",
+            "provider_count": len(_mcp_connections_snapshot()),
+            "tool_count": sum(len(item.get("tools", [])) for item in _mcp_connections_snapshot()),
+            "providers": provider_errors,
+        }
 
 
 def unregister_koboldcpp():
@@ -15925,7 +16280,7 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
     mcp_load_thread = None
     if args.mcpfile and isinstance(args.mcpfile, str):
         mcp_load_thread = threading.Thread(
-            target=load_mcp_async, args=(args,), daemon=True
+            target=_run_initial_mcp_load, args=(args,), daemon=True
         )
         mcp_load_thread.start()
         time.sleep(0.2) # short delay to allow get_capabilities to work

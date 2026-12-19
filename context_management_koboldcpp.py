@@ -32,19 +32,18 @@ class KoboldCppContextManagement:
         *,
         model_lock: Any = None,
         job_manager: Optional[ContextManagementJobs] = None,
-        context_vault_tools_provider: Optional[Callable[[], Any]] = None,
-        context_vault_tool_call: Optional[Callable[[str, dict[str, Any]], Any]] = None,
+        external_archive: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
+        external_persist: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
+        external_policy: Optional[Callable[[], dict[str, Any]]] = None,
     ):
         self.runtime = runtime or ContextManagementRuntime()
         self.model_lock = model_lock
         self.jobs = job_manager or ContextManagementJobs()
-        self.context_vault = None
-        if context_vault_tools_provider is not None and context_vault_tool_call is not None:
-            from contextvault_integration import ContextVaultIntegration
-            self.context_vault = ContextVaultIntegration(
-                context_vault_tools_provider,
-                context_vault_tool_call,
-            )
+        # Optional integration hooks are provider-neutral. The core does not
+        # import or identify a particular knowledge store or MCP tool.
+        self.external_archive = external_archive
+        self.external_persist = external_persist
+        self.external_policy = external_policy
 
     @staticmethod
     def session_id(headers: Mapping[str, Any]) -> Optional[str]:
@@ -152,27 +151,47 @@ class KoboldCppContextManagement:
             *,
             artifact_store: Any = None,
         ) -> dict[str, Any]:
-            # Lite has already verified its local full-session archive before it
-            # submits this job. Export that snapshot to ContextVault before model
-            # compaction; ingestion does not need the model/GPU lock.
+            # Lite has already verified its local archive. An optional external
+            # archive capability may index the snapshot, but native archive and
+            # checkpoint integrity never depend on an external provider.
+            policy = self.external_policy() if self.external_policy else {}
+            policy = policy if isinstance(policy, dict) else {}
             archive_result: dict[str, Any] = {"status": "not_configured"}
-            if self.context_vault is not None:
-                if cancel_event.is_set():
-                    raise JobCancelled("Compaction cancelled before ContextVault archive ingestion")
-                report({"phase": "contextvault_archive", "completed_model_calls": 0})
-                archive_result = self.context_vault.archive_snapshot(
-                    body.get("snapshot"),
-                    session_id,
-                    str(body.get("ticket", "")),
-                    project_id=body.get("context_vault_project_id"),
+            require_archive = bool(policy.get("requireArchive", False))
+            require_index = bool(policy.get("requireIndex", False))
+            archive_configured = bool(policy.get("archiveCapabilityConfigured", self.external_archive is not None))
+            persist_configured = bool(policy.get("persistCapabilityConfigured", self.external_persist is not None))
+            if require_archive and not archive_configured:
+                raise JobError(
+                    "Conversation archive capability is required but no provider route is configured.",
+                    "external_archive_unavailable",
+                    503,
                 )
-                if archive_result.get("status") != "verified" and self.context_vault.require_archive:
+            if require_index and not persist_configured:
+                raise JobError(
+                    "Compaction persistence capability is required but no provider route is configured.",
+                    "external_index_unavailable",
+                    503,
+                )
+            if self.external_archive is not None and archive_configured:
+                if cancel_event.is_set():
+                    raise JobCancelled("Compaction cancelled before external archive integration")
+                report({"phase": "external_archive", "completed_model_calls": 0})
+                archive_result = self.external_archive({
+                    "snapshot": body.get("snapshot"),
+                    "session_id": session_id,
+                    "ticket": str(body.get("ticket", "")),
+                    "project_id": body.get("external_project_id", policy.get("projectId")),
+                })
+                if not isinstance(archive_result, dict):
+                    archive_result = {"status": "failed", "error": "External archive provider returned a non-object result."}
+                if archive_result.get("status") != "verified" and require_archive:
                     raise JobError(
-                        "ContextVault source archive was not verified: " + str(archive_result),
-                        "contextvault_archive_failed",
+                        "External conversation archive was not verified: " + str(archive_result),
+                        "external_archive_failed",
                         503,
                     )
-                phase = "contextvault_archive_verified" if archive_result.get("status") == "verified" else "contextvault_archive_deferred"
+                phase = "external_archive_verified" if archive_result.get("status") == "verified" else "external_archive_deferred"
                 report({"phase": phase, "completed_model_calls": 0})
 
             self._acquire_model_lock(cancel_event, report)
@@ -214,27 +233,26 @@ class KoboldCppContextManagement:
             finally:
                 self.model_lock.release()
 
-            # Index generated summaries only after releasing the model lock.
-            # The Lite archive/checkpoint remains authoritative; ContextVault
-            # status is included separately in the durable maintenance result.
-            if self.context_vault is not None:
+            # Optional persistence runs only after releasing the model lock.
+            # The native compacted result and verified local checkpoint remain
+            # authoritative if an external provider is missing or unavailable.
+            if self.external_persist is not None and persist_configured:
                 if cancel_event.is_set():
-                    raise JobCancelled("Compaction cancelled before ContextVault summary indexing")
-                report({"phase": "contextvault_index", "completed_model_calls": completed_model_calls})
-                index_result = self.context_vault.persist_compaction(
-                    result.get("compacted_state"),
-                    archive_result,
-                    session_id,
-                    str(body.get("ticket", "")),
-                )
-                result["context_vault"] = {"archive": archive_result, "index": index_result}
-                # Preserve strict-mode behavior, but MAP/REDUCE artifacts are
-                # already durable. A failed required index can therefore be
-                # retried without regenerating previously verified model output.
-                if index_result.get("status") != "verified" and self.context_vault.require_index:
+                    raise JobCancelled("Compaction cancelled before external persistence")
+                report({"phase": "external_persist", "completed_model_calls": completed_model_calls})
+                index_result = self.external_persist({
+                    "compacted_state": result.get("compacted_state"),
+                    "archive_result": archive_result,
+                    "session_id": session_id,
+                    "ticket": str(body.get("ticket", "")),
+                })
+                if not isinstance(index_result, dict):
+                    index_result = {"status": "failed", "error": "External persistence provider returned a non-object result."}
+                result["external_persistence"] = {"archive": archive_result, "index": index_result}
+                if index_result.get("status") != "verified" and require_index:
                     raise JobError(
-                        "ContextVault compaction index was not verified: " + str(index_result),
-                        "contextvault_index_failed",
+                        "External compaction index was not verified: " + str(index_result),
+                        "external_index_failed",
                         503,
                     )
             report({"phase": "result_ready", "completed_model_calls": completed_model_calls})

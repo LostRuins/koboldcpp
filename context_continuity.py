@@ -5,7 +5,7 @@ results. The browser owns capture and persistence; this module validates and com
 the structured ledger without making any particular storage, search, or knowledge-base
 system mandatory.
 
-ContextVault is intentionally not imported or required. Future adapters can implement
+External knowledge providers are intentionally optional. Implementations can use
 the provider protocols below to index requests and research topics across sessions.
 """
 from __future__ import annotations
@@ -40,8 +40,8 @@ class ContinuityLedgerProvider(Protocol):
 class ContinuityKnowledgeProvider(Protocol):
     """Optional cross-session search/index interface for future knowledge adapters.
 
-    A ContextVault adapter can implement these operations in a later integration.
-    ACM's upstream core does not instantiate this protocol or depend on it.
+    An optional knowledge-provider adapter can implement these operations.
+    ACM's upstream core does not instantiate this protocol or depend on one.
     """
 
     def index_request(self, task_id: str, request: Mapping[str, Any], metadata: Mapping[str, Any]) -> None:
