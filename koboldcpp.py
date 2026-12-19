@@ -4771,6 +4771,21 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
 
     return text #fallback
 
+def get_chat_template_kwargs(genparams, omit_effort=False):
+    kwargs = dict(cached_jinja_kwargs or {})
+    user_kwargs = genparams.get("chat_template_kwargs")
+    if isinstance(user_kwargs, dict):
+        kwargs.update(user_kwargs)
+    if omit_effort:
+        kwargs.pop("reasoning_effort", None)
+    elif genparams.get("reasoning_effort") is not None:
+        kwargs["reasoning_effort"] = genparams["reasoning_effort"]
+    if not kwargs.get("enable_thinking", True):
+        kwargs["reasoning_strength"] = "none"
+    elif kwargs.get("reasoning_effort"):
+        kwargs["reasoning_strength"] = kwargs["reasoning_effort"]
+    return kwargs
+
 def native_parse_toolcall_tags(text: str, genparams: dict) -> list:
     global cached_chat_template, cached_jinja_kwargs
     if not text or not genparams.get('using_openai_tools', False):
@@ -4779,12 +4794,9 @@ def native_parse_toolcall_tags(text: str, genparams: dict) -> list:
     if not tools:
         return []
     try:
-        kwargs = dict(cached_jinja_kwargs or {})
-        user_kwargs = genparams.get("chat_template_kwargs")
-        if isinstance(user_kwargs, dict):
-            kwargs.update(user_kwargs)
-        if "reasoning_effort" in genparams and genparams["reasoning_effort"] is not None:
-            kwargs["reasoning_effort"] = genparams["reasoning_effort"]
+        kwargs = genparams.get('_rendered_jinja_kwargs')
+        if kwargs is None:
+            kwargs = get_chat_template_kwargs(genparams)
 
         tool_choice = genparams.get("tool_choice", "auto")
         if isinstance(tool_choice, dict):
@@ -4876,6 +4888,9 @@ def append_assistant_prefill(prompt, prefill, template):
             prefill = prefill.replace("<think>", pair["start"], 1).replace("</think>", pair["end"], 1)
     return prompt + prefill
 
+class RejectedReasoningEffort(Exception):
+    pass
+
 def format_jinja(messages_orig, tools, chat_template_kwargs=None):
     try:
         def strftime_now(format='%Y-%m-%d %H:%M:%S'):
@@ -4883,6 +4898,8 @@ def format_jinja(messages_orig, tools, chat_template_kwargs=None):
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
         def raise_exception(msg):
+            if "reasoning_effort" in chat_template_kwargs and "reasoning_effort" in str(msg).lower():
+                raise RejectedReasoningEffort(msg)
             print(f"Warning: Jinja template raised an exception: {msg}")
             return ""
         global cached_chat_template
@@ -4972,6 +4989,8 @@ def format_jinja(messages_orig, tools, chat_template_kwargs=None):
         if assist_should_prefill and last_assist_msg:
             text = append_assistant_prefill(text or "", last_assist_msg, cached_chat_template)
         return text if text else None
+    except RejectedReasoningEffort:
+        raise
     except Exception as e:
         print(f"Jinja formatting failed: {e}")
         return None
@@ -5800,21 +5819,18 @@ ws ::= | " " | "\n" [ \t]{0,20}
             jinja_output = None
             request_tools = genparams.get('tools', [])
             genparams['_jinja_tool_formatting_used'] = False
+            genparams.pop('_rendered_jinja_kwargs', None)
             genparams['_generic_tool_json_array_fix'] = False
             if use_jinja and cached_chat_template:
-                copied_jinja_kwargs = dict(cached_jinja_kwargs or {})
-                # Merge user-provided chat_template_kwargs into our defaults
-                user_chat_template_kwargs = genparams.get("chat_template_kwargs")
-                if user_chat_template_kwargs is not None and isinstance(user_chat_template_kwargs, dict):
-                    # User kwargs override cached/default kwargs
-                    copied_jinja_kwargs.update(user_chat_template_kwargs)
-                if "reasoning_effort" in genparams and genparams["reasoning_effort"] is not None:
-                    copied_jinja_kwargs["reasoning_effort"] = genparams["reasoning_effort"]
-                if "enable_thinking" in copied_jinja_kwargs and not copied_jinja_kwargs["enable_thinking"]:
-                    copied_jinja_kwargs["reasoning_strength"] = "none"
-                elif "reasoning_effort" in copied_jinja_kwargs and copied_jinja_kwargs["reasoning_effort"]:
-                    copied_jinja_kwargs["reasoning_strength"] = copied_jinja_kwargs["reasoning_effort"]
-                jinja_output = format_jinja(messages_array,request_tools,copied_jinja_kwargs)
+                template_kwargs = get_chat_template_kwargs(genparams)
+                try:
+                    jinja_output = format_jinja(messages_array,request_tools,template_kwargs)
+                except RejectedReasoningEffort as exc:
+                    print(f"Warning: {exc}. Retrying with the template default.")
+                    template_kwargs = get_chat_template_kwargs(genparams, omit_effort=True)
+                    jinja_output = format_jinja(messages_array,request_tools,template_kwargs)
+                # The native tool parser renders the template again with these settings.
+                genparams['_rendered_jinja_kwargs'] = template_kwargs
             if jinja_output:
                 messages_string = jinja_output
                 for pair in thinkformats:
