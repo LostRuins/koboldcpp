@@ -172,8 +172,8 @@ namespace sd::dgl::models {
                                                         size_t* params_mem_size) {
         ggml_backend_t main_backend = module_backends[0];
 
-        auto fall_back_to_layer_split = [&](const char* reason) {
-            LOG_WARN("%s: row split unavailable (%s); falling back to layer split", model_component_name(component), reason);
+        auto fall_back_to_layer_split = [&](const std::string& reason) {
+            LOG_WARN("%s: row split unavailable (%s); falling back to layer split", model_component_name(component), reason.c_str());
             return register_layer_split_runner_params(component,
                                                       model,
                                                       module_backends,
@@ -212,14 +212,8 @@ namespace sd::dgl::models {
 
         ggml_backend_buffer_type_t split_buft = backend_manager.split_buffer_type(main_backend, tensor_split);
         if (split_buft == nullptr) {
-            return fall_back_to_layer_split("backend has no split buffer type");
+            return fall_back_to_layer_split(sd_format("the linked GGML %s backend has no compatible split buffer type", ggml_backend_reg_name(reg)));
         }
-        std::vector<std::pair<ggml_backend_t, size_t>> split_device_limits;
-        for (auto backend : module_backends) {
-            split_device_limits.emplace_back(backend, 0);
-        }
-        model_.model_weights->set_split_buffer_type(main_backend, split_buft, split_device_limits);
-        model->set_linear_i8_enabled(false);
 
         std::map<std::string, ggml_tensor*> split_tensors;
         if constexpr (std::is_base_of_v<Conditioner, T>) {
@@ -244,6 +238,14 @@ namespace sd::dgl::models {
         if (row_split_map.empty()) {
             return fall_back_to_layer_split("no row-splittable transformer block weights found");
         }
+
+        std::vector<std::pair<ggml_backend_t, size_t>> split_device_limits;
+        for (auto backend : module_backends) {
+            split_device_limits.emplace_back(backend, 0);
+        }
+        model_.model_weights->set_split_buffer_type(main_backend, split_buft, split_device_limits);
+        model->set_linear_i8_enabled(false);
+        row_split_active_ = true;
 
         LOG_INFO("%s row split: %zu tensors (%.1f MB) split across %zu devices (main %s)",
                  model_component_name(component),
@@ -310,6 +312,7 @@ namespace sd::dgl::models {
         model->set_runtime_backends(module_backends);
         model->set_graph_cut_layer_split_enabled(true);
         model_.model_weights->set_layer_split(true, module_backends);
+        model_.eager_load_supported_          = false;
         const bool params_follow_runtime      = backend_manager.params_backend_follows_runtime(module) ||
                                                 backend_manager.params_backend_is_disk(module);
         ggml_backend_t initial_params_backend = params_follow_runtime ? module_backends[0] : params_backend_for();
@@ -331,11 +334,6 @@ namespace sd::dgl::models {
                                                             false,
                                                             params_follow_runtime,
                                                             &tensor_ops);
-    }
-
-    bool ModelRuntime::split_active(SDSplitMode mode) {
-        return (module == SDBackendModule::DIFFUSION || module == SDBackendModule::TE) &&
-               backend_manager.split_mode(module) == mode && backend_manager.runtime_backends(module).size() > 1;
     }
 
     bool ModelRuntime::configure_backends() {
@@ -404,25 +402,24 @@ namespace sd::dgl::models {
         params_backend_spec_ = name;
         if (!ensure_backend_pair())
             return false;
-        configure_weight_loading();
+        model_.model_weights->prepare_file_io();
+        configure_lora_mode();
         return true;
     }
 
-    void ModelRuntime::configure_weight_loading() {
-        model_.model_weights->prepare_file_io();
+    void ModelRuntime::configure_lora_mode() {
         if (!model_.has_loras())
             return;
-        const auto mode      = model_.lora_mode();
-        const auto& loader   = model_.model_weights->loader();
-        const bool row_split = mode != LORA_APPLY_FORWARD && split_active(SDSplitMode::ROW);
+        const auto mode    = model_.lora_mode();
+        const auto& loader = model_.model_weights->loader();
         if (mode == LORA_APPLY_MERGE) {
             const auto& tensors = loader.get_tensor_storage_map();
-            merge_lora_weights_ = !row_split &&
+            merge_lora_weights_ = !row_split_active_ &&
                                   std::none_of(tensors.begin(), tensors.end(), [](const auto& entry) {
                                       return entry.second.w4_convrot_kind != 0;
                                   });
         } else {
-            merge_lora_weights_ = resolve_lora_mode(mode, loader, backend_manager, module, row_split) == LORA_APPLY_MERGE;
+            merge_lora_weights_ = resolve_lora_mode(mode, loader, backend_manager, module, row_split_active_) == LORA_APPLY_MERGE;
         }
     }
 
@@ -490,7 +487,9 @@ namespace sd::dgl::models {
 
     bool ModelRuntime::rebuild() {
         model_.model_weights->set_layer_split(false);
-        configure_weight_loading();
+        model_.model_weights->prepare_file_io();
+        row_split_active_            = false;
+        model_.eager_load_supported_ = true;
         if (!build_runners_())
             return false;
 
@@ -498,7 +497,7 @@ namespace sd::dgl::models {
             LOG_ERROR("model metadata validation failed");
             return false;
         }
-        model_.eager_load_supported_   = !split_active(SDSplitMode::LAYER);
+        configure_lora_mode();
         model_.initialization_pending_ = true;
         if (!model_.defer_initialization_ && !model_.finish_initialization()) {
             return false;

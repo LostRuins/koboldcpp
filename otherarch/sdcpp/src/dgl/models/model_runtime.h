@@ -26,13 +26,13 @@ namespace sd::dgl::models {
         std::string params_backend_spec_;
         std::string split_mode_;
         bool ready_                = false;
+        bool row_split_active_     = false;
         bool merge_lora_weights_   = false;
         uint64_t catalog_revision_ = 0;
 
         bool rebuild();
-        void configure_weight_loading();
+        void configure_lora_mode();
         bool configure_backends();
-        bool split_active(SDSplitMode mode);
         bool supports_operation(BackendProbeOperation operation);
 
         template <typename T>

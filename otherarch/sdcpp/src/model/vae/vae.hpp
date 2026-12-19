@@ -27,6 +27,26 @@ protected:
                                        const sd::Tensor<float>& z,
                                        bool decode_graph) = 0;
 
+    enum class TileDecoder { None,
+                             Image,
+                             Video,
+                             Streaming };
+    enum class TileDecodeStatus { Fallback,
+                                  Failed,
+                                  Success };
+    TileDecoder tile_decoder = TileDecoder::None;
+
+    struct DecodeWindows {
+        VAETemporalTilePlan plan;
+        int64_t frames;
+        int padding, stride, overlap;
+    };
+
+    virtual ggml_cgraph* build_graph(ggml_tensor*, bool) { return nullptr; }
+    virtual ggml_cgraph* build_temporal_tile_graph(ggml_tensor*, const VAETemporalTile&, int) { return nullptr; }
+
+    TileDecodeStatus decode_tiled_gpu(int n_threads, const sd::Tensor<float>& input, const sd::TilingConfig& tiling, bool circular_x, bool circular_y, bool silent, sd::Tensor<float>& result, sd::Tensor<uint8_t>* packed, const DecodeWindows* windows = nullptr);
+
     virtual bool supports_temporal_tiling(VAETemporalDirection direction) const {
         SD_UNUSED(direction);
         return false;
@@ -47,6 +67,20 @@ protected:
         return 1;
     }
 
+    virtual VAETemporalTilePlan make_decode_plan(int64_t frames, const VAETemporalTilingConfig& config) {
+        VAETemporalTilingConfig resolved_config = config;
+        const int output_scale                  = get_temporal_tile_output_scale(VAETemporalDirection::DECODE);
+        if (output_scale > 1 &&
+            resolved_config.overlap == 0 &&
+            frames > resolved_config.tile_frames) {
+            LOG_WARN("%s temporal decode requires at least one overlapping latent frame; using overlap=1",
+                     get_desc().c_str());
+            resolved_config.overlap = 1;
+        }
+
+        return make_vae_temporal_tile_plan(frames, resolved_config);
+    }
+
     virtual sd::Tensor<float> _compute_temporal_tiled(const int n_threads,
                                                       const sd::Tensor<float>& input,
                                                       VAETemporalDirection direction,
@@ -55,17 +89,8 @@ protected:
             return _compute(n_threads, input, false);
         }
 
-        VAETemporalTilingConfig resolved_config = config;
-        const int output_scale                  = get_temporal_tile_output_scale(direction);
-        if (output_scale > 1 &&
-            resolved_config.overlap == 0 &&
-            input.shape()[2] > resolved_config.tile_frames) {
-            LOG_WARN("%s temporal decode requires at least one overlapping latent frame; using overlap=1",
-                     get_desc().c_str());
-            resolved_config.overlap = 1;
-        }
-
-        auto plan = make_vae_temporal_tile_plan(input.shape()[2], resolved_config);
+        const int output_scale = get_temporal_tile_output_scale(direction);
+        auto plan              = make_decode_plan(input.shape()[2], config);
         LOG_VERBOSE("%s temporal tiling: tile_frames=%d, overlap=%d, total_frames=%lld, tiles=%d",
                     get_desc().c_str(),
                     plan.tile_frames,
@@ -331,14 +356,16 @@ public:
         return std::move(output);
     }
 
+    // A decoder can deliver interleaved u8 pixels through packed and leave the float result empty.
     virtual sd::Tensor<float> decode(int n_threads,
                                      const sd::Tensor<float>& x,
                                      sd::TilingConfig tiling_params,
-                                     bool decode_video = false,
-                                     bool circular_x   = false,
-                                     bool circular_y   = false,
-                                     bool silent       = false) {
-        return decode(n_threads, x, tiling_params, decode_video, circular_x, circular_y, silent, true);
+                                     bool decode_video           = false,
+                                     bool circular_x             = false,
+                                     bool circular_y             = false,
+                                     bool silent                 = false,
+                                     sd::Tensor<uint8_t>* packed = nullptr) {
+        return decode(n_threads, x, tiling_params, decode_video, circular_x, circular_y, silent, true, packed);
     }
 
     sd::Tensor<float> decode(int n_threads,
@@ -348,12 +375,16 @@ public:
                              bool circular_x,
                              bool circular_y,
                              bool silent,
-                             bool auto_end) {
-        tiling_params           = resolve_tiling_params(tiling_params);
-        sd::Tensor<float> input = x;
+                             bool auto_end,
+                             sd::Tensor<uint8_t>* packed = nullptr) {
+        tiling_params     = resolve_tiling_params(tiling_params);
+        const auto& input = x;
         sd::Tensor<float> output;
 
         if (tiling_params.enabled) {
+            if (auto_end && tile_decoder != TileDecoder::None &&
+                decode_tiled_gpu(n_threads, input, tiling_params, circular_x, circular_y, silent, output, packed) != TileDecodeStatus::Fallback)
+                return output;
             const int scale_factor = get_scale_factor();
             int64_t W              = input.shape()[0] * scale_factor;
             int64_t H              = input.shape()[1] * scale_factor;
