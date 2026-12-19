@@ -189,6 +189,268 @@ maxhordectx = 0 #set to whatever maxctx is if 0
 maxhordelen = default_genlen
 modelbusy = threading.Lock()
 
+# Opt-in Vulkan device-loss recovery. A Vulkan device-loss error invalidates the
+# native backend context; recovery therefore uses a clean KoboldCpp process
+# restart (and model reload), rather than calling load_model() on a poisoned
+# native context. The retry interval is intentionally fixed at one minute.
+DEVICE_LOSS_RECOVERY_INTERVAL_SECONDS = 60
+device_loss_recovery_lock = threading.RLock()
+device_loss_recovery_wakeup = threading.Event()
+device_loss_recovery_worker_started = False
+device_loss_recovery_retry_active = False
+device_loss_recovery_state = {
+    "enabled": os.environ.get("KCPP_DEVICE_LOSS_RECOVERY", "0").strip().lower() in ("1", "true", "yes", "on"),
+    "supported": False,
+    "status": "disabled",
+    "message": "Automatic Vulkan device-loss recovery is disabled.",
+    "pending": False,
+    "detected_at": None,
+    "next_attempt_at": None,
+    "last_attempt_at": None,
+    "last_scan_devices": [],
+    "attempt_count": 0,
+    "last_error": "",
+}
+
+def _device_loss_recovery_supported():
+    """Recovery is specifically for the Vulkan backend, not CUDA/CPU."""
+    try:
+        return args is not None and getattr(args, "usevulkan", None) is not None
+    except Exception:
+        return False
+
+def _device_loss_recovery_status_payload():
+    with device_loss_recovery_lock:
+        payload = dict(device_loss_recovery_state)
+    payload["supported"] = _device_loss_recovery_supported()
+    payload["retry_interval_seconds"] = DEVICE_LOSS_RECOVERY_INTERVAL_SECONDS
+    return payload
+
+def _device_loss_recovery_set_enabled(enabled):
+    """Apply the UI preference to this process and preserve it across recovery restarts."""
+    enabled = bool(enabled)
+    supported = _device_loss_recovery_supported()
+    if enabled and not supported:
+        with device_loss_recovery_lock:
+            device_loss_recovery_state.update({
+                "enabled": False,
+                "supported": False,
+                "status": "unsupported",
+                "message": "This KoboldCpp instance is not using the Vulkan backend; device-loss recovery is unavailable.",
+                "pending": False,
+                "next_attempt_at": None,
+            })
+        os.environ.pop("KCPP_DEVICE_LOSS_RECOVERY", None)
+        os.environ.pop("KCPP_DEVICE_LOSS_RECOVERY_RETRY", None)
+        try:
+            if global_memory is not None and hasattr(global_memory, "__setitem__"):
+                global_memory["device_loss_recovery_enabled"] = False
+                global_memory["device_loss_recovery_retry"] = False
+        except Exception:
+            pass
+        return _device_loss_recovery_status_payload()
+
+    with device_loss_recovery_lock:
+        device_loss_recovery_state["enabled"] = enabled
+        device_loss_recovery_state["supported"] = supported
+        if not enabled:
+            device_loss_recovery_state.update({
+                "status": "disabled",
+                "message": "Automatic Vulkan device-loss recovery is disabled.",
+                "pending": False,
+                "next_attempt_at": None,
+            })
+            os.environ.pop("KCPP_DEVICE_LOSS_RECOVERY", None)
+            os.environ.pop("KCPP_DEVICE_LOSS_RECOVERY_RETRY", None)
+        else:
+            os.environ["KCPP_DEVICE_LOSS_RECOVERY"] = "1"
+            if not device_loss_recovery_state.get("pending"):
+                device_loss_recovery_state.update({
+                    "status": "armed",
+                    "message": "Automatic Vulkan device-loss recovery is armed. A clean reload will be attempted after a device-loss error.",
+                })
+    try:
+        if global_memory is not None and hasattr(global_memory, "__setitem__"):
+            global_memory["device_loss_recovery_enabled"] = enabled
+            if not enabled:
+                global_memory["device_loss_recovery_retry"] = False
+    except Exception:
+        pass
+    device_loss_recovery_wakeup.set()
+    return _device_loss_recovery_status_payload()
+
+def _is_vulkan_device_lost_error(error):
+    message = str(error or "").lower()
+    return "errordevicelost" in message or ("vk::" in message and "device" in message and "lost" in message)
+
+def _device_loss_recovery_schedule(reason, force=False):
+    """Schedule recovery only for a device-loss error or an explicit recovery retry."""
+    global friendlymodelname
+    if not force and not _is_vulkan_device_lost_error(reason):
+        return False
+    if not _device_loss_recovery_supported():
+        return False
+    with device_loss_recovery_lock:
+        if not device_loss_recovery_state.get("enabled"):
+            return False
+        if not device_loss_recovery_state.get("pending"):
+            now = time.time()
+            # Do not advertise a model as ready while its Vulkan device context
+            # has been lost; the clean reload will restore the real model name.
+            friendlymodelname = "inactive"
+            device_loss_recovery_state.update({
+                "pending": True,
+                "detected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "next_attempt_at": now + DEVICE_LOSS_RECOVERY_INTERVAL_SECONDS,
+                "status": "waiting",
+                "message": "Vulkan device loss detected. Waiting for active requests to drain; a device rescan and clean model reload will be attempted in 60 seconds.",
+                "last_error": str(reason or "Vulkan device lost"),
+            })
+            print("[Device Recovery] Vulkan device loss detected; scheduled a clean rescan/reload in 60 seconds.", flush=True)
+    device_loss_recovery_wakeup.set()
+    return True
+
+def _device_loss_recovery_rescan_vulkan():
+    """Refresh the Vulkan device inventory before the clean process reload."""
+    try:
+        for index in range(len(VKDevicesNames)):
+            VKDevicesNames[index] = ""
+        for index in range(len(VKIsDGPU)):
+            VKIsDGPU[index] = 0
+        MaxMemory[0] = 0
+        fetch_gpu_properties(False, True)
+    except Exception as exc:
+        print(f"[Device Recovery] Vulkan rescan reported: {type(exc).__name__}: {exc}", flush=True)
+    devices = [str(name) for name in VKDevicesNames if name]
+    with device_loss_recovery_lock:
+        device_loss_recovery_state["last_scan_devices"] = devices
+    print("[Device Recovery] Vulkan devices after rescan: " + (", ".join(devices) if devices else "none reported by vulkaninfo"), flush=True)
+    return devices
+
+def _device_loss_recovery_restart_backend():
+    """Restart via the admin supervisor when present, otherwise replace this process."""
+    os.environ["KCPP_DEVICE_LOSS_RECOVERY_RETRY"] = "1"
+    if getattr(args, "admin", False) and global_memory is not None:
+        try:
+            global_memory["device_loss_recovery_retry"] = True
+            current_model = global_memory.get("current_model") or "initial_model"
+            if current_model == "unload_model":
+                current_model = "initial_model"
+            current_base = global_memory.get("base_config", "") or ""
+            global_memory["restart_override_base_config"] = current_base
+            global_memory["restart_target"] = current_model
+            with device_loss_recovery_lock:
+                device_loss_recovery_state.update({
+                    "status": "restart_requested",
+                    "message": "Vulkan devices rescanned. The KoboldCpp admin supervisor is restarting the current model.",
+                    "pending": False,
+                    "next_attempt_at": None,
+                })
+            print(f"[Device Recovery] Requested admin-supervisor restart of '{current_model}'.", flush=True)
+            return
+        except Exception as exc:
+            print(f"[Device Recovery] Could not request supervisor restart: {exc}; falling back to process replacement.", flush=True)
+
+    # KoboldCpp sets this variable itself for explicit device selections. Clear
+    # that stale enumeration so the next process can reapply the configured GPU
+    # IDs against the newly enumerated Vulkan device list. User launch options
+    # (args.usevulkan / --device) remain unchanged.
+    if _device_loss_recovery_supported():
+        os.environ.pop("GGML_VK_VISIBLE_DEVICES", None)
+    executable = sys.executable
+    if getattr(sys, "frozen", False):
+        command = [executable] + list(sys.argv[1:])
+    else:
+        command = [executable] + list(sys.argv)
+    with device_loss_recovery_lock:
+        device_loss_recovery_state.update({
+            "status": "restarting",
+            "message": "Vulkan devices rescanned. Restarting KoboldCpp to recreate the native Vulkan context and reload the current model.",
+            "pending": False,
+            "next_attempt_at": None,
+        })
+    print("[Device Recovery] Replacing KoboldCpp process to recreate the Vulkan context and reload the model.", flush=True)
+    os.execv(executable, command)
+
+def _device_loss_recovery_worker():
+    """Retry a clean rescan/reload at one-minute intervals until recovery succeeds."""
+    while True:
+        device_loss_recovery_wakeup.wait(timeout=1.0)
+        device_loss_recovery_wakeup.clear()
+        with device_loss_recovery_lock:
+            enabled = bool(device_loss_recovery_state.get("enabled"))
+            pending = bool(device_loss_recovery_state.get("pending"))
+            next_attempt = device_loss_recovery_state.get("next_attempt_at")
+        if not enabled or not pending:
+            continue
+        wait_seconds = max(0.0, float(next_attempt or 0.0) - time.time())
+        if wait_seconds > 0:
+            device_loss_recovery_wakeup.wait(timeout=min(wait_seconds, 1.0))
+            continue
+        if not modelbusy.acquire(False):
+            with device_loss_recovery_lock:
+                device_loss_recovery_state["next_attempt_at"] = time.time() + 5.0
+                device_loss_recovery_state["status"] = "waiting_for_idle"
+                device_loss_recovery_state["message"] = "Waiting for the active model request to finish before device recovery."
+            continue
+        restart_requested = False
+        try:
+            with batched_cond:
+                active_requests = int((global_memory or {}).get("active_requests", 0) or 0) if global_memory is not None else 0
+                batch_active = int(batched_request_runner_count or 0) > 0
+            if active_requests > 0 or batch_active:
+                with device_loss_recovery_lock:
+                    device_loss_recovery_state["next_attempt_at"] = time.time() + 5.0
+                    device_loss_recovery_state["status"] = "waiting_for_idle"
+                    device_loss_recovery_state["message"] = "Waiting for queued or batched requests to finish before device recovery."
+                continue
+            with device_loss_recovery_lock:
+                if not device_loss_recovery_state.get("enabled") or not device_loss_recovery_state.get("pending"):
+                    continue
+                device_loss_recovery_state["status"] = "scanning"
+                device_loss_recovery_state["message"] = "Rescanning Vulkan devices before restarting the model backend."
+                device_loss_recovery_state["last_attempt_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                device_loss_recovery_state["attempt_count"] = int(device_loss_recovery_state.get("attempt_count", 0)) + 1
+            available_devices = _device_loss_recovery_rescan_vulkan()
+            if not available_devices:
+                # Avoid restarting the complete backend every minute while the
+                # physical GPU is still absent. Keep the HTTP/API process alive
+                # and retry enumeration on the next one-minute interval.
+                with device_loss_recovery_lock:
+                    device_loss_recovery_state.update({
+                        "status": "waiting_for_device",
+                        "message": "No Vulkan devices are currently visible. KoboldCpp remains online without a loaded model and will rescan devices again in 60 seconds.",
+                        "pending": True,
+                        "next_attempt_at": time.time() + DEVICE_LOSS_RECOVERY_INTERVAL_SECONDS,
+                    })
+                print("[Device Recovery] No Vulkan devices found; keeping the backend online and retrying the scan in 60 seconds.", flush=True)
+                continue
+            _device_loss_recovery_restart_backend()
+            restart_requested = True
+        except Exception as exc:
+            with device_loss_recovery_lock:
+                device_loss_recovery_state.update({
+                    "status": "retry_wait",
+                    "message": f"Device recovery attempt failed; retrying in 60 seconds: {type(exc).__name__}: {exc}",
+                    "pending": True,
+                    "next_attempt_at": time.time() + DEVICE_LOSS_RECOVERY_INTERVAL_SECONDS,
+                    "last_error": f"{type(exc).__name__}: {exc}",
+                })
+            print(f"[Device Recovery] Recovery attempt failed: {type(exc).__name__}: {exc}", flush=True)
+        finally:
+            if not restart_requested:
+                try:
+                    modelbusy.release()
+                except RuntimeError:
+                    pass
+
+def _device_loss_recovery_start_worker():
+    global device_loss_recovery_worker_started
+    with device_loss_recovery_lock:
+        if device_loss_recovery_worker_started:
+            return
+        device_loss_recovery_worker_started = True
+    threading.Thread(target=_device_loss_recovery_worker, daemon=True, name="KoboldCpp-Device-Recovery").start()
 
 def _mcp_connections_snapshot():
     """Return a stable snapshot of the existing MCP connections."""
@@ -7605,6 +7867,7 @@ class KcppServerRequestHandler(StreamWriteRetryMixin, http.server.SimpleHTTPRequ
             try:
                 return await self.generate_text(genparams, api_format, stream_flag)
             except Exception as ex:
+                _device_loss_recovery_schedule(ex)
                 if api_format not in (3, 4):
                     raise
                 print(f"Generate: Error while generating: {ex}")
@@ -7665,6 +7928,7 @@ class KcppServerRequestHandler(StreamWriteRetryMixin, http.server.SimpleHTTPRequ
                 handle.abort_generate()
                 await asyncio.sleep(0.1) #short delay
         except Exception as e:
+            _device_loss_recovery_schedule(e)
             print(e)
             if recovery_enabled:
                 generation_recovery_store.fail(recovery_genkey, str(e))
@@ -7951,6 +8215,16 @@ Change Mode<br>
             return None
 
         clean_path = clean_path.rstrip('/')
+        if clean_path == '/api/extra/device-recovery/status':
+            if not self.secure_endpoint():
+                return
+            payload = _device_loss_recovery_status_payload()
+            response_body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            self.send_response(200)
+            self.send_header('content-length', str(len(response_body)))
+            self.end_headers(content_type='application/json')
+            self._write_http_bytes(response_body)
+            return
         if clean_path == '/api/extra/mcp/reload/status':
             if not self.secure_endpoint():
                 return
@@ -8535,6 +8809,24 @@ Change Mode<br>
 
         self.path = self.path.rstrip('/')
         clean_path = self.path.split("?")[0] #for cases where we do not want query params
+        if clean_path == '/api/extra/device-recovery/config':
+            if not self.secure_endpoint():
+                return
+            try:
+                data = json.loads(body or b'{}')
+                if not isinstance(data, dict) or not isinstance(data.get('enabled'), bool):
+                    raise ValueError("Device recovery configuration requires a boolean 'enabled' value.")
+                payload = _device_loss_recovery_set_enabled(data['enabled'])
+                status_code = 200 if (not data['enabled'] or payload.get('supported')) else 409
+            except Exception as exc:
+                status_code = 400
+                payload = {'error': str(exc), 'code': 'invalid_request'}
+            response_body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            self.send_response(status_code)
+            self.send_header('content-length', str(len(response_body)))
+            self.end_headers(content_type='application/json')
+            self._write_http_bytes(response_body)
+            return
         if clean_path.startswith('/api/extra/mcp/'):
             if not self.secure_endpoint():
                 return
@@ -15150,7 +15442,7 @@ def main(launch_args, default_args):
     else:  # manager command queue for admin mode
         with multiprocessing.Manager() as mp_manager:
             initial_model = get_initial_admin_model(initial_config_path, args.admindir)
-            global_memory = mp_manager.dict({"tunnel_url": "", "restart_target":"", "input_to_exit":False, "load_complete":False, "restart_override_base_config":"", "last_active_timestamp":datetime.now(), "triggered_sleeping":False, "current_model":initial_model, "base_config":"", "swapReqType": None, "loadedReqTypes": [], "autoswapmode": False})
+            global_memory = mp_manager.dict({"tunnel_url": "", "restart_target":"", "input_to_exit":False, "load_complete":False, "restart_override_base_config":"", "last_active_timestamp":datetime.now(), "triggered_sleeping":False, "current_model":initial_model, "base_config":"", "swapReqType": None, "loadedReqTypes": [], "autoswapmode": False, "device_loss_recovery_enabled": os.environ.get("KCPP_DEVICE_LOSS_RECOVERY", "0").strip().lower() in ("1", "true", "yes", "on"), "device_loss_recovery_retry": False})
 
             if args.remotetunnel and not args.prompt and not args.benchmark and not args.cli:
                 setuptunnel(global_memory, True if args.sdmodel else False, True if (args.musicdiffusion or args.musicllm or args.ttsmodel or args.transcribemodel) else False)
@@ -15266,6 +15558,14 @@ def main(launch_args, default_args):
                                     reload_from_new_args(defaultargs)
                                     reload_new_config(maintarget_filepath,vars(args),True)
                                 global_memory["autoswapmode"] = args.autoswapmode
+                                if global_memory.get("device_loss_recovery_enabled", False):
+                                    os.environ["KCPP_DEVICE_LOSS_RECOVERY"] = "1"
+                                else:
+                                    os.environ.pop("KCPP_DEVICE_LOSS_RECOVERY", None)
+                                if global_memory.get("device_loss_recovery_retry", False):
+                                    os.environ["KCPP_DEVICE_LOSS_RECOVERY_RETRY"] = "1"
+                                else:
+                                    os.environ.pop("KCPP_DEVICE_LOSS_RECOVERY_RETRY", None)
                                 kcpp_instance = multiprocessing.Process(target=kcpp_main_process,kwargs={"launch_args": args, "g_memory": global_memory, "gui_launcher": False})
                                 kcpp_instance.daemon = True
                                 kcpp_instance.start()
@@ -15437,7 +15737,7 @@ def disableSwappedFieldsInConfig(args, swapReqType):
 
 def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
     global embedded_kailite, embedded_kcpp_docs, embedded_kcpp_sdui, embedded_kailite_gz, embedded_kcpp_docs_gz, embedded_kcpp_sdui_gz, embedded_lcpp_ui_gz, embedded_musicui, embedded_musicui_gz, start_time, exitcounter, global_memory, using_gui_launcher
-    global libname, args, friendlymodelname, friendlysdmodelname, fullsdmodelpath, password, fullwhispermodelpath, ttsmodelpath, embeddingsmodelpath, musicdiffusionmodelpath, musicllmmodelpath, friendlyembeddingsmodelname, has_audio_support, has_vision_support, cached_chat_template, cached_jinja_kwargs, cached_sd_info, preloaded_custom_jinja
+    global libname, args, friendlymodelname, friendlysdmodelname, fullsdmodelpath, password, fullwhispermodelpath, ttsmodelpath, embeddingsmodelpath, musicdiffusionmodelpath, musicllmmodelpath, friendlyembeddingsmodelname, has_audio_support, has_vision_support, cached_chat_template, cached_jinja_kwargs, cached_sd_info, preloaded_custom_jinja, device_loss_recovery_retry_active
 
     start_server = True
 
@@ -15446,6 +15746,18 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
     global_memory = g_memory
     if global_memory is not None:
         global_memory["active_requests"] = 0
+    device_loss_recovery_retry_active = os.environ.get("KCPP_DEVICE_LOSS_RECOVERY_RETRY", "0").strip().lower() in ("1", "true", "yes", "on")
+    try:
+        device_loss_recovery_retry_active = device_loss_recovery_retry_active or bool(global_memory.get("device_loss_recovery_retry", False))
+    except Exception:
+        pass
+    inherited_recovery_setting = os.environ.get("KCPP_DEVICE_LOSS_RECOVERY", "0").strip().lower() in ("1", "true", "yes", "on")
+    try:
+        inherited_recovery_setting = inherited_recovery_setting or bool(global_memory.get("device_loss_recovery_enabled", False))
+    except Exception:
+        pass
+    _device_loss_recovery_set_enabled(inherited_recovery_setting)
+    _device_loss_recovery_start_worker()
     using_gui_launcher = gui_launcher
     start_time = time.time()
 
@@ -15928,13 +16240,46 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         print(f"Loading Text Model: {modelname}", flush=True)
         if not modelname.endswith(".bin") and not modelname.endswith(".gguf"):
             print("WARNING: Selected Text Model does not seem to be a GGUF file! Are you sure you picked the right file?")
-        loadok = load_model(modelname)
+        load_error_device_lost = False
+        try:
+            loadok = load_model(modelname)
+        except Exception as load_error:
+            load_error_device_lost = _is_vulkan_device_lost_error(load_error)
+            _device_loss_recovery_schedule(load_error)
+            recovery_enabled = _device_loss_recovery_status_payload().get("enabled") and _device_loss_recovery_supported()
+            if not (recovery_enabled and (load_error_device_lost or device_loss_recovery_retry_active)):
+                raise
+            loadok = False
+            print(f"[Device Recovery] Model initialization raised {type(load_error).__name__}: {load_error}")
         print("Load Text Model OK: " + str(loadok))
         if not loadok:
-            exitcounter = 999
-            exit_with_error(3,"Could not load text model: " + modelname)
+            recovery_enabled = _device_loss_recovery_status_payload().get("enabled") and _device_loss_recovery_supported()
+            if recovery_enabled and (load_error_device_lost or device_loss_recovery_retry_active):
+                friendlymodelname = "inactive"
+                _device_loss_recovery_schedule("Vulkan model reinitialization did not succeed; waiting for the next one-minute device scan/reload attempt.", force=True)
+                print("[Device Recovery] Keeping the API online without a loaded text model; Vulkan device/model initialization will be retried every 60 seconds.", flush=True)
+            else:
+                exitcounter = 999
+                exit_with_error(3,"Could not load text model: " + modelname)
 
-        if args.mmproj and args.mmproj!="": # multimodal vision and audio support is only known at runtime
+        if loadok:
+            # A successful model load completes any prior recovery attempt.
+            device_loss_recovery_retry_active = False
+            os.environ.pop("KCPP_DEVICE_LOSS_RECOVERY_RETRY", None)
+            try:
+                if global_memory is not None:
+                    global_memory["device_loss_recovery_retry"] = False
+            except Exception:
+                pass
+        if loadok and _device_loss_recovery_status_payload().get("enabled"):
+            with device_loss_recovery_lock:
+                device_loss_recovery_state.update({
+                    "status": "armed",
+                    "message": "Vulkan model loaded. Automatic device-loss recovery is armed.",
+                    "pending": False,
+                    "next_attempt_at": None,
+                })
+        if loadok and args.mmproj and args.mmproj!="": # multimodal vision and audio support is only known at runtime
             has_audio_support = handle.has_audio_support()
             has_vision_support = handle.has_vision_support()
         else:
@@ -15943,7 +16288,7 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
 
         # The chat completions adapter is a list that needs derivation from chat templates
         # Try to derive chat completions adapter from chat template, now that we have the model loaded
-        if args.model_param:
+        if args.model_param and loadok:
             ctbytes = handle.get_chat_template()
             cached_chat_template = ctypes.string_at(ctbytes).decode("UTF-8","ignore")
             if cached_chat_template != "" and (chatcompl_adapter_list is not None and isinstance(chatcompl_adapter_list, list)):
