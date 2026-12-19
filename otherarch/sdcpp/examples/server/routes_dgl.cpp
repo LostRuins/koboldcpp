@@ -12,6 +12,7 @@
 
 #include "async_jobs.h"
 #include "common/common.h"
+#include "common/options.h"
 #include "dgl_templates_builtin.h"
 
 namespace {
@@ -111,6 +112,25 @@ namespace {
 
     bool valid_source(const std::string& source) {
         return source.find('\0') == std::string::npos;
+    }
+
+    bool request_allows_download(const ServerRuntime& runtime, const Request& req) {
+        // The server authenticates POST requests before routing when API keys are configured.
+        if (!runtime.svr_params->api_keys.empty())
+            return true;
+        const bool loopback = req.remote_addr == "127.0.0.1" || req.remote_addr == "::1" ||
+                              req.remote_addr == "::ffff:127.0.0.1";
+        return loopback && req.get_header_value("Origin") == "http://" + req.get_header_value("Host");
+    }
+
+    constexpr const char* download_auth_reason = "downloads require a server API key or a same-origin request from this machine";
+    constexpr const char* download_tls_reason  = "this server was built without HTTPS download support (SD_OPENSSL)";
+
+    std::string parse_source_body(const json& body) {
+        const auto& source = body.at("source").get_ref<const std::string&>();
+        if (source.empty() || !valid_source(source))
+            throw std::invalid_argument("Expected non-empty UTF-8 source");
+        return source;
     }
 
     std::string read_script(const fs::path& path) {
@@ -276,6 +296,8 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
     svr.Post("/sdcpp/v1/dgl/jobs", with_dgl_errors([&runtime](const Request& req, Response& res) {
                  std::string source;
                  std::vector<DglJobInput> inputs;
+                 std::string preview_mode;
+                 int preview_interval = 1;
                  try {
                      auto body = json::parse(req.body);
                      source    = std::move(body.at("source").get_ref<std::string&>());
@@ -285,6 +307,19 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
                      }
                      if (body.contains("inputs"))
                          inputs = parse_dgl_inputs(body.at("inputs"));
+                     preview_mode = body.value("preview", std::string("none"));
+                     if (!example_options::contains(example_options::preview_modes, preview_mode)) {
+                         send_error(res, 400, "preview must be none, proj, tae or vae");
+                         return;
+                     }
+                     const auto interval = body.value("preview_interval", json(1));
+                     if (!interval.is_number_integer()) {
+                         send_error(res, 400, "preview_interval must be an integer");
+                         return;
+                     }
+                     // No range check: the useful maximum is the step count, which is unknown until the
+                     // script runs. Any integer is safe because JobProgressGuard clamps it to at least 1.
+                     preview_interval = interval.get<int>();
                  } catch (const std::invalid_argument& error) {
                      send_error(res, 400, error.what());
                      return;
@@ -295,17 +330,25 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
                      send_error(res, status == SD_STATUS_OUT_OF_MEMORY ? 500 : 400, sd_dgl_error());
                      return;
                  }
-                 auto job                     = std::make_shared<AsyncGenerationJob>();
-                 job->kind                    = AsyncJobKind::Dgl;
-                 job->dgl_source              = std::move(source);
-                 job->dgl_inputs              = std::move(inputs);
-                 const auto origin            = req.get_header_value("Origin");
-                 const bool loopback          = req.remote_addr == "127.0.0.1" || req.remote_addr == "::1" ||
-                                                req.remote_addr == "::ffff:127.0.0.1";
-                 const bool local_same_origin = loopback && origin == "http://" + req.get_header_value("Host");
-                 // The server authenticates POST requests before routing when API keys are configured.
-                 job->dgl_allow_download = !runtime.svr_params->api_keys.empty() || local_same_origin;
-                 auto& manager           = *runtime.async_job_manager;
+                 auto job                  = std::make_shared<AsyncGenerationJob>();
+                 job->kind                 = AsyncJobKind::Dgl;
+                 job->dgl_source           = std::move(source);
+                 job->dgl_inputs           = std::move(inputs);
+                 job->dgl_preview_mode     = std::move(preview_mode);
+                 job->dgl_preview_interval = preview_interval;
+                 job->dgl_allow_download   = request_allows_download(runtime, req);
+                 if (job->dgl_allow_download && runtime.models->dgl_auto_download) {
+                     try {
+                         job->download_reservation = runtime.models->dgl_model_sources->reserve(job->dgl_source);
+                     } catch (const DGLModelSourceConflict& error) {
+                         send_error(res, 409, error.what());
+                         return;
+                     } catch (const std::runtime_error& error) {
+                         send_error(res, 400, error.what());
+                         return;
+                     }
+                 }
+                 auto& manager = *runtime.async_job_manager;
                  {
                      std::lock_guard<std::mutex> lock(manager.mutex);
                      purge_expired_jobs(manager);
@@ -321,5 +364,159 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
                      send_json(res, 202, response);
                  }
                  manager.cv.notify_one();
+             }));
+    svr.Post("/sdcpp/v1/dgl/models/check", with_dgl_errors([&runtime](const Request& req, Response& res) {
+                 std::string source;
+                 try {
+                     source = parse_source_body(json::parse(req.body));
+                 } catch (const std::invalid_argument& error) {
+                     send_error(res, 400, error.what());
+                     return;
+                 }
+                 std::vector<DGLModelSourceStatus> statuses;
+                 try {
+                     statuses = runtime.models->dgl_model_sources->inspect(source);
+                 } catch (const std::runtime_error& error) {
+                     send_error(res, 400, error.what());
+                     return;
+                 }
+                 json models = json::array();
+                 for (const auto& status : statuses) {
+                     json item = {
+                         {"path", status.path},
+                         {"url", status.url},
+                         {"line", status.line},
+                         {"state", dgl_model_source_state_name(status.state)},
+                     };
+                     if (!status.reason.empty())
+                         item["reason"] = status.reason;
+                     models.push_back(std::move(item));
+                 }
+                 const bool available = sd::download::available();
+                 const bool allowed   = available && request_allows_download(runtime, req);
+                 json response        = {{"download_allowed", allowed}, {"models", std::move(models)}};
+                 if (!allowed)
+                     response["download_reason"] = available ? download_auth_reason : download_tls_reason;
+                 send_json(res, 200, response);
+             }));
+
+    svr.Post("/sdcpp/v1/dgl/downloads", with_dgl_errors([&runtime](const Request& req, Response& res) {
+                 if (!request_allows_download(runtime, req)) {
+                     send_error(res, 403, download_auth_reason);
+                     return;
+                 }
+                 if (!sd::download::available()) {
+                     send_error(res, 501, download_tls_reason);
+                     return;
+                 }
+                 std::string source;
+                 std::vector<std::string> paths;
+                 try {
+                     const auto body = json::parse(req.body);
+                     source          = parse_source_body(body);
+                     if (body.contains("paths")) {
+                         if (!body.at("paths").is_array() || body.at("paths").empty())
+                             throw std::invalid_argument("paths must be a non-empty array of strings; omit it to download every missing file");
+                         for (const auto& path : body.at("paths")) {
+                             if (!path.is_string())
+                                 throw std::invalid_argument("paths must be an array of strings");
+                             paths.push_back(path.get<std::string>());
+                         }
+                     }
+                 } catch (const std::invalid_argument& error) {
+                     send_error(res, 400, error.what());
+                     return;
+                 }
+                 std::vector<DGLModelSourceStatus> statuses;
+                 try {
+                     statuses = runtime.models->dgl_model_sources->inspect(source);
+                 } catch (const std::runtime_error& error) {
+                     send_error(res, 400, error.what());
+                     return;
+                 }
+                 std::vector<std::string> selected;
+                 // Selected files that exist are checked against pending downloads but not fetched.
+                 std::vector<std::string> checked;
+                 std::string key;
+                 std::string problem;
+                 for (const auto& status : statuses) {
+                     const bool requested = std::find(paths.begin(), paths.end(), status.path) != paths.end();
+                     if (!paths.empty() && !requested)
+                         continue;
+                     // The key covers present files too, so it does not change as the job publishes them.
+                     if (status.state == DGLModelSourceStatus::State::Present) {
+                         if (!status.sha256.empty()) {
+                             checked.push_back(status.path);
+                             key += status.path + '\n' + status.url + '\n' + status.sha256 + '\n';
+                         }
+                     } else if (status.state == DGLModelSourceStatus::State::Missing) {
+                         selected.push_back(status.path);
+                         checked.push_back(status.path);
+                         key += status.path + '\n' + status.url + '\n' + status.sha256 + '\n';
+                     } else {
+                         if (requested) {
+                             send_error(res, 400, status.path + ": " + status.reason);
+                             return;
+                         }
+                         if (problem.empty())
+                             problem = status.path + ": " + status.reason;
+                     }
+                 }
+                 for (const auto& path : paths) {
+                     if (std::none_of(statuses.begin(), statuses.end(), [&](const auto& status) { return status.path == path; })) {
+                         send_error(res, 400, "model path has no model-source declaration: " + path);
+                         return;
+                     }
+                 }
+                 if (selected.empty()) {
+                     if (problem.empty())
+                         send_error(res, 409, "no declared model files are missing");
+                     else
+                         send_error(res, 400, problem);
+                     return;
+                 }
+
+                 DGLModelSources::Reservation reservation;
+                 try {
+                     reservation = runtime.models->dgl_model_sources->reserve(source, checked);
+                 } catch (const DGLModelSourceConflict& error) {
+                     send_error(res, 409, error.what());
+                     return;
+                 } catch (const std::runtime_error& error) {
+                     send_error(res, 400, error.what());
+                     return;
+                 }
+                 auto& manager = *runtime.async_job_manager;
+                 {
+                     std::lock_guard<std::mutex> lock(manager.mutex);
+                     purge_expired_jobs(manager);
+                     for (const auto& [id, existing] : manager.jobs) {
+                         if (existing->kind == AsyncJobKind::DglDownload && existing->download_key == key &&
+                             !existing->cancel_requested.load() &&
+                             (existing->status == AsyncJobStatus::Queued || existing->status == AsyncJobStatus::Generating)) {
+                             auto response        = make_async_job_json(manager, *existing);
+                             response["poll_url"] = "/sdcpp/v1/jobs/" + id;
+                             send_json(res, 202, response);
+                             return;
+                         }
+                     }
+                     if (count_pending_jobs(manager) >= manager.max_pending_jobs) {
+                         send_error(res, 429, "Job queue is full");
+                         return;
+                     }
+                     auto job                  = std::make_shared<AsyncGenerationJob>();
+                     job->kind                 = AsyncJobKind::DglDownload;
+                     job->dgl_source           = std::move(source);
+                     job->download_paths       = std::move(selected);
+                     job->download_key         = std::move(key);
+                     job->download_reservation = std::move(reservation);
+                     job->id                   = make_async_job_id(manager);
+                     manager.jobs.emplace(job->id, job);
+                     manager.download_queue.push_back(job->id);
+                     auto response        = make_async_job_json(manager, *job);
+                     response["poll_url"] = "/sdcpp/v1/jobs/" + job->id;
+                     send_json(res, 202, response);
+                 }
+                 manager.download_cv.notify_one();
              }));
 }

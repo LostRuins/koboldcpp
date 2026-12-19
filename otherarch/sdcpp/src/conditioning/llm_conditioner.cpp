@@ -1664,11 +1664,17 @@ struct Fibo2Conditioner : public LLMEmbedder {
         std::vector<LLM::ImageGrid> grids;
         size_t marker_start = 0;
         for (int i = 0; i < image_count; ++i) {
-            const auto& image = (*p.ref_images)[i];
-            int factor        = llm->config.vision.patch_size * llm->config.vision.spatial_merge_size;
-            int height = static_cast<int>(image.shape()[1]), width = static_cast<int>(image.shape()[0]);
-            int h       = std::max(factor, static_cast<int>(std::round(static_cast<double>(height) / factor)) * factor);
-            int w       = std::max(factor, static_cast<int>(std::round(static_cast<double>(width) / factor)) * factor);
+            const auto& image          = (*p.ref_images)[i];
+            constexpr int64_t max_side = 768;
+            const int64_t factor       = llm->config.vision.patch_size * llm->config.vision.spatial_merge_size;
+            const auto longest_side    = std::max(image.shape()[0], image.shape()[1]);
+            auto vision_dim            = [&](int64_t size) {
+                if (longest_side <= max_side)
+                    return sd::align_image_dimension(size, factor);
+                return std::max(factor, size * max_side / longest_side / factor * factor);
+            };
+            const int w = static_cast<int>(vision_dim(image.shape()[0]));
+            const int h = static_cast<int>(vision_dim(image.shape()[1]));
             auto pixels = sd::ops::interpolate(image, {w, h, image.shape()[2], image.shape()[3]}, sd::ops::InterpolateMode::Bicubic, false, true);
             auto rgb    = sd::Tensor<float>({w, h, 3, 1});
             for (int64_t pixel = 0; pixel < int64_t(w) * h; ++pixel) {
