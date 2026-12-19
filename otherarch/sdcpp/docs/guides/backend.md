@@ -460,10 +460,15 @@ With `--mmap`, weights read from the mapped model file skip RAM because
 reloads come from the page cache. Weights used by an operation that the compute
 device cannot run, such as INT8 tensorwise embeddings, are stored in RAM.
 
-A first load does not displace weights already resident in the params backend
-unless they belong to another component that is needed no sooner. Otherwise the
-new weights start at the next location on the chain. With CPU params and GPU
-compute, weights that do not fit in RAM can load directly from the model file
+A first load preserves resident weights unless they belong to another
+component that is needed no sooner. New weights that do not fit start at
+the next location on the chain.
+
+With CPU params and GPU compute, the runner first tries to free duplicate
+RAM blocks when space runs short. A block can yield if every weight in it
+already has a device copy and none is in use or reserved for prefetch.
+This leaves room for later segments in RAM while earlier segments stay on
+the GPU. Weights that still do not fit can load directly from the model file
 into their compute buffers. Weights that need host storage still require RAM.
 
 When a weight leaves a location, it is released if the next location already
@@ -481,8 +486,11 @@ weights whose params backend is the compute device, made after those weights
 moved to RAM or disk, stay until device memory is needed. When device memory is
 needed, GPU originals of weights with a separate merged LoRA copy move first,
 then copies that can be dropped, then resident weights that must be copied to
-the next location, then idle compute buffers. The capacity check that decides
-whether a graph needs segmentation counts the same actions.
+the next location, then idle compute buffers. Among equally urgent staged
+copies, the runner first drops blocks it can restore without reading the
+model file. It then favors buffers that the next upload can reuse directly.
+The capacity check that decides whether a graph needs segmentation counts
+the same actions.
 
 `--eager-load` reads weights when a model loads instead of on first use. Each
 weight takes the highest location on its chain with free capacity, leaving a

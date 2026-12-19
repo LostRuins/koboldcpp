@@ -458,7 +458,7 @@ Currently supported top-level request fields:
 | `n` | `integer` | Number of images |
 | `size` | `string` | Format `WIDTHxHEIGHT` |
 | `output_format` | `string` | `png`, `jpeg`, or `webp` |
-| `output_compression` | `integer` | Range is clamped to `0..100` |
+| `output_compression` | `integer` | Range is clamped to `0..100`; `webp` at 100 is lossless |
 
 Native extension fields:
 
@@ -791,7 +791,8 @@ can finish before decoding, ADetailer, or output encoding finishes.
 | `progress.pass` | `integer` | Sampling pass number within the job; zero before sampling |
 | `progress.completed` | `integer \| null` | Completed units in the current stage/pass |
 | `progress.total` | `integer \| null` | Actual total units, or null when unknown |
-| `progress.unit` | `string \| null` | `steps` for sampling, `images` for image output encoding; null when uncounted |
+| `progress.unit` | `string \| null` | `steps` for sampling, `images` for image output encoding, `bytes` for model downloads; null when uncounted |
+| `progress.rate` | `number \| null` | Smoothed download speed in bytes per second while `unit` is `bytes`. It excludes bytes reused from checkpoints and is null before the first measurement, when no data has arrived for 3 seconds, and for other stages. |
 | `progress.stage_elapsed_ms` | `integer` | Elapsed time in the current stage/detail/pass |
 | `progress.elapsed_ms` | `integer` | Job execution time, excluding queue time; zero before execution |
 
@@ -1309,6 +1310,8 @@ HTTP-only output fields:
 | --- | --- |
 | `output_format` | `string` |
 | `output_compression` | `integer` |
+
+`webp` at `output_compression` 100, the default, is encoded losslessly; lower values give lossy WebP. `png` is always lossless and `jpeg` always lossy.
 
 ### Optional Field Handling
 
@@ -1872,7 +1875,9 @@ read endpoints below.
 | POST /sdcpp/v1/dgl/script | Saves UTF-8 `source` at the relative path `name`, creating missing directories. Pass `previous_source` to update an existing script. A conflict returns HTTP 409. |
 | GET /sdcpp/v1/dgl/templates | Returns `templates`, an array of IDs such as `sd/sd1-5-txt2img.dgl`. |
 | GET /sdcpp/v1/dgl/template?id=sd%2Fsd1-5-txt2img.dgl | Returns the template as `source`. An unknown ID returns HTTP 404. |
-| POST /sdcpp/v1/dgl/jobs | Queues the source and optional named inputs. Returns a job ID and `poll_url` with HTTP 202. |
+| POST /sdcpp/v1/dgl/jobs | Queues the source with optional named inputs and preview settings. Returns a job ID and `poll_url` with HTTP 202. |
+| POST /sdcpp/v1/dgl/models/check | Reports each `# model-source:` declaration in `source` without network access. See [Model file downloads](#model-file-downloads). |
+| POST /sdcpp/v1/dgl/downloads | Queues a download of missing declared model files. Returns a `dgl_download` job ID and `poll_url` with HTTP 202. |
 | GET /sdcpp/v1/jobs/{id} | Returns job status and progress, plus any error or result with tensor descriptions and inline encoded media |
 | POST /sdcpp/v1/jobs/{id}/cancel | Cancels a queued job or requests cancellation of a running job |
 
@@ -1906,10 +1911,18 @@ output format.
 }
 ```
 
+Set the optional `preview` field to `proj`, `tae` or `vae` to receive
+intermediate images in the job's `preview` object while the script samples. The
+default is `none`. `preview_interval` follows the
+[preview interval semantics](#preview-interval-semantics). The `tae` and `vae`
+modes use the decoder that the script supplies with
+[`preview(decoder=...)`](../../docs/dgl.md#sampling-previews), and fall back to
+`proj` without one.
+
 Invalid source, missing or unknown input names, invalid input objects,
-incompatible input types, and malformed Base64 return HTTP 400 before the job
-is queued. Errors while running the script, such as invalid image data inside
-a valid Base64 input, appear in the job status.
+incompatible input types, malformed Base64, and invalid preview settings return
+HTTP 400 before the job is queued. Errors while running the script, such as
+invalid image data inside a valid Base64 input, appear in the job status.
 
 Failed jobs report `error.code` and `error.message`. When execution reports
 `out_of_memory`, the message includes the memory failure details available
@@ -1917,14 +1930,81 @@ from the runtime.
 
 Scripts share the component cache and execution settings used for generation.
 With `--autodl on`, API-key-authenticated DGL jobs and loopback jobs with a
-same-origin `Origin` header can download missing declared models. The job reports
-`progress.stage = "downloading"` with aggregate download progress, including
-bytes reused from checkpoints, and a total once the sizes of all pending files
-are known. Its detail shows the file name for a single download or the number
-of verified files for multiple downloads.
+same-origin `Origin` header can download missing declared models. Files
+download one at a time. The job reports `progress.stage = "downloading"` with
+byte progress for the current file, including bytes reused from checkpoints.
+Its detail shows the file name, prefixed with the file's position, such as
+`2/3: name`, when several files are pending. A job whose declared file another
+pending download expects with a different `sha256` is rejected with HTTP 409.
 Model reads are restricted to the configured model directories. Script writes
 are restricted to `--output-dir`, which defaults to `output/` in the server's
 working directory.
+
+### Model file downloads
+
+The Web UI uses these endpoints to offer a download button for missing model
+files declared by [`# model-source:`](../../docs/dgl.md#model-sources). They
+work without `--autodl`, which only controls downloads at the start of a DGL job.
+
+`POST /sdcpp/v1/dgl/models/check` takes an `application/json` body with the
+`source` string. It does not access the network:
+
+```json
+{
+  "download_allowed": true,
+  "models": [
+    {
+      "path": "models/vae/minimax_h3_audio_vae_fp32.safetensors",
+      "url": "https://huggingface.co/...",
+      "line": 5,
+      "state": "missing"
+    }
+  ]
+}
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `present` | The file exists. |
+| `missing` | The file is absent and can be downloaded. |
+| `no_digest` | The file is absent, and the declaration has no `sha256`, so the server will not download it. |
+| `blocked` | The file cannot be downloaded: it is outside the server's model directories, or its host or target directory is not allowed. `reason` explains why. Existence is not reported for paths outside the model directories. |
+
+`download_allowed` is `true` for requests authenticated with a server API key
+and for loopback requests that send a same-origin `Origin` header, on a server
+built with [OpenSSL support](../../docs/build.md#openssl-support). Otherwise
+`download_reason` explains why. A malformed declaration returns HTTP 400.
+
+`POST /sdcpp/v1/dgl/downloads` takes `source` and an optional non-empty `paths`
+array of declared paths. Without `paths`, it downloads every `missing` file. The server
+downloads only declared files and applies the host, digest and directory checks
+from [DGL model downloads](README.md#dgl-model-downloads). Downloads run on their
+own queue and do not wait for generation jobs. A request that matches a queued or
+running download returns that job instead of queuing another one, including
+after the job has finished some of its files. Downloads and
+DGL jobs with automatic downloads transfer one file at a time, and each file
+uses up to `--download-threads` connections, so that limit applies to the whole
+server. Queued requests can include several files, which download in order. A
+request waits while another one transfers, and it skips files that the other
+request finished. The server reserves each selected file and its `sha256` when it
+queues the request. Until the request ends, a download or an automatic-download
+DGL job that expects a different `sha256` for the same file is rejected with
+HTTP 409. After a download, the server refreshes the model file catalog.
+
+| Status | Meaning |
+| --- | --- |
+| `202 Accepted` | The response is the download job. Poll `poll_url` and cancel it with the job cancellation endpoint. |
+| `400 Bad Request` | The source is invalid, `paths` is empty, or a requested path is undeclared, `no_digest` or `blocked`. |
+| `403 Forbidden` | The request is not allowed to download. |
+| `501 Not Implemented` | The server was built without HTTPS download support. |
+| `409 Conflict` | No selected file is missing, or a pending download expects a different `sha256` for a selected file. |
+| `429 Too Many Requests` | The job queue is full. |
+
+The job reports `progress.stage = "downloading"` with byte progress for the
+current file and `progress.rate`. The detail has the same format as in DGL
+jobs. On success,
+`result.paths` lists the requested paths. A failed download reports
+`error.code = "download_failed"`.
 
 Cancellation returns the current job status with HTTP 200. A queued job
 becomes `cancelled` immediately. A running job sets the `cancel_requested`

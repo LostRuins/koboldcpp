@@ -9,7 +9,7 @@ namespace sd::weights {
     class SegmentPrefetch {
     public:
         virtual ~SegmentPrefetch() = default;
-        virtual void enter(uintptr_t session, size_t segment) = 0;
+        virtual void enter(uintptr_t session, size_t segment, ggml_backend_t consumer = nullptr) = 0;
         virtual void leave(uintptr_t session)                  = 0;
         virtual void finish(uintptr_t session)                 = 0;
         virtual void schedule(uintptr_t session, size_t current,
@@ -33,7 +33,7 @@ namespace sd::weights {
         };
 
         WeightPrefetcher(PrefetchPolicy& policy, WeightStore& store) : policy_(policy), store_(store) {}
-        void enter(uintptr_t session, size_t segment) override;
+        void enter(uintptr_t session, size_t segment, ggml_backend_t consumer = nullptr) override;
         void leave(uintptr_t session) override;
         void finish(uintptr_t session) override;
         void schedule(uintptr_t session, size_t current,

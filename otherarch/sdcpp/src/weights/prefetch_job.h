@@ -101,7 +101,7 @@ namespace sd::weights {
         void prepare_uploads(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer, bool upload_file);
         bool has_uploads() const { return !uploads_.empty(); }
         bool submit(WeightTransfer& uploader, UploadPhase phase);
-        void commit(WeightStore& store, const PrefetchPolicy& policy, uint64_t epoch);
+        void commit(WeightStore& store, const PrefetchPolicy& policy, uint64_t epoch, ggml_backend_t consumer = nullptr);
         bool promote_host(WeightStore& store, const PrefetchPolicy& policy);
         bool revoke_device(ggml_backend_t backend);
         void drop_host();

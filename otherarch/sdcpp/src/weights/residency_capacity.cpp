@@ -42,7 +42,7 @@ namespace sd::weights {
         }
         // Weight copies go first: a copy demoted once is cheap to drop later, while compute
         // buffers are reused by every graph.
-        const auto candidates  = plan_reclaim(request, required_params, preferred_eviction_order, protected_params);
+        const auto candidates = plan_reclaim(request, required_params, preferred_eviction_order, protected_params);
         auto protected_weights = protected_params;
         protected_weights.insert(protected_weights.end(), required_params.begin(), required_params.end());
         for (const auto& block : candidates) {
@@ -200,9 +200,12 @@ namespace sd::weights {
         }
 
         if (!weight_allocation || !max_ram_bytes_ || pending <= max_ram_bytes_) {
-            std::unordered_set<TensorState*> protected_states(required_states.begin(), required_states.end());
-            protect_prefetched_states(protected_states);
-            while (evict_host_weight_block(protected_states, limit) ||
+            Request request;
+            request.tier           = Tier::Host;
+            request.priority_limit = limit;
+            for (auto* state : required_states)
+                request.protected_weights.insert(reinterpret_cast<WeightId>(state));
+            while (evict_host_weight_block(request) ||
                    (!optional && evict_idle_resource_ && evict_idle_resource_())) {
                 if (fits())
                     return true;

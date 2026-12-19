@@ -342,6 +342,16 @@ namespace sd {
         }
     }
 
+#ifndef SD_USE_UPSTREAM_GGML
+    ggml_backend_submission_t ComputeWorkspace::defer_segment() {
+        GGML_ASSERT(active_ && scheduler_);
+        auto submission = ggml_backend_sched_defer(scheduler_);
+        if (submission)
+            active_ = false;
+        return submission;
+    }
+#endif
+
     bool ComputeWorkspace::segment_end() noexcept {
         if (!active_) {
             return true;

@@ -352,6 +352,7 @@ int main(int argc, const char** argv) {
     }
 
     std::thread async_worker(async_job_worker, std::ref(runtime));
+    std::thread download_worker(download_job_worker, std::ref(runtime));
 
     SDHttpServer svr(svr_params);
 
@@ -407,8 +408,13 @@ int main(int argc, const char** argv) {
     {
         std::lock_guard<std::mutex> lock(async_job_manager.mutex);
         async_job_manager.stop = true;
+        for (auto& entry : async_job_manager.jobs)
+            if (entry.second->kind == AsyncJobKind::DglDownload)
+                entry.second->cancel_requested.store(true);
     }
     async_job_manager.cv.notify_all();
+    async_job_manager.download_cv.notify_all();
     async_worker.join();
+    download_worker.join();
     return exit_code;
 }

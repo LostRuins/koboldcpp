@@ -209,7 +209,11 @@ Device order:
 2. Weights needed later by the current plan.
 3. Actions that reload none of the request's weights.
 4. Drops and releases before moves.
-5. The caller's preferred eviction order, then least recently used.
+5. Staged blocks whose weights all have another resident copy or a reusable
+   merged LoRA cache. A single missing weight can force a file read on reuse.
+6. For an upload that can take over a staging buffer, an exact match in
+   buffer type and size.
+7. The caller's preferred eviction order, then least recently used.
 
 RAM order: merged caches oldest first, then weights needed later, then shared
 compute copies, then least recently used.
@@ -328,7 +332,7 @@ preparation path copies from the prefetched host tensors. ZIP
 entries use the synchronous reader because a shared entry can decompress to
 more bytes than the requested tensor.
 
-The execution thread waits for the segment's own batch before activation.
+The execution thread waits for the segment's own file batch before activation.
 Destroying a read ticket cancels a queued read or waits for an active one.
 The batch waits for outstanding uploads before releasing its buffers. Parameters
 bound to a file mapping read from that mapping. The prefetched tensors
@@ -374,3 +378,33 @@ so neither keeps the other alive.
 request can release the request's own weights when the plan counts their reload
 bytes, so loading and staging repeat until a pass leaves every weight in place.
 During a merge, only compute copies and in-place targets are pinned.
+
+For a single scheduler split that writes all outputs directly into the
+graph-cut cache, the CPU can submit the next segment before the GPU
+finishes the current one. The backend must explicitly support ordered
+execution and nonblocking event queries. Queue order protects reuse of
+the compute arena and cut buffers. The measurement scheduler can size
+the next graph without synchronizing the backend. Replacing live storage,
+writing host inputs into the arena or returning cuts to the general pool
+requires waiting for earlier work. Evaluation callbacks and output capture
+keep the synchronous path.
+
+A completion event keeps each submission's graph context, extension plan
+and weight leases alive. Ordinary unmerged compute copies can instead
+record their last reader and hand an exact-size buffer to a later upload.
+Weights that still need their leases, including merged LoRA targets, are
+released before preparing the next segment so it can reclaim their space.
+
+Device-side event waits are a separate capability. The upload queue waits
+for the last reader before overwriting a buffer. For uploads from persistent
+host storage, the compute queue waits for the upload event. The same event
+protects the host allocation and its registration until the copy completes.
+Without device-side waits, the host waits for the corresponding event.
+Windows CUDA also waits on the host before overwriting a busy destination,
+after submitting the next block, to avoid serializing copies under WDDM.
+
+CUDA, ROCm, MUSA and Metal provide both capabilities when events are
+available. Vulkan enables them for asynchronous execution without forced
+serialization, performance logging or result checking. The Vulkan backend
+retains event resources until the command buffers using them can be recycled.
+Backends that do not opt in, including SYCL, synchronize between segments.

@@ -56,6 +56,9 @@ namespace sd::weights {
         // Loader-retained mappings cannot be reclaimed by freeing them.
         bool fixed = false;
         std::vector<Copy> copies;
+        // Every staged weight can be restored without reading the model file.
+        bool has_backing        = false;
+        const void* buffer_type = nullptr;
     };
 
     struct Snapshot {

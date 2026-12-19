@@ -552,7 +552,13 @@ namespace sd::dgl::ops {
         }
 
         Tensor<float> to_denoised(const models::DiffusionPrediction& prediction, const Tensor<float>& raw) const {
-            return x_ * prediction.skip_scale + raw * prediction.output_scale;
+            if (raw.shape() != x_.shape())
+                return x_ * prediction.skip_scale + raw * prediction.output_scale;
+            Tensor<float> result(x_.shape());
+            tensor_for_each(result.numel(), [&](int64_t i) {
+                result.data()[i] = x_.data()[i] * prediction.skip_scale + raw.data()[i] * prediction.output_scale;
+            });
+            return result;
         }
 
         const Tensor<float>& denoised(Result& result) const {
