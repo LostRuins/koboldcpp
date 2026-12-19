@@ -13,5 +13,6 @@
     {"omnivoice", engine::models::omnivoice::make_omnivoice_loader()},
     {"breeze_tts", engine::models::breeze_tts::make_breeze_tts_loader()},
     {"ming3_tts", engine::models::ming3_tts::make_ming3_tts_loader()},
+    {"tiny_voca", engine::models::tiny_voca::make_tiny_voca_loader()},
     {"neutts", engine::models::neutts::make_neutts_loader()},
     {"qwen3_tts", engine::models::qwen3_tts::make_qwen3_tts_loader()},

@@ -34,6 +34,16 @@ Run the repository script against an Audio.cpp checkout or source snapshot:
 ./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component yue2 -ModelSourcesOnly
 ```
 
+Sync `tiny_voca` separately from Audio.cpp commit
+`f79c88068a37319eaee105108a1941e471dea8a7` in a separate checkout.
+This revision includes the optimized waveform head and standalone Dizione
+phonemizer. Later revisions depend on a newer shared Unicode framework.
+The `all` selection skips this separately pinned model.
+
+```powershell
+./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio-f79c8806 -Component tiny_voca -ModelSourcesOnly
+```
+
 The script is intentionally additive: it overwrites files in its explicit
 manifest but does not delete anything. This makes an upstream refresh safe to
 review in Git and prevents a malformed source path from deleting local adapter
@@ -99,6 +109,8 @@ exact upstream commit cannot be recorded until a real checkout is supplied.
   delivery instructions, voice design, and reference-audio cloning. A
   reference without a transcript uses CAMPPlus speaker-only conditioning;
   adding the exact transcript also enables the acoustic latent prompt.
+- `tiny_voca` is an English-only offline CPU model with two built-in voices,
+  24 kHz mono output and no external phonemizer or voice cloning.
 - `neutts`: NeuTTS 2E English offline generation with nine built-in voices
   and seven fixed emotion tokens. It does not support reference-audio cloning
   or free-form delivery instructions. Upstream streaming remains synchronized
@@ -207,6 +219,18 @@ Language selection and advanced diffusion, duration, chunking, and sampling
 controls remain available through `audiocpp_extra_params_json`.
 Streaming is intentionally not exposed because upstream implements it as
 text-chunked event delivery rather than a distinct streaming model runtime.
+
+Load [tiny-voca-orig.gguf](https://huggingface.co/n4ze3m/tiny-voca/blob/main/gguf/tiny-voca-orig.gguf)
+with `--ttsmodel`. Use `voice` or `voice_id` to select `M2` (default) or `F2`,
+case-insensitively. An explicit `voice_id` takes precedence. Kobo and Shouty
+select M2. Cheery, Sleepy and Chatty select F2. The model runs on CPU even
+with `--ttsgpu`. Both TTS endpoints accept `speed` (0.25 to 4),
+`semitone_shift` (integer from -24 to 24), `pitch_shift` (-1.4 to 1.4 in
+log-frequency units), `pitch_range` (0 to 3) and the usual `seed`.
+
+```json
+{"input":"Good morning!","voice":"F2","speed":1.1,"seed":42}
+```
 
 Pass `neutts-2e-orig.gguf` as the normal TTS model. `voice` or `voice_id`
 selects `dave`, `emily`, `greta`, `jo`, `juliette`, `mateo`, `paul`, `sophie`,

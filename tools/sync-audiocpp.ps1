@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $SourceRoot,
 
-    [ValidateSet("supertonic", "yue2", "sheetsage2", "qwen3_asr", "audio8_asr", "sense_asr", "mms_forced_aligner", "fish_audio", "maya1", "chatterbox", "chatterbox_turbo", "kitten_tts2", "soprano_tts", "cosyvoice3", "pocket_tts", "vibevoice", "voxcpm2", "voxcpm1", "omnivoice", "breeze_tts", "ming3_tts", "neutts", "qwen3_tts", "all")]
+    [ValidateSet("supertonic", "yue2", "sheetsage2", "qwen3_asr", "audio8_asr", "sense_asr", "mms_forced_aligner", "fish_audio", "maya1", "chatterbox", "chatterbox_turbo", "kitten_tts2", "soprano_tts", "cosyvoice3", "pocket_tts", "vibevoice", "voxcpm2", "voxcpm1", "omnivoice", "breeze_tts", "ming3_tts", "neutts", "tiny_voca", "qwen3_tts", "all")]
     [string[]] $Component = @("all"),
 
     [switch] $ModelSourcesOnly
@@ -591,9 +591,19 @@ foreach ($name in $Component) {
         [void] $selected.Add("breeze_tts")
         [void] $selected.Add("ming3_tts")
         [void] $selected.Add("neutts")
+        # tiny_voca uses a separate pinned revision. Sync it independently.
+        Write-Warning "Sync tiny_voca separately from f79c8806 with -ModelSourcesOnly."
         [void] $selected.Add("qwen3_tts")
     } else {
         [void] $selected.Add($name)
+    }
+}
+
+if ($selected.Contains("tiny_voca")) {
+    $frontend = Join-Path $sourceRoot "src/community_models/tiny_voca/dizione/text.h"
+    if (-not $ModelSourcesOnly -or -not (Test-Path -LiteralPath $frontend) -or
+        (Select-String -LiteralPath $frontend -SimpleMatch "engine/framework/text/codepoints.h" -Quiet)) {
+        throw "Use Audio.cpp f79c8806 for standalone tiny_voca with -ModelSourcesOnly (see README.kcpp.md)."
     }
 }
 
@@ -684,6 +694,15 @@ if ($selected.Contains("ming3_tts")) {
     foreach ($relativePath in $ming3TtsFiles) {
         Copy-AudioCppFile $relativePath
     }
+}
+
+if ($selected.Contains("tiny_voca")) {
+    # f79c8806 still has the standalone Dizione frontend. Later revisions
+    # require the newer shared Unicode framework and backend teardown API.
+    Copy-AudioCppTree "include/engine/community_models/tiny_voca"
+    Copy-AudioCppTree "src/community_models/tiny_voca"
+    Copy-AudioCppFile "model_specs/tiny_voca.json"
+    Copy-AudioCppFile "src/framework/sampling/noise.cpp"
 }
 
 if ($selected.Contains("neutts")) {
@@ -972,6 +991,11 @@ $ttsLoaders = @(
         Family = "ming3_tts"
         Header = "engine/models/ming3_tts/session.h"
         Factory = "engine::models::ming3_tts::make_ming3_tts_loader"
+    },
+    @{
+        Family = "tiny_voca"
+        Header = "engine/community_models/tiny_voca/session.h"
+        Factory = "engine::models::tiny_voca::make_tiny_voca_loader"
     },
     @{
         Family = "neutts"

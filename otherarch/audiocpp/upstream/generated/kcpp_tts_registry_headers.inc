@@ -13,5 +13,6 @@
 #include "engine/models/omnivoice/loader.h"
 #include "engine/models/breeze_tts/session.h"
 #include "engine/models/ming3_tts/session.h"
+#include "engine/community_models/tiny_voca/session.h"
 #include "engine/models/neutts/session.h"
 #include "engine/models/qwen3_tts/loader.h"

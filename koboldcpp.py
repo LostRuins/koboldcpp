@@ -3891,7 +3891,7 @@ def tts_generate(genparams):
         "min_tokens", "template_name", "instruct", "emotion",
         "x_vector_only_mode", "subtalker_do_sample", "subtalker_temperature",
         "subtalker_top_k", "subtalker_top_p", "stream_chunk_policy",
-        "stream_frames_per_event")
+        "stream_frames_per_event", "speed", "semitone_shift", "pitch_shift", "pitch_range")
     audiocpp_options = {
         key: genparams[key] for key in audiocpp_option_names
         if key in genparams and isinstance(genparams[key], (str, int, float, bool))

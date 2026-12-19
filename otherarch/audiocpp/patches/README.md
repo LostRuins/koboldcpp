@@ -60,5 +60,9 @@ patches listed here. Recheck these after every run of `sync-audiocpp.ps1`.
     every platform. This avoids an otherwise unnecessary Android `liblog`
     dependency while preserving protobuf diagnostics in Termux.
 
+20. `include/engine/framework/runtime/cache_slots.h` includes the five-line
+    `for_each_value` helper from Audio.cpp f79c8806 for tiny-voca graph cache
+    accounting. Preserve it during a shared framework refresh.
+
 Do not add KCPP adapter behavior to upstream-owned files. Put it in the parent
 directory so upstream refreshes remain reviewable.

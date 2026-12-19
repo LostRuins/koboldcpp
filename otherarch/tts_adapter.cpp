@@ -784,6 +784,9 @@ bool ttstype_load_model(const tts_load_model_inputs inputs)
             options.backend.type = inputs.gpulayers > 0
                 ? engine::core::BackendType::BestAvailable
                 : engine::core::BackendType::Cpu;
+            if (audiocpp_tts_family == "tiny_voca") {
+                options.backend.type = engine::core::BackendType::Cpu;
+            }
             if (audiocpp_tts_family == "vibevoice" &&
                 options.backend.type == engine::core::BackendType::BestAvailable) {
                 // VibeVoice validates the requested backend before Audio.cpp's
@@ -1782,6 +1785,10 @@ static void parse_audiocpp_request_options(
             if (requested_voice != nullptr && value.is_string()) {
                 *requested_voice = value.as_string();
             }
+        } else if (audiocpp_tts_family != "tiny_voca" &&
+                   (key == "speed" || key == "semitone_shift" || key == "pitch_shift" || key == "pitch_range")) {
+            // Other model contracts may reject these speech options.
+            continue;
         } else if (value.is_string()) {
             options[key] = value.as_string();
         } else if (value.is_number()) {
@@ -2034,6 +2041,16 @@ static tts_generation_outputs ttstype_generate_audiocpp(const tts_generation_inp
                            inputs.speaker_seed <= static_cast<int>(qwen3_custom_voices.size())) {
                     request.options["voice_id"] = qwen3_custom_voices[inputs.speaker_seed - 1];
                 }
+            }
+        } else if (audiocpp_tts_family == "tiny_voca") {
+            auto & voice = request.options.try_emplace("voice_id", audiocpp_requested_voice).first->second;
+            std::transform(voice.begin(), voice.end(), voice.begin(),
+                [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+            if (voice == "CHEERY" || voice == "SLEEPY" || voice == "CHATTY" ||
+                voice == "ONYX" || voice == "ECHO" || voice == "SHIMMER") {
+                voice = "F2";
+            } else if (voice.empty() || voice == "KOBO" || voice == "SHOUTY" || voice == "ALLOY" || voice == "NOVA") {
+                voice = "M2";
             }
         } else if (audiocpp_tts_family == "neutts") {
             std::string voice = std::move(audiocpp_requested_voice);
