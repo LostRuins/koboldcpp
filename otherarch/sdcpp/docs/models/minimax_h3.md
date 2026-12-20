@@ -601,6 +601,9 @@ They already include video flow shift 12, so keep the default flow shift.
 - Width and height are aligned upward to a multiple of 32.
 - Frame count is aligned upward to the `17k + 5` grid, with a minimum of 5.
 - MiniMax-H3 runs at 24 fps; another requested value is overridden.
+- Feed-forward layers use the backend's default matrix multiplication
+  precision. For FP16 and block-quantized weights, the model scales inputs
+  by 1/128 and restores the output scale to reduce the risk of FP16 overflow.
 - Attention head grouping is controlled by
   `--model-args minimax_h3_attn_chunk_budget=2`, in GiB (default: `2`).
   The budget estimates the size of a single FP32 Q/K tensor per group:

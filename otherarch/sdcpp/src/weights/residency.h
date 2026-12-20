@@ -201,6 +201,7 @@ namespace sd::weights {
         PrefetchPlan plan_prefetch(const std::vector<ggml_tensor*>& tensors, bool files_only) const override;
         std::vector<PrefetchCandidate> prefetch_candidates(const std::vector<TensorState*>& states, bool files_only, bool model) const;
         PrefetchPublication file_publication(const TensorState& state) const;
+        static bool use_streaming_prefetch(ggml_backend_t backend);
         bool admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states) override;
         bool admit_device(const DeviceAdmission& device) override;
         void pin_host(const TensorState& state, ggml_backend_buffer_t buffer, HostPin& pin) override;

@@ -95,6 +95,7 @@ enum sd_cache_mode_t {
     SD_CACHE_TAYLORSEER,
     SD_CACHE_CACHE_DIT,
     SD_CACHE_SPECTRUM,
+    SD_CACHE_MODE_COUNT,
 };
 
 enum sd_hires_upscaler_t {

@@ -717,12 +717,12 @@ ArgOptions SDContextParams::get_options() {
          }},
         {"",
          "--attn-type",
-         "auto|flash|sage|int8|sol|spark|off (i8 is an alias of int8) or module assignments (default: auto), "
-         "e.g. auto,diffusion=sol,te=off. sage, int8, sol, and spark are diffusion-only and use flash attention "
+         "auto|flash|sage|sage1|sage2|sage2++|sage3|int8|sol|spark|off (i8 is an alias of int8) or module assignments (default: auto), "
+         "e.g. auto,diffusion=sol,te=off. All sage modes, int8, sol, and spark are diffusion-only and use flash attention "
          "for unsupported layers. Repeated options and their aliases merge in order",
          [this](int argc, const char** argv, int index) {
              if (++index >= argc || argv[index][0] == '\0') {
-                 LOG_ERROR("--attn-type requires auto, flash, sage, int8, sol, spark, off, or module assignments");
+                 LOG_ERROR("--attn-type requires auto, flash, sage, sage1, sage2, sage2++, sage3, int8, sol, spark, off, or module assignments");
                  return -1;
              }
              return append_attn_type("--attn-type", argv[index]) ? 1 : -1;

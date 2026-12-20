@@ -569,8 +569,10 @@ a separate file. `path` selects the main text encoder weights; use `clip_l_path`
 Component loaders accept `backend`, `params_backend`,
 `wtype`, `tensor_type_rules`, `split_mode`, `attn_type` and `conv_direct_mode`.
 Pass one setting per loader parameter. `attn_type` accepts `"auto"`, `"flash"`,
-`"sage"`, `"int8"` (alias `"i8"`), `"sol"`, `"spark"`, or `"off"`. `"sage"` and `"int8"`
-select CUDA quantized attention in DiT and AnimateDiff models. `"sol"` selects
+`"sage"`, `"sage1"`, `"sage2"`, `"sage2++"`, `"sage3"`, `"int8"` (alias `"i8"`),
+`"sol"`, `"spark"`, or `"off"`. In DiT and AnimateDiff models, `"sage"` selects
+the highest supported [SageAttention version](guides/sage_attention.md).
+A versioned value requires that kernel. `"int8"` selects all-INT8 attention. `"sol"` selects
 [Sol-Attn](guides/backend.md#attention-type---attn-type) for compatible diffusion
 layers. `"spark"` selects [Spark-Attn](guides/performance.md#spark-attn).
 Both fall back to flash attention elsewhere. Other
@@ -578,7 +580,7 @@ component loaders use their fallback attention mode. `conv_direct_mode` accepts
 `"auto"`, `"on"` or `"off"`. The former `flash_attn_mode` (`"auto"`, `"on"`, `"off"`)
 and `sage_attn` parameters remain as aliases; they are used when `attn_type` is
 `"auto"`, and each one that conflicts with a non-auto `attn_type` is an error;
-`flash_attn_mode = "on"` agrees with `"sage"`, `"int8"`, `"sol"`, and `"spark"`. Alongside
+`flash_attn_mode = "on"` agrees with all SageAttention modes, `"int8"`, `"sol"`, and `"spark"`. Alongside
 these settings, `flash_attn_mode` selects attention for non-diffusion components.
 These options apply only to the model returned by that loader. For example:
 

@@ -381,8 +381,7 @@ ggml_backend_buffer_type_t sd_backend_dev_host_buffer_type(ggml_backend_dev_t de
     auto type = ggml_backend_dev_host_buffer_type(device);
     if (type != nullptr) {
         const auto owner = ggml_backend_buft_get_device(type);
-        // ggml's Vulkan host buffers are owned by the first device. Its host import
-        // path is disabled when either the first device or the importing device is AMD.
+        // Older external ggml builds return device 0's host buffers even when AMD cannot import them.
         if (owner != device && (sd_backend_is_amd_vulkan(owner) || sd_backend_is_amd_vulkan(device)))
             return nullptr;
     }
@@ -1051,6 +1050,10 @@ bool sd_parse_conv_direct_assignment(const std::string& spec, SDBackendAssignmen
     return parse_operation_assignment(spec, assignment, error, true);
 }
 
+bool sd_is_sage_attention(const std::string& type) {
+    return type == "sage" || type == "sage1" || type == "sage2" || type == "sage2++" || type == "sage3";
+}
+
 bool sd_parse_attn_type_assignment(const std::string& spec, SDBackendAssignment* assignment, std::string* error) {
     if (assignment == nullptr) {
         return false;
@@ -1060,9 +1063,9 @@ bool sd_parse_attn_type_assignment(const std::string& spec, SDBackendAssignment*
         if (type == "i8") {
             type = "int8";
         }
-        if (type != "auto" && type != "flash" && type != "sage" && type != "int8" && type != "sol" && type != "spark" && type != "off") {
+        if (type != "auto" && type != "flash" && !sd_is_sage_attention(type) && type != "int8" && type != "sol" && type != "spark" && type != "off") {
             if (error != nullptr) {
-                *error = "invalid attention type '" + type + "': expected auto, flash, sage, int8 (i8), sol, spark, or off";
+                *error = "invalid attention type '" + type + "': expected auto, flash, sage, sage1, sage2, sage2++, sage3, int8 (i8), sol, spark, or off";
             }
             return false;
         }
@@ -1101,7 +1104,7 @@ bool sd_parse_attn_type_assignment(const std::string& spec, SDBackendAssignment*
             if (!normalize(setting.second, &type)) {
                 return false;
             }
-            if (setting.first != SDBackendModule::DIFFUSION && (type == "sage" || type == "int8" || type == "sol" || type == "spark")) {
+            if (setting.first != SDBackendModule::DIFFUSION && (sd_is_sage_attention(type) || type == "int8" || type == "sol" || type == "spark")) {
                 if (error != nullptr) {
                     *error = "attention type '" + type + "' is only implemented for the diffusion model, not '" + sd_backend_module_name(setting.first) + "'";
                 }
@@ -1116,7 +1119,7 @@ bool sd_parse_attn_type_assignment(const std::string& spec, SDBackendAssignment*
 
 std::string sd_attn_type_for_module(const SDBackendAssignment& assignment, SDBackendModule module) {
     const std::string type = assignment.get(module);
-    if (module != SDBackendModule::DIFFUSION && (type == "sage" || type == "int8" || type == "sol" || type == "spark")) {
+    if (module != SDBackendModule::DIFFUSION && (sd_is_sage_attention(type) || type == "int8" || type == "sol" || type == "spark")) {
         return "auto";
     }
     return type.empty() ? "auto" : type;
