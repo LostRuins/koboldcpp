@@ -553,6 +553,9 @@ VKGEN_DIR = ggml/src/ggml-vulkan/vulkan-shaders
 VKGEN_HPP = ggml/src/ggml-vulkan-shaders.hpp
 VKGEN_CPP = ggml/src/ggml-vulkan-shaders.cpp
 VKGEN_GLSLC = kcpp_src/bin/$(if $(filter Windows_NT,$(OS)),glslc.exe,glslc-linux)
+KCPP_VULKAN_BF16_OUTPUT ?= 0
+KCPP_VULKAN_ADRENO ?= $(if $(filter arm% aarch64% ARM%,$(UNAME_M))$(filter Android,$(UNAME_O)),1,0)
+VKGEN_FLAGS = -DKCPP_VULKAN_BF16_OUTPUT=$(KCPP_VULKAN_BF16_OUTPUT) -DKCPP_VULKAN_ADRENO=$(KCPP_VULKAN_ADRENO)
 
 
 #
@@ -1028,8 +1031,15 @@ llamaservervk: $(LLAMASERVER_SRCS) $(LLAMASERVER_COMMON_SRCS) build-info.h ggml_
 .PHONY: vulkan-shaders-gen
 vulkan-shaders-gen: $(VKGEN_CPP) $(VKGEN_HPP)
 
-ggml/src/ggml-vulkan-%.cpp ggml/src/ggml-vulkan-%.hpp: $(VKGEN_DIR)/vulkan-shaders-gen.cpp kcpp_src/vulkan_offline_compiler.h $(wildcard $(VKGEN_DIR)/*.comp $(VKGEN_DIR)/*.glsl $(VKGEN_GLSLC)) Makefile
-	$(CXX) $(CXXFLAGS) $< -o vulkan-shaders-gen $(LDFLAGS)
+# Regenerate when switching options in either direction without a clean build.
+VKGEN_CONFIG := // kcpp shaders: bf16=$(KCPP_VULKAN_BF16_OUTPUT) adreno=$(KCPP_VULKAN_ADRENO)
+ifeq ($(findstring $(VKGEN_CONFIG),$(file <$(VKGEN_HPP))),)
+.PHONY: vkgen-config-changed
+VKGEN_FORCE := vkgen-config-changed
+endif
+
+ggml/src/ggml-vulkan-%.cpp ggml/src/ggml-vulkan-%.hpp: $(VKGEN_DIR)/vulkan-shaders-gen.cpp kcpp_src/vulkan_offline_compiler.h $(wildcard $(VKGEN_DIR)/*.comp $(VKGEN_DIR)/*.glsl $(VKGEN_GLSLC)) Makefile $(VKGEN_FORCE)
+	$(CXX) $(CXXFLAGS) $(VKGEN_FLAGS) $< -o vulkan-shaders-gen $(LDFLAGS)
 ifeq ($(OS),Windows_NT)
 	./vulkan-shaders-gen.exe $(VKGEN_HPP) $(VKGEN_CPP) $(VKGEN_GLSLC) $(VKGEN_DIR)
 else

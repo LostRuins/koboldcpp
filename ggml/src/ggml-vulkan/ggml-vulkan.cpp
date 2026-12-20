@@ -3937,6 +3937,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             bool bf16_input = false) {
         for (size_t d = 0; d < pipelines.size(); ++d) {
             const auto & shader = shaders[d];
+            if (!shader.data) {
+                continue; // Optional BF16 output omitted by the offline compiler.
+            }
             const char * name = bf16_input ? shader.bf16_input_name : shader.name;
             ggml_vk_create_pipeline(device, pipelines[d], name, shader.len, shader.data, "main", parameter_count,
                                     push_constant_size, wg_denoms, specialization_constants, 1, disable_robustness,
@@ -5373,6 +5376,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (has_claimed_task) {
         auto & task = claimed_task;
 #ifdef KCPP_VULKAN_OFFLINE
+        GGML_ASSERT(task.shader_data && task.shader_size);
         if (device->avoid_8bit_vectors) {
             kcpp_vk_avoid_8bit_vectors(task.shader_data, task.shader_size);
         }
@@ -5637,7 +5641,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->driver_id = driver_props.driverID;
         // Qualcomm's proprietary driver miscompiles unpack8()/pack32() on 8-bit vectors, see types.glsl
         const char * avoid_8bit = getenv("GGML_VK_AVOID_8BIT_VECTORS");
-        device->avoid_8bit_vectors = avoid_8bit ? strcmp(avoid_8bit, "0") != 0 : device->driver_id == vk::DriverId::eQualcommProprietary;
+        device->avoid_8bit_vectors = kcpp_vk_adreno && (avoid_8bit ? strcmp(avoid_8bit, "0") != 0 : device->driver_id == vk::DriverId::eQualcommProprietary);
 
         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
 
@@ -19865,7 +19869,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
-                if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                if (op->type != GGML_TYPE_F32 && !(kcpp_vk_bf16_output && op->type == GGML_TYPE_BF16)) {
                     return false;
                 }
                 ggml_type src0_type = op->src[0]->type;

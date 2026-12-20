@@ -189,6 +189,11 @@ To build for other machines, use `KCPP_PORTABLE=1 ./koboldcpp.sh dist`. The pack
 
 Vulkan shaders are compiled at build time. Linux x86-64 builds prefer the bundled `glslc`. On other architectures, install a recent system `glslc` (Shaderc v2026.4 or newer recommended). All Vulkan variants use the same `koboldcpp_vulkan_shaders.so`. The NoAVX2 and failsafe variants disable optional shader features such as cooperative matrices and integer dot products. Use `make LLAMA_VULKAN=1 NO_VULKAN_EXTENSIONS=1` to apply those restrictions to the regular backend as well.
 
+Two optional shader sets affect the size of Windows and Linux Vulkan builds. Add these flags to `make LLAMA_VULKAN=1` as needed. Changing either flag regenerates the shaders.
+
+- `KCPP_VULKAN_BF16_OUTPUT=1` enables BF16 output for matrix multiplication, including indexed multiplication. The default build keeps BF16 weights and inputs on supported Vulkan paths and lets the scheduler choose another backend for BF16-output matmuls.
+- `KCPP_VULKAN_ADRENO=1` includes the Qualcomm 8-bit vector workaround. This defaults to 1 on ARM and Android and 0 elsewhere. Use 0 to omit it, or set 1 explicitly when building for an Adreno device on a different host.
+
 After building, launch with `python3 koboldcpp.py --model /path/to/model.gguf`.
 
 ### Compiling on Windows
