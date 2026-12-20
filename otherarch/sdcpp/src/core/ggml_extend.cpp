@@ -707,7 +707,7 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
             runner_ctx->sage_mask_cache.emplace(key, std::make_pair(mask_in, classes));
         }
     }
-    auto out = ggml_ext_sage_attn(runner_ctx, q_in, k_in, v_in, scale, int8 ? GGML_SAGE_ATTN_INT8 : GGML_SAGE_ATTN_AUTO,
+    auto out = ggml_ext_sage_attn(runner_ctx, q_in, k_in, v_in, scale, sd_sage_attn_mode(attn_type),
                                   mask_in, classes, kv_scale);
     if (out == nullptr || !ggml_backend_supports_op(runner_ctx->backend, out)) {
         return nullptr;
@@ -760,8 +760,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     float scale = (1.0f / sqrt((float)d_head));
 
 #ifndef SD_USE_UPSTREAM_GGML
-    if (attn_type == SDAttentionType::SAGE || attn_type == SDAttentionType::INT8 ||
-        attn_type == SDAttentionType::SOL || attn_type == SDAttentionType::SPARK) {
+    if (attn_type != SDAttentionType::DEFAULT && attn_type != SDAttentionType::FLASH) {
         auto out = ggml_ext_cuda_attention(runner_ctx, q, k, v, mask, skip_reshape, attn_type,
                                            n_head, n_kv_head, d_head, L_q, L_k, N, scale, kv_scale, sparse_exact_prefix);
         if (out != nullptr) {

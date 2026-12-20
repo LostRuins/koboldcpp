@@ -435,7 +435,7 @@ namespace sd::dgl::models {
         const bool diffusion = component == ModelComponent::Diffusion || component == ModelComponent::HighNoiseDiffusion ||
                                component == ModelComponent::AnimateDiff;
         auto type            = params.attn_type;
-        if (!diffusion && (type == AttnType::Sage || type == AttnType::Int8 || type == AttnType::Sol || type == AttnType::Spark))
+        if (!diffusion && is_diffusion_attention(type))
             type = params.fallback_attn_type;
         switch (type) {
             case AttnType::Flash:
@@ -444,6 +444,14 @@ namespace sd::dgl::models {
                 return SDAttentionType::DEFAULT;
             case AttnType::Sage:
                 return SDAttentionType::SAGE;
+            case AttnType::Sage1:
+                return SDAttentionType::SAGE1;
+            case AttnType::Sage2:
+                return SDAttentionType::SAGE2;
+            case AttnType::Sage2PlusPlus:
+                return SDAttentionType::SAGE2_PLUS_PLUS;
+            case AttnType::Sage3:
+                return SDAttentionType::SAGE3;
             case AttnType::Int8:
                 return SDAttentionType::INT8;
             case AttnType::Sol:

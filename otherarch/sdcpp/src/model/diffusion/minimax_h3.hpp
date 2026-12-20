@@ -209,9 +209,9 @@ namespace MiniMaxH3 {
     };
 
     struct LowRankLinear : public UnaryBlock {
-        LowRankLinear(int64_t in_features, int64_t rank, int64_t out_features, bool force_prec_f32 = false, float scale = 1.f) {
-            blocks["down"] = std::make_shared<Linear>(in_features, rank, false, false, force_prec_f32, scale);
-            blocks["up"]   = std::make_shared<Linear>(rank, out_features, false, false, force_prec_f32, scale);
+        LowRankLinear(int64_t in_features, int64_t rank, int64_t out_features) {
+            blocks["down"] = std::make_shared<Linear>(in_features, rank, false);
+            blocks["up"]   = std::make_shared<Linear>(rank, out_features, false);
         }
 
         std::shared_ptr<Linear> part(const char* name) {
@@ -225,11 +225,11 @@ namespace MiniMaxH3 {
         }
     };
 
-    static std::shared_ptr<UnaryBlock> make_linear(int64_t in_features, int64_t out_features, int64_t rank, bool force_prec_f32 = false, float scale = 1.f) {
+    static std::shared_ptr<UnaryBlock> make_linear(int64_t in_features, int64_t out_features, int64_t rank) {
         if (rank > 0) {
-            return std::make_shared<LowRankLinear>(in_features, rank, out_features, force_prec_f32, scale);
+            return std::make_shared<LowRankLinear>(in_features, rank, out_features);
         }
-        return std::make_shared<Linear>(in_features, out_features, false, false, force_prec_f32, scale);
+        return std::make_shared<Linear>(in_features, out_features, false);
     }
 
     struct MLP : public UnaryBlock {
@@ -240,26 +240,24 @@ namespace MiniMaxH3 {
             int64_t fc1_rank = 0,
             int64_t fc2_rank = 0)
             : ffn_hidden_size(ffn_hidden_size) {
-            blocks["fc1"] = make_linear(hidden_size, ffn_hidden_size * 2, fc1_rank, true, 1.f / 128.f);
-            blocks["fc2"] = make_linear(ffn_hidden_size, hidden_size, fc2_rank, true, 1.f / 128.f);
+            blocks["fc1"] = make_linear(hidden_size, ffn_hidden_size * 2, fc1_rank);
+            blocks["fc2"] = make_linear(ffn_hidden_size, hidden_size, fc2_rank);
         }
 
         void init_params(ggml_context* ctx,
                          const String2TensorStorage& tensors = {},
                          const std::string prefix            = "") override {
-            // INT8 accumulates in INT32 and returns FP32, so it needs no FP16 overflow scaling.
-            auto set_scale = [&](const std::shared_ptr<GGMLBlock>& block, const std::string& name) {
-                auto linear = std::dynamic_pointer_cast<Linear>(block);
-                linear->set_scale(get_type(prefix + name + ".weight", tensors, GGML_TYPE_F32) == GGML_TYPE_I8
-                                      ? 1.f
-                                      : 1.f / 128.f);
+            // Block-quantized weights can also use FP16 GEMM and overflow on large activations.
+            auto set_scale = [&](const std::shared_ptr<Linear>& linear, const std::string& name) {
+                const auto type = get_type(prefix + name + ".weight", tensors, GGML_TYPE_F32);
+                linear->set_scale(type == GGML_TYPE_F16 || ggml_is_quantized(type) ? 1.f / 128.f : 1.f);
             };
             for (const std::string name : {"fc1", "fc2"}) {
                 if (auto low_rank = std::dynamic_pointer_cast<LowRankLinear>(blocks[name])) {
                     set_scale(low_rank->part("down"), name + ".down");
                     set_scale(low_rank->part("up"), name + ".up");
                 } else {
-                    set_scale(blocks[name], name);
+                    set_scale(std::dynamic_pointer_cast<Linear>(blocks[name]), name);
                 }
             }
         }

@@ -11,19 +11,29 @@ kernel instead. Python, PyTorch, and Triton are not
 required at build time or runtime.
 
 The sd.cpp CUDA extension registers SageAttention through GGML's generic
-operator API. It selects a kernel supported by the GPU, compiled CUDA target,
-and toolkit:
+operator API. With `--attn-type sage`, each diffusion device uses the first
+supported row in the table. Specify the version in the first column to force
+that kernel, for example `--attn-type sage2++` or `--attn-type diffusion=sage3`.
+An unavailable forced version fails at diffusion model load time. Unsupported
+layers on a supported device still fall back to flash attention.
 
-| GPU / toolkit | Implementation |
-| --- | --- |
-| SM89 or newer, CUDA 12.8 or newer (except SM90) | SageAttention2++: per-thread INT8 Q/K, FP8 PV, FP16 instruction accumulation with an FP32 buffer |
-| SM89 or newer, CUDA 12.4 or newer; SM90 also uses this path with newer toolkits | SageAttention2: per-thread INT8 Q/K, FP8 PV, two-level FP32 accumulation |
-| SM80 or newer, CUDA 12.0 or newer | INT8 Q/K, FP16 PV compatibility path |
+| Version | GPU and build requirements | Implementation |
+| --- | --- | --- |
+| `sage3` | SM120a with CUDA 12.8+ or SM121a with CUDA 12.9+ | [SageAttention3](https://github.com/thu-ml/SageAttention/tree/main/sageattention3_blackwell) with NVFP4 Q/K and probability/value products, FP32 accumulation |
+| `sage2++` | SM89 or newer except SM90, CUDA 12.8+ | Per-thread INT8 Q/K, FP8 PV, FP16 instruction accumulation with an FP32 buffer |
+| `sage2` | SM89 or newer, CUDA 12.4+ | Per-thread INT8 Q/K, FP8 PV, two-level FP32 accumulation |
+| `sage1` | SM80 or newer, CUDA 12.0+ | Per-warp INT8 Q/K, FP16 PV compatibility path |
+
+SageAttention3 uses a scale per 16 values. It centers K per head and Q per
+128 queries, and adds the query-mean correction before softmax. On compatible
+Blackwell builds, `sage` and `--sage-attn` can therefore produce different results
+than older builds. Use `sage2++` to keep the previous Blackwell kernel.
+The default `--attn-type auto` does not enable SageAttention.
 
 The FP8 paths smooth K, quantize V per channel, and pad and permute V for FP8
 Tensor Cores. The 2++ path uses the upstream V scale limit of 2.25 to avoid
 overflow in its FP16 instruction accumulator. The public output remains FP32.
-These are the upstream **INT8** SageAttention2/2++ variants; the paper's INT4
+The FP8 paths use the upstream **INT8** SageAttention2/2++ variants; the paper's INT4
 variant and Hopper-specific WGMMA kernel are not implemented here.
 
 ## Build
@@ -38,9 +48,11 @@ cmake --build build --config Release
 
 No separate SageAttention build option is needed. Upstream GGML builds do not
 support it. A system GGML must include the matching patched API and CUDA
-backend. Requesting `sage` or `int8` with an unavailable build or diffusion
+backend. Requesting a SageAttention version or `int8` with an unavailable build or diffusion
 device reports an error when the diffusion model loads. Building with CUDA 12.4 selects SageAttention2 on an RTX 4090;
 rebuild with CUDA 12.8 or newer to use SageAttention2++.
+For an RTX 50 series GPU, use `-DCMAKE_CUDA_ARCHITECTURES=120a-real` when
+cross-compiling. Generic PTX from an older GPU cannot enable SageAttention3.
 
 ## Use
 
@@ -72,8 +84,8 @@ Quantization, smoothing, and format conversion costs are included in generation
 time, so short sequences may not benefit.
 
 Library callers set `attn_type` with
-`sd_opt_set_string(ctx_opt, "attn_type", "sage")` (or `"int8"`) before
-`sd_ctx_create()`. Context creation loads no models, so an unavailable feature
+`sd_opt_set_string(ctx_opt, "attn_type", "sage")` before `sd_ctx_create()`.
+The same option accepts a specific version such as `"sage3"` or `"int8"`. Context creation loads no models, so an unavailable feature
 is reported by the generation call that loads the diffusion model. Create options with `sd_ctx_opt_create()`. The former
 `sd_opt_set_bool(ctx_opt, "sage_attn", true)` still works when `attn_type` is
 unset.

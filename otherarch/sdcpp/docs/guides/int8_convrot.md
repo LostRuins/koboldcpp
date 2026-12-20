@@ -102,6 +102,14 @@ The packed runtime activation tensor contains the I8 activation rows and their f
 - CUDA, HIP, and MUSA share a tiled INT8 dot-product fallback. It handles devices without INT8 BLAS, projections whose output width is not divisible by four, and INT8 GEMMs that cuBLAS or hipBLAS explicitly reports as unsupported. It uses packed byte-dot instructions where available.
 - Vulkan supports unrotated rowwise, H64, and H256 activation quantization and packed-activation INT8 matrix multiplication with input widths divisible by 64. It requires integer dot product support and uses cooperative matrices when available. Unsupported configurations use the scheduler's CPU fallback.
 
+On AMD Vulkan devices with Wave64 and KHR 16×16×16 signed INT8 cooperative
+matrices, the kernel can compute the gate and up projections and apply SwiGLU
+without writing both projections to global memory. This requires at least 128
+rows and a SwiGLU output width divisible by 128. It accepts a single packed
+gate/up projection with optional bias, or separate bias-free projections that
+share the same packed activation. The graph must allow fusion and the device
+must have at least 28 KiB of shared memory per workgroup.
+
 `--lora-apply-mode auto` selects `merge` for INT8 tensorwise models on the
 compute backend or in CPU RAM (`--offload-to-cpu`) when row splitting is
 inactive. Use `--lora-apply-mode forward`
@@ -164,7 +172,9 @@ Eligible W4A4 projections on HIP decode weights into up to 96 MiB of workspace
 for the shared INT8 GEMM path. Larger projections use the packed-weight kernel.
 Eligible CUDA SM80+ shapes can use CUTLASS mixed S8 x S4 GEMM. Vulkan uses
 cooperative matrices where supported and requires a logical input width divisible
-by 64. Use `GGML_CUDA_W4_FORCE_DP4A=1` or
+by 64. On compatible AMD Wave64 devices, the KHR kernel unpacks signed
+four-bit weights into INT8 tiles in shared memory. It handles at least 128
+rows and output widths divisible by 128. Use `GGML_CUDA_W4_FORCE_DP4A=1` or
 `GGML_VK_W4_FORCE_DP4A=1` to select packed byte dots for W4A4 on the corresponding
 backend.
 

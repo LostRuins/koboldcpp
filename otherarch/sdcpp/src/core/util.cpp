@@ -444,6 +444,18 @@ bool validate_tensor_types(sd_type_t type, const char* tensor_type_rules) {
         LOG_ERROR("weight type %s is not supported by this ggml build", sd_type_name(type));
         return false;
     }
+    for (const auto& rule : split_string(SAFE_STR(tensor_type_rules), ',')) {
+        const auto pos = rule.find('=');
+        if (pos == std::string::npos) {
+            continue;
+        }
+        try {
+            std::regex pattern(rule.substr(0, pos));
+        } catch (const std::regex_error& e) {
+            LOG_ERROR("invalid regex in tensor type rule '%s': %s", rule.c_str(), e.what());
+            return false;
+        }
+    }
 #ifdef SD_USE_UPSTREAM_GGML
     for (const auto& rule : split_string(SAFE_STR(tensor_type_rules), ',')) {
         const auto pos = rule.find('=');
