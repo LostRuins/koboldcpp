@@ -107,22 +107,32 @@ void write_shaders(const Recipes & recipes, const std::string & compiler, const 
     };
     std::deque<std::future<variants>> pending;
     std::vector<std::string> alternatives;
+    // Only filter matrix destinations. Keep BF16 weights, activations and SET_ROWS.
+    const auto omitted = [](const auto & recipe) {
+        return !bf16_output && recipe.second.defines.count("DATA_D_BF16") &&
+               (recipe.first.rfind("matmul", 0) == 0 || recipe.first.rfind("mul_mat_vec", 0) == 0);
+    };
+    const size_t total = recipes.size() - std::count_if(recipes.begin(), recipes.end(), omitted);
     auto next = recipes.begin();
     size_t scheduled = 0;
     for (const auto & recipe : recipes) {
+        const auto & name = recipe.first;
+        if (omitted(recipe)) {
+            // Preserve upstream's table layout without exporting unused data.
+            hdr << "constexpr const char * " << name << "_data = nullptr;\n"
+                << "constexpr size_t " << name << "_len = 0;\n";
+            continue;
+        }
         while (next != recipes.end() && pending.size() < jobs) {
             const auto item = next++;
+            if (omitted(*item)) {
+                continue;
+            }
             const auto output = source + "." + std::to_string(scheduled % jobs) + ".spv";
-            std::printf("[%4zu/%zu] Compiling %s\n", ++scheduled, recipes.size(), item->first.c_str());
+            std::printf("[%4zu/%zu] Compiling %s\n", ++scheduled, total, item->first.c_str());
             std::fflush(stdout);
             pending.emplace_back(std::async(std::launch::async, [&, item, output] {
                 variants shaders;
-                // Only filter matrix destinations. BF16 weights, activations and
-                // other operations (including SET_ROWS) keep their shaders.
-                if (!bf16_output && item->second.defines.count("DATA_D_BF16") &&
-                    (item->first.rfind("matmul", 0) == 0 || item->first.rfind("mul_mat_vec", 0) == 0)) {
-                    return shaders;
-                }
                 shaders.normal = compile_shader(compiler, dir, item->first, item->second, output);
                 // Upstream adds this define at device creation for Qualcomm drivers.
                 // Build both versions offline and share byte-identical modules.
@@ -136,13 +146,6 @@ void write_shaders(const Recipes & recipes, const std::string & compiler, const 
         }
         const auto shaders = pending.front().get();
         pending.pop_front();
-        const auto & name = recipe.first;
-        if (shaders.normal.empty()) {
-            // Preserve upstream's table layout without exporting unused data.
-            hdr << "constexpr const char * " << name << "_data = nullptr;\n"
-                << "constexpr size_t " << name << "_len = 0;\n";
-            continue;
-        }
         // Keep upstream's byte-pointer interface with properly aligned word storage.
         hdr << "extern const char * const " << name << "_data;\n"
             << "extern const size_t " << name << "_len;\n";
