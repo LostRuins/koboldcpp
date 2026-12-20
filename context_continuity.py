@@ -354,6 +354,9 @@ def compact_continuity_ledger(
     token_count: TokenCounter,
     summarize: SummaryGenerator,
     config: ContinuityCompactionConfig,
+    *,
+    recompact_existing: bool = False,
+    compression_profile: str = "standard",
 ) -> dict[str, Any]:
     """Produce independent request and result entries for every captured task.
 
@@ -383,7 +386,9 @@ def compact_continuity_ledger(
                 "original_token_count": request_tokens,
                 "original_ref": task["request"]["archive_ref"],
             }
-        elif already_summarized:
+        elif already_summarized and (
+            not recompact_existing or request_tokens <= config.request_verbatim_max_tokens
+        ):
             request_out = {
                 "representation": "summarized",
                 "content": request_text,
@@ -393,11 +398,12 @@ def compact_continuity_ledger(
         else:
             request_parts = _split_by_tokens(request_text, config.request_chunk_target_tokens, token_count)
             request_summaries: list[dict[str, Any]] = []
+            request_source_label = "previous compacted request summary" if already_summarized else "original user request"
             for part_no, part in enumerate(request_parts, 1):
                 phase = "REQUEST" if len(request_parts) == 1 else "REQUEST-MAP"
                 request_summaries.append(summarize(
                     part,
-                    f"task {task_id} original user request part {part_no}/{len(request_parts)}",
+                    f"task {task_id} {request_source_label} part {part_no}/{len(request_parts)}",
                     phase,
                     config.request_summary_output_tokens,
                 ))
@@ -416,17 +422,19 @@ def compact_continuity_ledger(
             request_out = {
                 "representation": "summarized",
                 "content": request_summaries[0]["summary"],
-                "original_token_count": request_tokens,
+                "original_token_count": int(stored_original_tokens or request_tokens) if already_summarized else request_tokens,
                 "original_ref": task["request"]["archive_ref"],
             }
             summarized_requests += 1
 
         prior = task["prior_response"]
         response_text, event_refs = _response_source(task["events"], prior)
-        if not task["events"] and prior:
-            # The prior response is already a compacted task result. Reuse it
-            # unchanged when there are no new events instead of paying for a
-            # redundant model call on every maintenance cycle.
+        if not task["events"] and prior and (
+            not recompact_existing or token_count(response_text) <= config.response_verbatim_max_tokens
+        ):
+            # Reuse previous compacted results by default. Under compact/dense
+            # recovery profiles, re-summarize larger prior results so an old
+            # ledger can shrink further without dropping task records or refs.
             response_out = {
                 "summary": str(prior.get("summary") or ""),
                 "facts": _bounded_items(prior.get("facts")),
@@ -589,6 +597,8 @@ def compact_continuity_ledger(
             "response_chunk_target_tokens": config.response_chunk_target_tokens,
             "response_verbatim_max_tokens": config.response_verbatim_max_tokens,
             "ledger_token_budget": config.ledger_token_budget,
+            "compression_profile": str(compression_profile or "standard"),
+            "recompacted_existing_summaries": bool(recompact_existing),
             "task_state_is_model_inferred": False,
             "original_transcript_archived": True,
         },

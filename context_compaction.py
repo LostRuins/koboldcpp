@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from context_continuity import ContinuityCompactionConfig, compact_continuity_ledger
+from context_continuity import ContinuityCompactionConfig, ContinuityError, compact_continuity_ledger
 
 
 class CompactionError(RuntimeError):
@@ -496,6 +496,7 @@ def _compact_continuity_for_snapshot(
     config: CompactionConfig,
     *,
     ledger_budget: int,
+    compression_profile: str = "standard",
     artifact_store: Any = None,
     artifact_counts: dict[str, int] | None = None,
     iteration_progress: Callable[[str, str, str], None] | None = None,
@@ -505,13 +506,60 @@ def _compact_continuity_for_snapshot(
     task_count = max(1, len(tasks) if isinstance(tasks, list) else 1)
     per_task_budget = max(256, int(ledger_budget) // task_count)
 
-    # Allocate smaller per-task outputs as the ledger grows. The floor matches
-    # CompactionConfig.min_output_tokens; the source archive retains verbatim data.
+    # The first pass retains the existing fidelity settings. If the ledger does
+    # not fit, later passes re-summarize already-compacted requests/results as
+    # well as new events. Their exact source remains in the separately verified
+    # conversation archive; task identity and every non-empty request/result are
+    # still represented in this state.
+    profiles = {
+        "standard": {
+            "min_output": config.min_output_tokens,
+            "request_cap": 320,
+            "response_cap": 448,
+            "request_divisor": 4,
+            "response_divisor": 2,
+            "request_verbatim_cap": 512,
+            "request_verbatim_floor": 96,
+            "response_verbatim_cap": 160,
+            "response_verbatim_floor": 64,
+            "recompact_existing": False,
+        },
+        "compact": {
+            "min_output": 96,
+            "request_cap": 192,
+            "response_cap": 224,
+            "request_divisor": 6,
+            "response_divisor": 4,
+            "request_verbatim_cap": 128,
+            "request_verbatim_floor": 48,
+            "response_verbatim_cap": 80,
+            "response_verbatim_floor": 32,
+            "recompact_existing": True,
+        },
+        "dense": {
+            "min_output": 64,
+            "request_cap": 128,
+            "response_cap": 160,
+            "request_divisor": 8,
+            "response_divisor": 6,
+            "request_verbatim_cap": 64,
+            "request_verbatim_floor": 24,
+            "response_verbatim_cap": 40,
+            "response_verbatim_floor": 24,
+            "recompact_existing": True,
+        },
+    }
+    if compression_profile not in profiles:
+        raise CompactionError(f"Unknown continuity compression profile: {compression_profile}")
+    profile = profiles[compression_profile]
+    continuity_min_output = min(config.min_output_tokens, int(profile["min_output"]))
     request_output_tokens = max(
-        config.min_output_tokens, min(320, per_task_budget // 4)
+        continuity_min_output,
+        min(int(profile["request_cap"]), per_task_budget // int(profile["request_divisor"])),
     )
     response_output_tokens = max(
-        config.min_output_tokens, min(448, per_task_budget // 2)
+        continuity_min_output,
+        min(int(profile["response_cap"]), per_task_budget // int(profile["response_divisor"])),
     )
 
     request_prompt_overhead = token_count(
@@ -531,10 +579,12 @@ def _compact_continuity_for_snapshot(
 
     # Keep short requests verbatim, but lower the threshold as task count rises.
     request_verbatim_threshold = min(
-        512, max(96, per_task_budget // 3)
+        int(profile["request_verbatim_cap"]),
+        max(int(profile["request_verbatim_floor"]), per_task_budget // (3 if compression_profile == "standard" else 8)),
     )
     response_verbatim_threshold = min(
-        160, max(64, per_task_budget // 8)
+        int(profile["response_verbatim_cap"]),
+        max(int(profile["response_verbatim_floor"]), per_task_budget // (8 if compression_profile == "standard" else 16)),
     )
 
     continuity_config = ContinuityCompactionConfig(
@@ -549,10 +599,19 @@ def _compact_continuity_for_snapshot(
 
     def summarize(text: str, label: str, phase: str, output_tokens: int) -> dict[str, Any]:
         prompt = _continuity_summary_prompt(text, label, phase)
+        if compression_profile != "standard":
+            prompt += (
+                "\n\nCOMPACT LEDGER RECOVERY MODE: Produce the shortest self-contained record that "
+                "preserves the request/result's actual meaning. Retain exact names, identifiers, "
+                "numbers, constraints, decisions, evidence references, caveats and unresolved work. "
+                "Do not copy long source passages. Do not omit the existence of any non-empty source "
+                "content; summarize it. Keep the summary concise enough to fit the requested output "
+                f"allowance of approximately {output_tokens} tokens."
+            )
         prompt_tokens = token_count(prompt)
         available = config.reserve_tokens - prompt_tokens - config.prompt_safety_tokens
         budget = min(int(output_tokens), available)
-        if budget < config.min_output_tokens:
+        if budget < continuity_min_output:
             raise CompactionError(
                 f"Continuity summary for {label} cannot fit in maintenance reserve "
                 f"(available output tokens: {available})"
@@ -563,7 +622,16 @@ def _compact_continuity_for_snapshot(
         summary, reused = _generate_or_reuse_summary(
             generate, prompt, budget,
             stage=f"CONTINUITY {phase} {label}", token_count=token_count,
-            config=config, artifact_store=artifact_store,
+            config=CompactionConfig(
+                reserve_tokens=config.reserve_tokens,
+                max_output_tokens=max(config.max_output_tokens, budget),
+                min_output_tokens=continuity_min_output,
+                prompt_safety_tokens=config.prompt_safety_tokens,
+                reduce_group_target_tokens=config.reduce_group_target_tokens,
+                max_map_chunks=config.max_map_chunks,
+                max_reduce_levels=config.max_reduce_levels,
+                max_response_retries=config.max_response_retries,
+            ), artifact_store=artifact_store,
             artifact_key=f"continuity:{key_suffix}",
         )
         if artifact_counts is not None:
@@ -572,7 +640,12 @@ def _compact_continuity_for_snapshot(
             iteration_progress("complete", phase, label)
         return summary
 
-    return compact_continuity_ledger(raw_ledger, token_count, summarize, continuity_config)
+    compacted = compact_continuity_ledger(
+        raw_ledger, token_count, summarize, continuity_config,
+        recompact_existing=bool(profile["recompact_existing"]),
+        compression_profile=compression_profile,
+    )
+    return compacted
 
 
 def _artifact_input_digest(stage: str, prompt: str, output_budget: int) -> str:
@@ -847,13 +920,54 @@ def compact_snapshot(
                     iteration_phase="CONTINUITY", iteration_label=label,
                 )
 
-        compacted_ledger = _compact_continuity_for_snapshot(
-            raw_continuity_ledger, token_count, generate, config,
-            ledger_budget=ledger_budget,
-            artifact_store=artifact_store,
-            artifact_counts=artifact_counts,
-            iteration_progress=continuity_iteration,
-        )
+        compacted_ledger = None
+        last_ledger_error: Exception | None = None
+        for compression_profile in ("standard", "compact", "dense"):
+            try:
+                compacted_ledger = _compact_continuity_for_snapshot(
+                    raw_continuity_ledger, token_count, generate, config,
+                    ledger_budget=ledger_budget,
+                    compression_profile=compression_profile,
+                    artifact_store=artifact_store,
+                    artifact_counts=artifact_counts,
+                    iteration_progress=continuity_iteration,
+                )
+                if compression_profile != "standard":
+                    _report_progress(
+                        progress, phase="continuity", continuity_phase="adaptive_compression",
+                        iteration_current=iteration_state["current"],
+                        iteration_total=iteration_state["total"],
+                        iteration_phase="CONTINUITY",
+                        iteration_label=f"Continuity ledger fitted using {compression_profile} compression",
+                    )
+                break
+            except (ContinuityError, CompactionError) as exc:
+                message = str(exc)
+                retryable = (
+                    "exceeding its" in message
+                    or "Continuity summary for" in message
+                    or "cannot fit in maintenance reserve" in message
+                    or "Continuity-ledger token budget" in message
+                )
+                if not retryable:
+                    raise
+                last_ledger_error = exc
+                if compression_profile == "dense":
+                    break
+                _report_progress(
+                    progress, phase="continuity", continuity_phase="adaptive_compression",
+                    iteration_current=iteration_state["current"],
+                    iteration_total=iteration_state["total"],
+                    iteration_phase="CONTINUITY",
+                    iteration_label=f"Ledger exceeds budget; retrying with {('compact' if compression_profile == 'standard' else 'dense')} compression",
+                )
+        if compacted_ledger is None:
+            if last_ledger_error is not None:
+                raise CompactionError(
+                    "Continuity ledger did not fit after standard, compact, and dense compression. "
+                    "The original archive and task records remain intact. Last error: " + str(last_ledger_error)
+                ) from last_ledger_error
+            raise CompactionError("Continuity ledger compaction did not produce a result")
         final_state["continuity_ledger"] = compacted_ledger
         ledger_tokens = token_count(
             json.dumps(compacted_ledger, ensure_ascii=False, separators=(",", ":"))
