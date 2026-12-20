@@ -2963,8 +2963,7 @@ def sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filenam
     lora_apply_mode = 0 # auto
     if imglora_bypath:
         lora_dynamic = 1 << 3 # accept changes at runtime
-        lora_cache   = 1 << 4 if imglora_cached else 0 # cache the preloaded LoRAs
-        lora_apply_mode = lora_dynamic | lora_cache
+        lora_apply_mode = lora_dynamic
 
     max_vram = str((args.sdvramlimit/1024.0) if args.sdvramlimit > 0 else '')
 
