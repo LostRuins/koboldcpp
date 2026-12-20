@@ -211,6 +211,34 @@ namespace sd::api {
                  {"vae_options", arguments(vae_options)}}};
     }
 
+    GenerationProgram preload_program(GenerationContext& context) {
+        auto& model            = context.model;
+        const auto& definition = model.definition(context);
+        const auto& settings   = model.config.context;
+        if (!supports_generation(definition, false) && !supports_generation(definition, true))
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "this model requires a dedicated DGL workflow");
+
+        const auto components = component_bindings(settings, definition);
+        nlohmann::json fields = components.fields;
+        fields.update(components.values);
+        auto optional_path = [&](const char* name, const std::string& path) {
+            fields["flags"][name] = !path.empty();
+            fields[name]          = path;
+        };
+        optional_path("high_model", text(settings.high_noise_diffusion_model_path));
+        optional_path("negative_model", text(settings.uncond_diffusion_model_path));
+        optional_path("vision", text(settings.clip_vision_path));
+        optional_path("audio_encoder", text(settings.audio_encoder_path));
+        optional_path("control", text(settings.control_net_path));
+        optional_path("preview", settings.tae_preview_only ? text(settings.taesd_path) : "");
+        const auto audio_vae = text(settings.audio_vae_path);
+        optional_path("audio_vae", audio_vae.empty() ? model.embedded_audio_vae : audio_vae);
+        fields["te_options"]      = loader_options(settings, SDBackendModule::TE, definition);
+        fields["aux_vae_options"] = loader_options(settings, SDBackendModule::VAE, definition);
+        fields["control_options"] = loader_options(settings, SDBackendModule::CONTROL_NET, definition);
+        return {render_template("preload", fields), {}};
+    }
+
     static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
         auto& model            = context.model;
         const auto& definition = model.definition(context);

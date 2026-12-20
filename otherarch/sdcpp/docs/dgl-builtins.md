@@ -114,7 +114,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `tensor::interpolate` | `input: tensor`, `size: i64 tensor or list<int>`, `axes?: i64 tensor or list<int>`, `mode?: string = "bilinear"`, `antialias?: bool = false` | `tensor` |
 | `tensor::lerp` | `a: any`, `b: any`, `weight: any` | `tensor` |
 | `tensor::literal` | `dtype: string`, `shape: i64 tensor or list<int>`, `data: string` | `tensor` |
-| `tensor::load` | `path: string` | `tensor` |
+| `tensor::load` | `path: string`, `name?: string` | `tensor` |
 | `tensor::max_pool2d` | `input: tensor`, `kernel: i64 tensor or list<int>`, `axes?: i64 tensor or list<int>`, `stride?: i64 tensor or list<int>`, `padding_before?: i64 tensor or list<int>`, `padding_after?: i64 tensor or list<int>`, `pad_value?: number` | `tensor` |
 | `tensor::maximum` | `a: tensor`, `b: tensor` | `tensor` |
 | `tensor::min_pool2d` | `input: tensor`, `kernel: i64 tensor or list<int>`, `axes?: i64 tensor or list<int>`, `stride?: i64 tensor or list<int>`, `padding_before?: i64 tensor or list<int>`, `padding_after?: i64 tensor or list<int>`, `pad_value?: number` | `tensor` |

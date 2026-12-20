@@ -207,13 +207,27 @@ bool ModelLoader::add_file_impl(const std::string& path, const std::string& pref
             LOG_ERROR("invalid tensor metadata for '%s'", tensor.name.c_str());
             return false;
         }
-        uint64_t elements = 1;
+        const auto end    = tensor.ne + tensor.n_dims;
+        uint64_t elements = std::find(tensor.ne, end, 0) == end ? 1 : 0;
         for (int i = 0; i < tensor.n_dims; ++i) {
             if (tensor.ne[i] < 0 || (elements != 0 && static_cast<uint64_t>(tensor.ne[i]) > INT64_MAX / elements)) {
                 LOG_ERROR("invalid tensor dimensions for '%s'", tensor.name.c_str());
                 return false;
             }
             elements *= tensor.ne[i];
+        }
+        if (elements == 0 && tensor.ne[0] != 0) {
+            // ggml_new_tensor checks the product while skipping zero axes after the first.
+            int64_t product = tensor.ne[0];
+            for (int i = 1; i < tensor.n_dims; ++i) {
+                if (tensor.ne[i] <= 1)
+                    continue;
+                if (product >= INT64_MAX / tensor.ne[i]) {
+                    LOG_ERROR("empty tensor dimensions exceed ggml limits for '%s'", tensor.name.c_str());
+                    return false;
+                }
+                product *= tensor.ne[i];
+            }
         }
         const uint64_t block_size = ggml_blck_size(tensor.type);
         const uint64_t type_size  = ggml_type_size(tensor.type) * ((tensor.is_f64 || tensor.is_i64) ? 2 : 1);

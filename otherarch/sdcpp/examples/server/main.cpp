@@ -339,9 +339,17 @@ int main(int argc, const char** argv) {
         &models,
     };
 
-    if (has_current_model(runtime) && std::string_view(sd_get_model_version_name(runtime.sd_ctx)) == "Unknown") {
-        LOG_ERROR("Startup model validation failed: %s", sd_get_last_error());
-        return 1;
+    if (has_current_model(runtime)) {
+        if (ctx_params.eager_load.value_or(false)) {
+            LOG_INFO("Loading startup model before listening");
+            if (sd_ctx_preload_models(runtime.sd_ctx) != SD_STATUS_OK) {
+                LOG_ERROR("Startup model loading failed: %s", sd_get_last_error());
+                return 1;
+            }
+        } else if (std::string_view(sd_get_model_version_name(runtime.sd_ctx)) == "Unknown") {
+            LOG_ERROR("Startup model validation failed: %s", sd_get_last_error());
+            return 1;
+        }
     }
 
     try {
