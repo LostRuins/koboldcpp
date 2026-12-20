@@ -577,7 +577,7 @@ ArgOptions SDContextParams::get_options() {
          true, &disable_segmented_compute},
         {"",
          "--eager-load",
-         "read params at model-load time into the highest residency location with free capacity instead of on first use (defaults to false)",
+         "read weights at model load as capacity allows; sd-server loads the startup model before listening (defaults to false)",
          true, &eager_load},
         {"",
          "--force-sdxl-vae-conv-scale",

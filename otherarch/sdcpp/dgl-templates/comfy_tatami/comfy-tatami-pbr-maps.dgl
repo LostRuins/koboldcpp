@@ -1,0 +1,157 @@
+# version: 0.0.0
+# docs/models/comfy_tatami.md — Estimate PBR material maps from a texture
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/Qwen-Image-Edit-2509-Q4_K_M.gguf"
+    # @input {"type":"model","label":"Base color LoRA","category":"loras"}
+    basecolor_lora_path = "models/loras/comfy_tatami_basecolor.safetensors"
+    # @input {"type":"model","label":"Roughness LoRA","category":"loras"}
+    roughness_lora_path = "models/loras/comfy_tatami_roughness.safetensors"
+    # @input {"type":"model","label":"AO LoRA","category":"loras"}
+    ao_lora_path = "models/loras/comfy_tatami_ao.safetensors"
+    # @input {"type":"model","label":"Height LoRA","category":"loras"}
+    height_lora_path = "models/loras/comfy_tatami_height.safetensors"
+    # @input {"type":"model","label":"Normal LoRA","category":"loras"}
+    normal_lora_path = "models/loras/comfy_tatami_normal.safetensors"
+    # @input {"type":"model","label":"Albedo VAE","category":"vae"}
+    albedo_vae_path = "models/vae/marigold_v2_albedo_vae.safetensors"
+    # @input {"type":"model","label":"Depth VAE","category":"vae"}
+    depth_vae_path = "models/vae/marigold_v2_depth_log_stage2_vae.safetensors"
+    # @input {"type":"model","label":"Normals VAE","category":"vae"}
+    normals_vae_path = "models/vae/marigold_v2_normals_vae.safetensors"
+    albedo_conditioning_path = "models/embeddings/marigold_v2_albedo_conditioning.safetensors"
+    depth_conditioning_path = "models/embeddings/marigold_v2_depth_conditioning.safetensors"
+    normals_conditioning_path = "models/embeddings/marigold_v2_normals_conditioning.safetensors"
+
+    # @input {"type":"image","label":"Texture"}
+    input_path = "input/texture.png"
+    # @output {"label":"Base color","compare":"input_path"}
+    basecolor_path = "output/comfy-tatami-basecolor_%05d.png"
+    # @output {"label":"Roughness"}
+    roughness_path = "output/comfy-tatami-roughness_%05d.png"
+    # @output {"label":"Ambient occlusion"}
+    ao_path = "output/comfy-tatami-ao_%05d.png"
+    # @output {"label":"Height"}
+    height_path = "output/comfy-tatami-height_%05d.png"
+    # @output {"label":"Normal (OpenGL)"}
+    normal_path = "output/comfy-tatami-normal_%05d.png"
+    height_npy_path = "output/comfy-tatami-height_%05d.npy"
+
+    # @input {"type":"integer","label":"Wrap padding","min":16,"step":16}
+    wrap = 128
+}
+
+fn wrap_axis(x, axis, wrap) {
+    size = tensor::shape(x)[axis]
+    head = tensor::crop(x, axes = [axis], start = [size - wrap], size = [wrap])
+    tail = tensor::crop(x, axes = [axis], start = [0], size = [wrap])
+    return tensor::concat([head, x, tail], axis = axis)
+}
+
+fn sqrt_step(estimate, index, x) {
+    return tensor::mul(tensor::add(estimate, tensor::div(x, estimate)), 0.5)
+}
+
+fn tensor_sqrt(x) {
+    start = tensor::affine(x, scale = 0.5, offset = 0.5)
+    return fold(tensor::to_list(tensor::arange(0, 16)), start, process = sqrt_step, x = x)
+}
+
+fn cbrt_step(estimate, index, x) {
+    square = tensor::mul(estimate, estimate)
+    return tensor::div(tensor::add(tensor::mul(estimate, 2.0), tensor::div(x, square)), 3.0)
+}
+
+# c^(1/2.4) = c^(1/4) * c^(1/6)
+fn linear_to_srgb(x) {
+    color = tensor::clamp(x, min = 0.0031308, max = 1)
+    root = tensor_sqrt(color)
+    sixth = fold(tensor::to_list(tensor::arange(0, 16)), tensor::affine(root, scale = 0.5, offset = 0.5), process = cbrt_step, x = root)
+    curve = tensor::affine(tensor::mul(tensor_sqrt(root), sixth), scale = 1.055, offset = -0.055)
+    linear = tensor::mul(tensor::clamp(x, min = 0, max = 1), 12.92)
+    return tensor::lerp(linear, curve, weight = tensor::threshold(x, threshold = 0.0031308))
+}
+
+fn normalize_vectors(encoded) {
+    vectors = tensor::affine(encoded, scale = 2, offset = -1)
+    squares = tensor::mul(vectors, vectors)
+    total = tensor::add(tensor::add(squares[:, :, 0:1], squares[:, :, 1:2]), squares[:, :, 2:3])
+    length = tensor_sqrt(tensor::clamp(total, min = 0.000001, max = 16))
+    return tensor::affine(tensor::div(vectors, length), scale = 0.5, offset = 0.5)
+}
+
+fn gray(pixels) {
+    total = tensor::add(tensor::add(pixels[:, :, 0:1], pixels[:, :, 1:2]), pixels[:, :, 2:3])
+    return tensor::div(total, 3.0)
+}
+
+# The depth VAE predicts distance, so the closest point gets height 1.
+fn distance_to_height(distance) {
+    shape = tensor::shape(distance)
+    extent = [shape[0], shape[1]]
+    highest = tensor::max_pool2d(distance, kernel = extent)
+    lowest = tensor::min_pool2d(distance, kernel = extent)
+    range = tensor::clamp(tensor::add(highest, tensor::mul(lowest, -1.0)), min = 0.000001, max = 1000)
+    return tensor::div(tensor::add(highest, tensor::mul(distance, -1.0)), range)
+}
+
+fn gray_to_rgb(x) {
+    return tensor::concat([x, x, x], axis = 2)
+}
+
+fn to_image(pixels) {
+    return image::to_u8(tensor::clamp(pixels, min = 0, max = 1))
+}
+
+# One noise-free evaluation at t = 0.5. The map latent is the image latent minus the whole velocity, while an Euler step
+# from 0.5 to 0 subtracts half of it, so the step is doubled.
+fn estimate(pixels, model, vae, conditioning, wrap, rng) {
+    shape = tensor::shape(pixels)
+    padded = wrap_axis(wrap_axis(pixels, axis = 0, wrap = wrap), axis = 1, wrap = wrap)
+    source = vae_to_dit_latents(vae, vae_encode(vae, padded, rng = rng, posterior = "mode"))
+    predict = predictor(model, { crossattn = conditioning })
+    stepped = sample(source, tensor::vector([0.5, 0.0]), predict = predict, rng = rng, method = "euler")
+    latent = tensor::add(tensor::mul(stepped, 2.0), tensor::mul(source, -1.0))
+    decoded = vae_decode(vae, dit_to_vae_latents(vae, latent), dtype = "f32")
+    return tensor::crop(decoded, axes = [0, 1], start = [wrap, wrap], size = [shape[0], shape[1]])
+}
+
+fn main() {
+    pixels = image::to_f32(image::load(input_path, channels = 3), channels = 3)
+    rng = make_rng("cuda", seed = 0)
+    base = load_dit(model_path, family = "qwen_image", params_backend = "cpu")
+
+    albedo_vae = load_vae(albedo_vae_path, family = "qwen_image")
+    albedo_conditioning = tensor::load(albedo_conditioning_path)
+    basecolor_model = apply_lora(base, load_lora(basecolor_lora_path))
+    basecolor = estimate(pixels, basecolor_model, albedo_vae, albedo_conditioning, wrap, rng)
+    saved_basecolor = image::save(basecolor_path, to_image(linear_to_srgb(basecolor)))
+    roughness_model = apply_lora(base, load_lora(roughness_lora_path))
+    roughness = estimate(pixels, roughness_model, albedo_vae, albedo_conditioning, wrap, rng)
+    saved_roughness = image::save(roughness_path, to_image(gray_to_rgb(gray(roughness))))
+
+    depth_vae = load_vae(depth_vae_path, family = "qwen_image")
+    depth_conditioning = tensor::load(depth_conditioning_path)
+    ao_model = apply_lora(base, load_lora(ao_lora_path))
+    ao = estimate(pixels, ao_model, depth_vae, depth_conditioning, wrap, rng)
+    saved_ao = image::save(ao_path, to_image(gray_to_rgb(gray(ao))))
+    height_model = apply_lora(base, load_lora(height_lora_path))
+    height = distance_to_height(gray(estimate(pixels, height_model, depth_vae, depth_conditioning, wrap, rng)))
+    saved_height = image::save(height_path, to_image(gray_to_rgb(height)))
+    tensor::save(height_npy_path, height)
+
+    normals_vae = load_vae(normals_vae_path, family = "qwen_image")
+    normals_conditioning = tensor::load(normals_conditioning_path)
+    normal_model = apply_lora(base, load_lora(normal_lora_path))
+    normal = estimate(pixels, normal_model, normals_vae, normals_conditioning, wrap, rng)
+    saved_normal = image::save(normal_path, to_image(normalize_vectors(normal)))
+
+    return {
+        basecolor_path = saved_basecolor,
+        roughness_path = saved_roughness,
+        ao_path = saved_ao,
+        height_path = saved_height,
+        normal_path = saved_normal
+    }
+}
