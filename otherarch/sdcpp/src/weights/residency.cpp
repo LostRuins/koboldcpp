@@ -769,9 +769,14 @@ namespace sd::weights {
                         epochs.push_back(UINT64_MAX);
                     } else {
                         const auto& source = cached ? cached->tensor : *state->tensor;
-                        if (auto* pin = state->host_pin(cached))
+                        auto* pin = state->host_pin(cached);
+                        if (pin)
                             pin_host(*state, source.buffer, *pin);
-                        load.copy(source, *destination);
+                        if (pin && pin->registered_for(compute_backend) &&
+                            WeightTransfer::submit_registered(compute_backend, source, *destination, false))
+                            ggml_backend_synchronize(compute_backend);
+                        else
+                            load.copy(source, *destination);
                         epochs.push_back(cached ? cached->lora_epoch : state->storage_epoch());
                     }
                 }

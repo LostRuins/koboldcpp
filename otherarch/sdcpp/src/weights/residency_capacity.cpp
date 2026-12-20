@@ -29,7 +29,7 @@ namespace sd::weights {
             trim_buffer_pool(request, required_params);
             return inspect_compute_backend_capacity(request, required_params, DeviceMemoryCheck::Inspect);
         };
-        const auto initial = capacity();
+        auto initial = capacity();
         if (!initial.valid) {
             return AllocStatus::Failed;
         }
@@ -37,7 +37,8 @@ namespace sd::weights {
             return AllocStatus::Success;
         }
         while (prefetcher_.revoke_device(request.compute_backend)) {
-            if (capacity().fits())
+            initial = capacity();
+            if (initial.fits())
                 return AllocStatus::Success;
         }
         // Weight copies go first: a copy demoted once is cheap to drop later, while compute
@@ -45,10 +46,29 @@ namespace sd::weights {
         const auto candidates = plan_reclaim(request, required_params, preferred_eviction_order, protected_params);
         auto protected_weights = protected_params;
         protected_weights.insert(protected_weights.end(), required_params.begin(), required_params.end());
+        const bool track_release = initial.pools.size() == 1 && initial.pools.front().accounted &&
+                                   sd_backend_is(request.compute_backend, "Vulkan") &&
+                                   ggml_backend_dev_type(initial.pools.front().device) == GGML_BACKEND_DEVICE_TYPE_GPU;
         for (const auto& block : candidates) {
-            if (evict_compute_backend_block(block, prefetch_buffer, &protected_weights) && capacity().fits(true)) {
+            if (!evict_compute_backend_block(block, prefetch_buffer, &protected_weights))
+                continue;
+            const auto current = capacity();
+            if (current.fits(true))
                 return AllocStatus::Success;
-            }
+            // Vulkan heap usage can lag frees by several submissions. Estimate from
+            // the pre-eviction snapshot only, so a reported free is never counted twice.
+            if (!track_release || !current.fits_budget() || current.pools.size() != 1)
+                continue;
+            const auto& before = initial.pools.front();
+            const auto& after  = current.pools.front();
+            if (before.device != after.device || before.resident <= after.resident || !before.total_bytes ||
+                before.free_bytes > before.total_bytes || (prefetch_buffer && prefetch_buffer->buffer))
+                continue;
+            const size_t released = before.resident - after.resident;
+            const size_t cached   = after.cached_bytes - std::min(before.cached_bytes, after.cached_bytes);
+            const size_t deficit  = current.required_device_bytes - std::min(current.required_device_bytes, initial.available_device_bytes);
+            if (cached < released && deficit <= released - cached)
+                return AllocStatus::Success;
         }
         if (auto runtime = runtime_memory_.lock();
             runtime && runtime->release_idle_workspaces(request.owner_id, [&] { return capacity().fits(true); })) {
@@ -518,8 +538,16 @@ namespace sd::weights {
             item.pool_accounted     = sd_backend_get_buffer_cache_memory(device, item.free_bytes, item.total_bytes, item.pool_bytes);
             if (demand.reclaim && item.pool_bytes > 0)
                 ggml_backend_dev_memory(device, &item.free_without_pool, &item.total_without_pool);
-            item.vulkan     = sd_backend_is(backend, "Vulkan");
-            item.integrated = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            const auto device_type = ggml_backend_dev_type(device);
+            item.vulkan            = sd_backend_is(backend, "Vulkan");
+            item.integrated        = device_type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+#if defined(__linux__)
+            // RADV can still have the previous block in flight when its replacement
+            // is allocated. Leave room for that block on cards with at least 6 GiB.
+            if (backend == request.compute_backend && item.total_bytes >= 6ULL * 1024 * 1024 * 1024 &&
+                item.vulkan && device_type == GGML_BACKEND_DEVICE_TYPE_GPU && sd_backend_is_amd_vulkan(device))
+                demand.safety_margin = MAX_WEIGHT_BLOCK_BYTES;
+#endif
             snapshots.push_back(item);
         };
         // GGML exposes only the split buffer's total size, so charge it on each participant.

@@ -139,11 +139,33 @@ namespace sd::dgl::models {
     }
 
     bool DiT::check_quantized_attention(SDAttentionType type) {
-        if (type != SDAttentionType::SAGE && type != SDAttentionType::INT8) {
-            return true;
+        const char* name;
+        const char* requirement;
+        switch (type) {
+            case SDAttentionType::SAGE:
+            case SDAttentionType::SAGE1:
+                name        = type == SDAttentionType::SAGE ? "SageAttention" : "SageAttention1";
+                requirement = "CUDA 12.0+ and SM80 or newer kernels";
+                break;
+            case SDAttentionType::SAGE2:
+                name        = "SageAttention2";
+                requirement = "CUDA 12.4+ and SM89 or newer kernels";
+                break;
+            case SDAttentionType::SAGE2_PLUS_PLUS:
+                name        = "SageAttention2++";
+                requirement = "CUDA 12.8+ and SM89 or newer kernels (except SM90)";
+                break;
+            case SDAttentionType::SAGE3:
+                name        = "SageAttention3";
+                requirement = "SM120a kernels (CUDA 12.8+) or SM121a kernels (CUDA 12.9+)";
+                break;
+            case SDAttentionType::INT8:
+                name        = "INT8 attention";
+                requirement = "CUDA 12.0+ and SM75 or newer kernels";
+                break;
+            default:
+                return true;
         }
-        const bool int8  = type == SDAttentionType::INT8;
-        const char* name = int8 ? "INT8 attention" : "SageAttention";
 #ifndef SD_USE_UPSTREAM_GGML
         auto* ctx = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
         if (ctx == nullptr) {
@@ -154,12 +176,11 @@ namespace sd::dgl::models {
         auto* v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 128, 1, 1);
         GGMLRunnerContext probe_ctx;
         probe_ctx.ggml_ctx = ctx;
-        auto* op           = ggml_ext_sage_attn(&probe_ctx, q, k, v, 1.f / sqrtf(128.f), int8 ? GGML_SAGE_ATTN_INT8 : GGML_SAGE_ATTN_AUTO);
+        auto* op           = ggml_ext_sage_attn(&probe_ctx, q, k, v, 1.f / sqrtf(128.f), sd_sage_attn_mode(type));
         bool supported     = true;
         for (auto backend : runtime_.backend_manager.runtime_backends(SDBackendModule::DIFFUSION)) {
             if (!ggml_backend_supports_op(backend, op)) {
-                LOG_ERROR("%s is unavailable on %s; it requires patched GGML, CUDA Toolkit 12.0 or newer, and %s or newer kernels",
-                          name, ggml_backend_name(backend), int8 ? "SM75" : "SM80");
+                LOG_ERROR("%s is unavailable on %s; it requires patched GGML, %s", name, ggml_backend_name(backend), requirement);
                 supported = false;
             }
         }
@@ -168,11 +189,11 @@ namespace sd::dgl::models {
             return false;
         }
 #else
-        LOG_ERROR("%s requires -DSD_USE_UPSTREAM_GGML=OFF and a CUDA backend", name);
+        LOG_ERROR("%s requires -DSD_USE_UPSTREAM_GGML=OFF, %s", name, requirement);
         return false;
 #endif
-        if (int8) {
-            LOG_INFO("Using INT8 attention in the diffusion model; unsupported layers use flash attention");
+        if (type != SDAttentionType::SAGE) {
+            LOG_INFO("Using %s in the diffusion model; unsupported layers use flash attention", name);
         } else {
             LOG_INFO("Using SageAttention in the diffusion model; CUDA selects the supported kernel, unsupported layers use flash attention");
         }

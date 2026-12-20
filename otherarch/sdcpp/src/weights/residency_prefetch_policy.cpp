@@ -7,6 +7,7 @@
 #include <utility>
 
 
+#include "core/ggml_compat.h"
 #include "core/ggml_extend_backend.h"
 
 #include "core/util.h"
@@ -49,6 +50,35 @@ namespace sd::weights {
         return std::min(largest, SIZE_MAX / 4) * 4;
     }
 
+    static ggml_backend_buffer_type_t prefetch_device_buffer_type(ggml_backend_t backend) {
+        const auto device = backend ? ggml_backend_get_device(backend) : nullptr;
+        const auto host = sd_backend_dev_host_buffer_type(device);
+        if (!host || !ggml_backend_buft_is_host(host))
+            return nullptr;
+        const auto type = ggml_backend_get_default_buffer_type(backend);
+        return type && !ggml_backend_buft_is_host(type) ? type : nullptr;
+    }
+
+    static bool supports_file_upload(ggml_backend_t backend, const ggml_backend_dev_props& props) {
+        const bool single_device = props.type == GGML_BACKEND_DEVICE_TYPE_GPU || props.type == GGML_BACKEND_DEVICE_TYPE_IGPU ||
+                                   props.type == GGML_BACKEND_DEVICE_TYPE_ACCEL;
+        return single_device && props.caps.async && props.caps.events && props.caps.host_buffer &&
+               prefetch_device_buffer_type(backend);
+    }
+
+    static bool is_ordered_discrete_gpu(ggml_backend_t backend) {
+        return ggml_backend_supports_ordered_submissions(backend) &&
+               ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+    }
+
+    bool Residency::use_streaming_prefetch(ggml_backend_t backend) {
+        if (!is_ordered_discrete_gpu(backend))
+            return false;
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(ggml_backend_get_device(backend), &props);
+        return supports_file_upload(backend, props);
+    }
+
     PrefetchPublication Residency::file_publication(const TensorState& state) const {
         if (file_prefetch_can_bind_compute(state))
             return PrefetchPublication::ComputeCopy;
@@ -57,10 +87,8 @@ namespace sd::weights {
             return PrefetchPublication::ReadAheadOnly;
         const auto backend = state.params_backend();
         const bool host    = sd_backend_is_cpu(backend);
-        // Adopting an upload as the persistent device copy is currently verified on CUDA.
-        const bool device  = backend == state.compute_backend && sd_backend_is(backend, "CUDA") &&
-                             params_buffer_type_for(state) == ggml_backend_get_default_buffer_type(backend);
-        if (!host && !device)
+        const auto type    = !host && backend == state.compute_backend ? prefetch_device_buffer_type(backend) : nullptr;
+        if (!host && (!type || params_buffer_type_for(state) != type))
             return PrefetchPublication::ReadAheadOnly;
         const auto& resource = *state.resource;
         const auto peers     = shared_weight_resources_.find(resource.shared_weights_key_);
@@ -89,10 +117,7 @@ namespace sd::weights {
                     ggml_backend_dev_props props{};
                     ggml_backend_dev_get_props(device, &props);
                     async             = props.caps.async;
-                    async_file_upload = async && props.caps.events && sd_backend_dev_host_buffer_type(device) &&
-                                        !ggml_backend_buft_is_host(ggml_backend_get_default_buffer_type(compute_backend)) &&
-                                        (sd_backend_is(compute_backend, "CUDA") || sd_backend_is(compute_backend, "ROCm") ||
-                                         sd_backend_is(compute_backend, "Vulkan"));
+                    async_file_upload = supports_file_upload(compute_backend, props);
                 }
             }
             if (state->compute_backend != compute_backend)
@@ -110,7 +135,9 @@ namespace sd::weights {
                     entry.merged = state->cached_lora();
                 candidates.push_back({std::move(entry)});
             } else if (!cached && !pair && !state->loaded()) {
-                const auto storage = file_publication(*state);
+                auto storage = file_publication(*state);
+                if (!async_file_upload && storage == PrefetchPublication::DeviceStorage)
+                    storage = PrefetchPublication::ReadAheadOnly;
                 const bool can_adopt = storage != PrefetchPublication::ReadAheadOnly;
                 const size_t bytes   = file_prefetch_bytes(*state);
                 const int threads = std::clamp(state->resource->n_threads_, 1, 4);
@@ -127,6 +154,25 @@ namespace sd::weights {
             }
         }
         return candidates;
+    }
+
+    // If even the raw weights exceed both budgets together, keep streaming
+    // partial reads rather than waiting to build a reusable storage block.
+    static bool component_exceeds_budget(const WeightStore& store, const TensorState& first,
+                                         size_t host_bytes, size_t device_bytes) {
+        if (!host_bytes || !device_bytes)
+            return false;
+        size_t remaining = device_bytes + std::min(host_bytes, SIZE_MAX - device_bytes);
+        for (const auto& state : store.tensor_states()) {
+            if (state->resource != first.resource || state->component != first.component ||
+                state->compute_backend != first.compute_backend || !state->tensor || state->tensor->view_src || state->sources.empty())
+                continue;
+            const auto bytes = ggml_nbytes(state->tensor);
+            if (bytes > remaining)
+                return true;
+            remaining -= bytes;
+        }
+        return false;
     }
 
     PrefetchPlan Residency::plan_prefetch(
@@ -157,8 +203,37 @@ namespace sd::weights {
             file_budget = std::min(file_budget, MAX_WEIGHT_BLOCK_BYTES);
         else
             file_budget = 0;
-        auto info = plan_prefetch_batch(candidates, file_budget,
-                                        sd_backend_uses_host_registration(compute_backend) ? HOST_WEIGHT_BLOCK_BYTES : SIZE_MAX);
+        // A partial read-ahead owns the segment's only file job. Leave it unscheduled
+        // until a full batch fits, or until it becomes the next upload.
+        const bool streaming = is_ordered_discrete_gpu(compute_backend) &&
+                               std::any_of(candidates.begin(), candidates.end(), [](const auto& candidate) {
+                                   return candidate.entry.early_upload;
+                               });
+        if (files_only && streaming && file_budget < MAX_WEIGHT_BLOCK_BYTES)
+            return {};
+        const bool host_upload = streaming && std::any_of(candidates.begin(), candidates.end(), [](const auto& candidate) {
+                                     return candidate.entry.early_upload && candidate.entry.publication == PrefetchPublication::HostStorage;
+                                 });
+        const bool reclaim_host = !files_only && host_upload && max_ram_bytes_ && file_budget < MAX_WEIGHT_BLOCK_BYTES;
+        if (reclaim_host)
+            file_budget = std::min(max_ram_bytes_, MAX_WEIGHT_BLOCK_BYTES);
+        const auto limit = (!streaming || host_upload) && sd_backend_uses_host_registration(compute_backend) ? HOST_WEIGHT_BLOCK_BYTES : SIZE_MAX;
+        auto info = plan_prefetch_batch(candidates, file_budget, limit);
+        info.reclaim_host = reclaim_host && info.file_publication == PrefetchPublication::HostStorage;
+        // Fragmented Vulkan allocations can serialize later uploads when no
+        // exact-size staging block can be handed off. Other queues can overlap
+        // those copies without delaying the first upload.
+        if (info.file_publication == PrefetchPublication::DeviceStorage && sd_backend_is(compute_backend, "Vulkan")) {
+            const auto partial = std::find_if(states.begin(), states.end(), [&](auto* state) {
+                return state && state->compute_backend == compute_backend && !state->loaded() &&
+                       !state->staged() && prefetcher_.contains(state);
+            });
+            if (partial != states.end() && !component_exceeds_budget(store_, **partial, max_ram_bytes_, max_vram_bytes(compute_backend))) {
+                for (auto& entry : info.entries)
+                    if (entry.publication == PrefetchPublication::DeviceStorage)
+                        entry.early_upload = false;
+            }
+        }
         for (auto& entry : info.entries) {
             if (entry.source != PrefetchSource::File)
                 continue;
@@ -169,9 +244,7 @@ namespace sd::weights {
             if (entry.publication == PrefetchPublication::HostStorage)
                 entry.host_type = params_buffer_type_for(state);
         }
-        if (sd_backend_is(compute_backend, "CUDA") || sd_backend_is(compute_backend, "ROCm") ||
-            sd_backend_is(compute_backend, "Vulkan")) {
-            const auto type      = ggml_backend_get_default_buffer_type(compute_backend);
+        if (const auto type = prefetch_device_buffer_type(compute_backend)) {
             const auto alignment = ggml_backend_buft_get_alignment(type);
             for (const auto& entry : info.entries) {
                 if (entry.source != PrefetchSource::Resident)
@@ -223,6 +296,16 @@ namespace sd::weights {
     }
 
     bool Residency::admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states) {
+        // Reclaim redundant host copies first. Leave room for another read when
+        // possible, but only require capacity for the imminent upload.
+        if (protected_states && bytes && bytes <= MAX_WEIGHT_BLOCK_BYTES && max_ram_bytes_ && !device_commit) {
+            size_t available = 0;
+            if (!fits_host_capacity(bytes, true, 0, available)) {
+                make_room_for_host_weights(bytes + std::min(MAX_WEIGHT_BLOCK_BYTES, max_ram_bytes_ / 2), available);
+                if (fits_host_capacity(bytes, true, 0, available))
+                    return true;
+            }
+        }
         if (protected_states)
             return ensure_host_capacity(bytes, *protected_states, bytes != 0, device_commit, HostCapacityPolicy::Optional);
         size_t available = 0;

@@ -36,6 +36,7 @@ namespace sd::weights {
         std::vector<Entry> entries;
         PrefetchPublication file_publication = PrefetchPublication::ReadAheadOnly;
         size_t file_scratch = 0;
+        bool reclaim_host = false;
         ggml_backend_buffer_type_t reusable_type = nullptr;
         size_t reusable_bytes = 0;
     };

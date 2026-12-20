@@ -353,6 +353,18 @@ namespace sd::weights {
         {
             bool fits = false;
             if (host) {
+                // Keep room for one file upload instead of evicting a RAM block to read back
+                // another unmodified block over the same link used by the next upload.
+                if (max_ram_bytes_ && !block.shared && first->params_backend() == first->compute_backend &&
+                    use_streaming_prefetch(first->compute_backend) &&
+                    std::all_of(block.states.begin(), block.states.end(), [](const TensorState* state) {
+                        return !state->resource->has_loras_ && state->storage_epoch() == UINT64_MAX;
+                    })) {
+                    size_t available = 0;
+                    const auto reserve = std::min(MAX_WEIGHT_BLOCK_BYTES, max_ram_bytes_ / 2);
+                    if (!fits_host_capacity(bytes, true, 0, available) || available - bytes < reserve)
+                        return false;
+                }
                 const PriorityLimit limit{next_use, last_use};
                 fits = ensure_host_capacity(bytes, protected_list, true, 0, HostCapacityPolicy::Optional, &limit);
             } else {
