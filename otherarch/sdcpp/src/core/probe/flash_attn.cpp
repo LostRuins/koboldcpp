@@ -3,7 +3,6 @@
 #include <array>
 #include <cstring>
 #include <exception>
-#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -13,33 +12,10 @@
 #include "core/probe/backend_probe.h"
 #include "core/util.h"
 
-static bool is_vulkan_nvidia_rtx(ggml_backend_t backend) {
-    auto device = ggml_backend_get_device(backend);
-    if (device == nullptr) {
-        return false;
-    }
-    auto reg = ggml_backend_dev_backend_reg(device);
-    if (reg == nullptr || std::strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0) {
-        return false;
-    }
-    const char* description = ggml_backend_dev_description(device);
-    if (description == nullptr) {
-        return false;
-    }
-    std::istringstream stream(description);
-    std::string token;
-    bool nvidia = false, rtx = false;
-    while (stream >> token) {
-        nvidia = nvidia || token == "NVIDIA";
-        rtx    = rtx || token == "RTX";
-    }
-    return nvidia && rtx;
-}
-
-static bool is_metal(ggml_backend_t backend) {
+static bool is_backend(ggml_backend_t backend, const char* name) {
     auto device = ggml_backend_get_device(backend);
     auto reg    = device != nullptr ? ggml_backend_dev_backend_reg(device) : nullptr;
-    return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "MTL") == 0;
+    return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), name) == 0;
 }
 
 static void build_flash_attention_probe(BackendProbeGraph& graph, ggml_backend_t backend, int length, int head_size, bool flash) {
@@ -85,14 +61,14 @@ bool sd_probe_flash_attention(ggml_backend_t backend, int n_threads) {
             LOG_INFO("flash attention auto: %s -> on (HIP MMA)", name);
             return true;
         }
-        if (is_vulkan_nvidia_rtx(backend)) {
-            LOG_INFO("flash attention auto: %s -> on (Vulkan NVIDIA RTX)", name);
+        if (is_backend(backend, "Vulkan")) {
+            LOG_INFO("flash attention auto: %s -> on (Vulkan)", name);
             return true;
         }
         // On Apple GPUs the timed shapes below are far smaller than image token counts and land within run-to-run
         // noise of the 5% margin, so the result flips between loads; at real sizes flash attention is faster and
         // keeps the attention matrices out of memory.
-        if (is_metal(backend)) {
+        if (is_backend(backend, "MTL")) {
             LOG_INFO("flash attention auto: %s -> on (Metal)", name);
             return true;
         }

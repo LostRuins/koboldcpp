@@ -139,11 +139,12 @@ bool sd_parse_backend_assignment(const std::string& spec, SDBackendAssignment* a
 bool sd_parse_flash_attention_assignment(const std::string& spec, SDBackendAssignment* assignment, std::string* error);
 bool sd_parse_conv_direct_assignment(const std::string& spec, SDBackendAssignment* assignment, std::string* error);
 bool sd_parse_linear_type_assignment(const std::string& spec, SDBackendAssignment* assignment, std::string* error);
-// auto|flash|sage|int8|sol|spark|off (i8 is normalized to int8) with module assignments such as
+bool sd_is_sage_attention(const std::string& type);
+// auto|flash|sage|sage1|sage2|sage2++|sage3|int8|sol|spark|off (i8 is normalized to int8) with module assignments such as
 // "auto,diffusion=int8,te=off". A later default replaces an earlier default and a later
 // module assignment replaces an earlier one for that module, but a module assignment wins
 // over the default regardless of order ("diffusion=int8,off" keeps int8 for diffusion).
-// sage, int8, sol, and spark are diffusion-only: a bare default applies them to the diffusion model only.
+// all sage modes, int8, sol, and spark are diffusion-only: a bare default applies them to the diffusion model only.
 bool sd_parse_attn_type_assignment(const std::string& spec, SDBackendAssignment* assignment, std::string* error);
 std::string sd_attn_type_for_module(const SDBackendAssignment& assignment, SDBackendModule module);
 const char* sd_backend_module_name(SDBackendModule module);

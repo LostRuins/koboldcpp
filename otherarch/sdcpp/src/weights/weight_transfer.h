@@ -39,6 +39,7 @@ namespace sd::weights {
 
         // The transfer queue of a compute device; null when the device has none.
         ggml_backend_t queue_for(ggml_backend_t compute_backend);
+        static bool submit_registered(ggml_backend_t queue, const ggml_tensor& source, ggml_tensor& destination, bool prefetch);
         static bool needs_host_staging(const ggml_tensor& source, ggml_backend_buffer_type_t host_type, bool registered_host);
         // Queues the copies on pending.queue and records their completion.
         void submit(PendingTransfer& pending, const std::vector<Copy>& copies);

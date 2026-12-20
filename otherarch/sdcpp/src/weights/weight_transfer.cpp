@@ -5,6 +5,9 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
+#ifdef SD_HIP_HOST_UPLOAD
+#include "core/cuda/host_upload.h"
+#endif
 
 namespace sd::weights {
     static TransferEvent new_event(ggml_backend_t queue) {
@@ -21,7 +24,37 @@ namespace sd::weights {
         }
     }
 
+    bool WeightTransfer::submit_registered(ggml_backend_t queue, const ggml_tensor& source, ggml_tensor& destination, bool prefetch) {
+#ifdef SD_HIP_HOST_UPLOAD
+        if (sd_backend_is(queue, "ROCm") &&
+            ggml_backend_buffer_get_type(destination.buffer) == ggml_backend_get_default_buffer_type(queue)) {
+            GGML_ASSERT(ggml_nbytes(&source) == ggml_nbytes(&destination));
+            if (!sd_hip::upload_registered(queue, source, destination, prefetch)) {
+                // Never fall back to DMA from the same registered pages.
+                const auto bytes = ggml_nbytes(&source);
+                std::vector<char> scratch(std::min<size_t>(bytes, 4 * 1024 * 1024));
+                for (size_t offset = 0; offset < bytes; offset += scratch.size()) {
+                    const auto n = std::min(bytes - offset, scratch.size());
+                    std::memcpy(scratch.data(), static_cast<const char*>(source.data) + offset, n);
+                    ggml_backend_tensor_set_async(queue, &destination, scratch.data(), offset, n);
+                    ggml_backend_synchronize(queue);
+                }
+            }
+            record_weight_upload(&source, &destination);
+            return true;
+        }
+#else
+        (void)queue;
+        (void)source;
+        (void)destination;
+        (void)prefetch;
+#endif
+        return false;
+    }
+
     static void submit_copy(ggml_backend_t queue, const WeightTransfer::Copy& copy) {
+        if (copy.registered_host && WeightTransfer::submit_registered(queue, *copy.source, *copy.destination, true))
+            return;
         if (ggml_backend_buffer_is_host(copy.source->buffer)) {
             ggml_backend_tensor_set_async(queue, copy.destination, copy.source->data, 0, ggml_nbytes(copy.source));
         } else {
@@ -61,7 +94,7 @@ namespace sd::weights {
         constexpr size_t copy_alignment = 4;
         const auto device               = ggml_backend_get_device(pending.queue);
         const auto host_type            = sd_backend_dev_host_buffer_type(device);
-        if (host_type == nullptr)
+        if (!host_type || !ggml_backend_buft_is_host(host_type))
             return false;
 
         const auto needs_staging = [host_type](const Copy& copy) {
@@ -146,8 +179,7 @@ namespace sd::weights {
         pending.submitted = true;
         // CUDA selects the queue's device when it creates the event, including on a reader thread.
         pending.event = new_event(pending.queue);
-        if ((sd_backend_is(pending.queue, "Vulkan") || sd_backend_uses_host_registration(pending.queue)) &&
-            submit_host_staged(pending, copies))
+        if (submit_host_staged(pending, copies))
             return;
         for (const auto& copy : copies)
             submit_copy(pending.queue, copy);
@@ -174,6 +206,9 @@ namespace sd::weights {
         }
         host_staging_.clear();
         for (auto& entry : queues_) {
+#ifdef SD_HIP_HOST_UPLOAD
+            sd_hip::release_upload_queue(entry.second);
+#endif
             if (entry.second != nullptr)
                 ggml_backend_free(entry.second);
         }
