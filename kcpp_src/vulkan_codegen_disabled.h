@@ -1,5 +1,7 @@
 #pragma once
 
+#define KCPP_VULKAN_OFFLINE 1
+
 // KoboldCpp builds SPIR-V offline. Implement the codegen entry points used by
 // the backend here instead of linking ggml-vulkan-codegen.cpp and Shaderc.
 // An empty plan keeps graph ordering and the handwritten fusions available.

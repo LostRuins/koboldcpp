@@ -82,12 +82,24 @@ std::vector<uint32_t> compile_shader(const std::string & compiler, const std::st
     return words;
 }
 
+inline void write_words(std::ostream & src, const std::string & name, const std::vector<uint32_t> & words) {
+    src << "static const uint32_t " << name << "_words[] = {\n" << std::hex;
+    for (size_t i = 0; i < words.size(); ++i) {
+        src << "0x" << words[i] << (i % 16 == 15 ? ",\n" : ",");
+    }
+    src << std::dec << "};\n";
+}
+
 template<class Recipes>
 void write_shaders(const Recipes & recipes, const std::string & compiler, const std::string & dir,
                    const std::string & source, std::ostream & hdr, std::ostream & src) {
     // Bound the live compiler processes and emit results in stable recipe order.
     const unsigned jobs = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
-    std::deque<std::future<std::vector<uint32_t>>> pending;
+    struct variants {
+        std::vector<uint32_t> normal, avoid_8bit;
+    };
+    std::deque<std::future<variants>> pending;
+    std::vector<std::string> alternatives;
     auto next = recipes.begin();
     size_t scheduled = 0;
     for (const auto & recipe : recipes) {
@@ -97,22 +109,48 @@ void write_shaders(const Recipes & recipes, const std::string & compiler, const 
             std::printf("[%4zu/%zu] Compiling %s\n", ++scheduled, recipes.size(), item->first.c_str());
             std::fflush(stdout);
             pending.emplace_back(std::async(std::launch::async, [&, item, output] {
-                return compile_shader(compiler, dir, item->first, item->second, output);
+                variants shaders;
+                shaders.normal = compile_shader(compiler, dir, item->first, item->second, output);
+                // Upstream adds this define at device creation for Qualcomm drivers.
+                // Build both versions offline and share byte-identical modules.
+                auto alternate = item->second;
+                alternate.defines["AVOID_8BIT_VECTORS"] = "1";
+                shaders.avoid_8bit = compile_shader(compiler, dir, item->first, alternate, output);
+                return shaders;
             }));
         }
-        const auto words = pending.front().get();
+        const auto shaders = pending.front().get();
         pending.pop_front();
         const auto & name = recipe.first;
         // Keep upstream's byte-pointer interface with properly aligned word storage.
         hdr << "extern const char * const " << name << "_data;\n"
             << "extern const size_t " << name << "_len;\n";
-        src << "static const uint32_t " << name << "_words[] = {\n" << std::hex;
-        for (size_t i = 0; i < words.size(); ++i) {
-            src << "0x" << words[i] << (i % 16 == 15 ? ",\n" : ",");
+        write_words(src, name, shaders.normal);
+        if (shaders.normal != shaders.avoid_8bit) {
+            write_words(src, name + "_avoid8", shaders.avoid_8bit);
+            alternatives.push_back(name);
         }
-        src << std::dec << "};\nconst char * const " << name << "_data = reinterpret_cast<const char *>(" << name << "_words);\n"
+        src << "const char * const " << name << "_data = reinterpret_cast<const char *>(" << name << "_words);\n"
             << "const size_t " << name << "_len = sizeof(" << name << "_words);\n";
     }
+
+    // Only devices requesting the workaround look up variants, once per pipeline.
+    hdr << "void kcpp_vk_avoid_8bit_vectors(const char *& data, size_t & size);\n";
+    src << "void kcpp_vk_avoid_8bit_vectors(const char *& data, size_t & size) {\n"
+           "    struct variant { const uint32_t * base; const uint32_t * replacement; size_t bytes; };\n"
+           "    static const variant variants[] = {\n";
+    for (const auto & name : alternatives) {
+        src << "        {" << name << "_words, " << name << "_avoid8_words, sizeof(" << name << "_avoid8_words)},\n";
+    }
+    src << "    };\n"
+           "    for (const auto & v : variants) {\n"
+           "        if (data == reinterpret_cast<const char *>(v.base)) {\n"
+           "            data = reinterpret_cast<const char *>(v.replacement);\n"
+           "            size = v.bytes;\n"
+           "            return;\n"
+           "        }\n"
+           "    }\n"
+           "}\n";
 }
 
 } // namespace kcpp
