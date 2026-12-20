@@ -30,9 +30,7 @@ namespace sd::dgl {
     static void read_attn_type(const Values& args, models::ModelLoadParams& params) {
         using models::AttnType;
         static const std::map<std::string, AttnType> types{
-            {"auto", AttnType::Auto}, {"flash", AttnType::Flash}, {"sage", AttnType::Sage},
-            {"sage1", AttnType::Sage1}, {"sage2", AttnType::Sage2}, {"sage2++", AttnType::Sage2PlusPlus}, {"sage3", AttnType::Sage3},
-            {"int8", AttnType::Int8}, {"i8", AttnType::Int8}, {"sol", AttnType::Sol}, {"spark", AttnType::Spark}, {"off", AttnType::Off}};
+            {"auto", AttnType::Auto}, {"flash", AttnType::Flash}, {"sage", AttnType::Sage}, {"sage1", AttnType::Sage1}, {"sage2", AttnType::Sage2}, {"sage2++", AttnType::Sage2PlusPlus}, {"sage3", AttnType::Sage3}, {"int8", AttnType::Int8}, {"i8", AttnType::Int8}, {"sol", AttnType::Sol}, {"spark", AttnType::Spark}, {"off", AttnType::Off}};
         const auto attn_type = types.at(trim(get_string(args, "attn_type")));
         const auto flash_arg = trim(get_string(args, "flash_attn_mode"));
         const bool sage      = get_bool(args, "sage_attn");

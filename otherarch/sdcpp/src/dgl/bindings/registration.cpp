@@ -157,7 +157,7 @@ namespace sd::dgl {
         const auto start         = integer("start", 0, INT64_MAX);
         const auto scalar        = [](const char* name) { return required(name, Kind::Number); };
         registry["tensor::load"] = make_operation(
-            {required("path", Kind::String)}, {Kind::Tensor}, execute_load_tensor);
+            {required("path", Kind::String), optional("name", Kind::String)}, {Kind::Tensor}, execute_load_tensor);
         registry["tensor::save"] = make_operation(
             {required("path", Kind::String), required("tensor", Kind::Tensor)}, {Kind::String}, execute_save_tensor);
         registry["tensor::literal"] = make_operation(

@@ -523,6 +523,15 @@ Vulkan dispatch, buffer, copy, and workspace services without private backend
 headers. Vulkan currently handles packed group-256 activations with separate
 weight scales; unsupported custom nodes fall back to CPU.
 
+`src/core/vulkan/bf16.cpp` registers a preferred `MUL_MAT` kernel on AMD
+devices that support Wave64 and 16×16×16 KHR cooperative matrices with BF16
+inputs and FP32 accumulation. The extension packs contiguous FP32 activations
+into BF16 plan workspace and multiplies them by contiguous BF16 weights.
+Each workgroup computes a 128×128 output tile and masks partial token rows.
+The reduction dimension must be divisible by 32 and the output width by 128.
+Small matrices, batched operations, requests for FP32 activation precision,
+and devices without the required features keep the native ggml path.
+
 ## SageAttention
 
 The `ggml_ext_sage_attn` entry point is declared and implemented in sd.cpp's
