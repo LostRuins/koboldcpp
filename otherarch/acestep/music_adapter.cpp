@@ -36,8 +36,24 @@ static bool musicgen_diffusion_loaded = false;
 static std::string musicvulkandeviceenv;
 static bool is_audiocpp_yue2 = false;
 static bool is_ace_music = false;
-static std::unique_ptr<engine::runtime::ILoadedVoiceModel> audiocpp_music_model;
-static std::unique_ptr<engine::runtime::IVoiceTaskSession> audiocpp_music_session;
+
+struct AudioCppMusicState {
+    std::unique_ptr<engine::runtime::ILoadedVoiceModel> model;
+    std::unique_ptr<engine::runtime::IVoiceTaskSession> session;
+
+    void reset() {
+        session.reset();
+        model.reset();
+    }
+};
+
+static AudioCppMusicState & audiocpp_music_state()
+{
+    // PreparedGraph destruction synchronizes the GPU. Release on reload, but
+    // leave the final state to the OS since CUDA may shut down before DLL teardown.
+    static auto * const state = new AudioCppMusicState;
+    return *state;
+}
 
 static std::string music_output_json_str = "";
 static std::string b64_music_output = "";
@@ -60,8 +76,8 @@ bool musictype_load_model(const music_load_model_inputs inputs)
     bool lowvram = inputs.lowvram;
     is_audiocpp_yue2 = false;
     is_ace_music = false;
-    audiocpp_music_session.reset();
-    audiocpp_music_model.reset();
+    auto & music = audiocpp_music_state();
+    music.reset();
     musicgen_llm_loaded = false;
     musicgen_diffusion_loaded = false;
 
@@ -80,8 +96,8 @@ bool musictype_load_model(const music_load_model_inputs inputs)
             auto session = model->create_task_session(
                 {engine::runtime::VoiceTaskKind::AudioGeneration, engine::runtime::RunMode::Offline}, options);
             session->prepare({});
-            audiocpp_music_model = std::move(model);
-            audiocpp_music_session = std::move(session);
+            music.model = std::move(model);
+            music.session = std::move(session);
             is_ace_music = true;
             printf("\nAudio.cpp ACE Music V1 Flash loaded.\n");
             return true;
@@ -108,7 +124,7 @@ bool musictype_load_model(const music_load_model_inputs inputs)
         try {
             printf("\nLoading Audio.cpp YuE2 Model: %s\n", musicllm_filename.c_str());
             printf("Loading Audio.cpp YuE2 VAE: %s\n", musicvae_filename.c_str());
-            audiocpp_music_model = loader->load(request);
+            music.model = loader->load(request);
             engine::runtime::SessionOptions options;
             options.backend.type = engine::core::BackendType::BestAvailable;
             options.backend.device = std::max(0, inputs.kcpp_main_gpu);
@@ -117,17 +133,16 @@ bool musictype_load_model(const music_load_model_inputs inputs)
                 std::filesystem::u8path(musicllm_filename)).u8string();
             options.options["yue2.vae_gguf"] = std::filesystem::absolute(
                 std::filesystem::u8path(musicvae_filename)).u8string();
-            audiocpp_music_session = audiocpp_music_model->create_task_session(
+            music.session = music.model->create_task_session(
                 {engine::runtime::VoiceTaskKind::AudioGeneration, engine::runtime::RunMode::Offline},
                 options);
-            audiocpp_music_session->prepare({});
+            music.session->prepare({});
             is_audiocpp_yue2 = true;
             printf("\nAudio.cpp YuE2 Load Complete.\n");
             return true;
         } catch (const std::exception & error) {
             printf("\nAudio.cpp YuE2 Load Error: %s\n", error.what());
-            audiocpp_music_session.reset();
-            audiocpp_music_model.reset();
+            music.reset();
             return false;
         }
     }
@@ -196,9 +211,7 @@ static std::string audiocpp_artifact_text(const engine::runtime::VoiceArtifact &
 static music_generation_outputs musictype_generate_audiocpp(const music_generation_inputs inputs)
 {
     music_generation_outputs output;
-    auto * offline = audiocpp_music_session
-        ? dynamic_cast<engine::runtime::IOfflineVoiceTaskSession *>(audiocpp_music_session.get())
-        : nullptr;
+    auto * offline = dynamic_cast<engine::runtime::IOfflineVoiceTaskSession *>(audiocpp_music_state().session.get());
     if (offline == nullptr) {
         printf("\nWarning: Audio.cpp music is not initialized.\n");
         output.status = 0;
