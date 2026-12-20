@@ -366,10 +366,11 @@ architectures. HIP also skips timing on known CDNA MFMA architectures
 (`gfx908`, `gfx90a`, `gfx940`/`gfx941`/`gfx942`, `gfx950`) and RDNA 3/3.5/4
 WMMA architectures (`gfx11xx`/`gfx12xx`). The CDNA shortcut requires
 `GGML_HIP_MMQ_MFMA` to be enabled at build time. All shortcuts still check
-support for the FA probe graph. Vulkan enables flash attention by default on
-all devices that support this graph and skips the timing benchmark. Use
-`--attn-type off` to disable it, or `--attn-type diffusion=off` to disable
-it only for the diffusion model.
+support for the FA probe graph. On Vulkan, devices recognized from their
+driver descriptions as NVIDIA RTX or AMD RDNA 3/3.5/4 skip timing. Other supported
+Vulkan devices, including AMD RDNA 2 and devices with unrecognized names, run
+the benchmark below. Use `--attn-type off` to disable flash attention, or
+`--attn-type diffusion=off` to disable it only for the diffusion model.
 Metal devices skip timing as well: only Apple GPUs support the FA probe graph
 there, and on them the two timed graphs are too small to separate the paths
 reliably, while at image sizes flash attention is faster and uses less memory.
@@ -528,7 +529,8 @@ the same actions.
 `--eager-load` reads weights when a model loads instead of on first use. Each
 weight takes the highest location on its chain with free capacity, leaving a
 2 GiB compute reserve on GPUs, without releasing resident weights. Weights that
-do not fit load on first use.
+do not fit load on first use. With a [command-line model](../../examples/server/README.md#models-loaded-at-startup),
+`sd-server --eager-load` also loads the configured components before listening.
 
 Weights with a merged LoRA follow the same chain. Releasing a
 merged weight to disk discards the merge, and the next use merges again. When

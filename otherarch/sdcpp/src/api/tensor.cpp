@@ -1,6 +1,7 @@
 #include "tensor.h"
 #include "api.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -41,7 +42,7 @@ static size_t element_size(sd_tensor_type_t type) {
 size_t sd::api::tensor_byte_size(sd_tensor_type_t type, const std::vector<int64_t>& shape) {
     if (shape.size() > 8)
         throw std::invalid_argument("tensor rank must not exceed 8");
-    size_t count = 1;
+    size_t count = std::find(shape.begin(), shape.end(), 0) == shape.end() ? 1 : 0;
     for (int64_t dim : shape) {
         if (dim < 0 || (count && uint64_t(dim) > SIZE_MAX / count))
             throw std::invalid_argument("negative or overflowing tensor dimensions");

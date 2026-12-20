@@ -522,13 +522,21 @@ write computed expressions in function bodies.
 
 ### Tensor files
 
-Use `tensor::save` to write a tensor from any step to a NumPy `.npy` file.
-The former top-level names `load_tensor` and `save_tensor` have been removed;
-use `tensor::load` and `tensor::save`, with the same parameters and behavior.
-Saving functions take the output path first, followed by the data to write.
-Saving functions have no return value. Call them as standalone statements;
-return tensors or media separately when they should appear in the result.
-`tensor::load` reads the same format, including files exported by `--tensor`.
+`tensor::load` reads a NumPy `.npy` file (including files exported by
+`--tensor`) or one tensor from a `.safetensors` file. For safetensors, pass
+the exact tensor key as `name`. You can omit it when the file contains only
+one tensor. Metadata does not count as a tensor. Omit `name` for NumPy files.
+
+```dgl
+# version: 0.0.0
+
+fn main() {
+    return tensor::load("marigold_v2_albedo_conditioning.safetensors", name = "conditioning")
+}
+```
+
+`tensor::save` writes a NumPy `.npy` file and returns the saved path.
+The former top-level names `load_tensor` and `save_tensor` have been removed.
 
 ```dgl
 # version: 0.0.0
@@ -540,9 +548,11 @@ fn main() {
 }
 ```
 
-`tensor::load` supports `u8`, `i32`, `i64`, `f32` and `f64` tensors up to rank 8
-and 256 MiB. The NumPy shape is the reverse of the DGL shape, so a DGL
-image shaped `[3, width, height]` appears as `(height, width, 3)` in NumPy.
+Both formats preserve `u8`, `i32`, `i64`, `f32` and `f64`. Safetensors
+`F16` and `BF16` values are converted to `f32` on load. The loaded tensor
+can have up to 8 dimensions and occupy up to 1 GiB after conversion.
+The file shape is the reverse of the DGL shape, so a conditioning tensor
+stored as `[1, tokens, 3584]` has DGL shape `[3584, tokens, 1]`.
 
 ## Independent generation components
 

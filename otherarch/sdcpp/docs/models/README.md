@@ -121,6 +121,7 @@ model guide.
 
 - [ADetailer](adetailer.md)
 - [AnimateDiff](animatediff.md)
+- [Comfy Tatami](comfy_tatami.md)
 - [IP-Adapter](ip_adapter.md)
 - [LCM / LCM-LoRA](lcm.md)
 - [LoRA](lora.md)
