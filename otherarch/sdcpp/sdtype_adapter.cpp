@@ -386,7 +386,7 @@ static bool sdjson_get_images(KcppImages& out, const char* key, const nlohmann::
 
 typedef enum {
     DGL_DISABLED,
-    DGL_SDXL
+    DGL_ENABLED
 } dgl_mode_t;
 
 // local intermediate representation of the model loading parameters.
@@ -567,8 +567,9 @@ struct SDGenParams {
     // (default true); doesn't make much sense as a generation parameter, but
     // it's usually set through gendefaults
     int img2img_fallback = SD_UNSET_I32;
-    // force DGL path for SDXL
-    int dgl_sdxl = SD_UNSET_I32;
+    // force the DGL path (test flag: works on any model family, but the
+    // scripts are not tuned for all of them)
+    int force_dgl = SD_UNSET_I32;
 
     // request kind and routing, settled by kcpp_resolve_generation_parameters
     // before the upstream sd_*_gen_params structs are built
@@ -3571,7 +3572,7 @@ static const GenBool gen_bool[] = {
     {"remove_limits",     nullptr,                               &SDGenParams::remove_limits},
     {"preview_enabled",   nullptr,                               &SDGenParams::preview_enabled},
     {"img2img_fallback",  nullptr,                               &SDGenParams::img2img_fallback},
-    {"dgl_sdxl",          nullptr,                               &SDGenParams::dgl_sdxl},
+    {"force_dgl",         nullptr,                               &SDGenParams::force_dgl},
 };
 static const GenVecStr gen_vec_str[] = {
     {"ref_audios",        nullptr,                               &SDGenParams::vid_ref_audios},
@@ -3784,20 +3785,23 @@ static std::string kcpp_resolve_generation_parameters(SDGenParams& gp, const Kcp
     gp.dgl_mode = DGL_DISABLED;
     const char* dgl_name = nullptr;
     if (sd_field_is_set(gp.shifted_timestep)) {
-        gp.dgl_mode = DGL_SDXL;
+        gp.dgl_mode = DGL_ENABLED;
         dgl_name = "shifted-timestep mode";
     } else if (klp.photomaker_enabled) {
-        gp.dgl_mode = DGL_SDXL;
+        gp.dgl_mode = DGL_ENABLED;
         dgl_name = "photomaker mode";
-    } else if (sd_field_value_or(gp.dgl_sdxl, 0)) {
-        gp.dgl_mode = DGL_SDXL;
+    } else if (sd_field_value_or(gp.force_dgl, 0)) {
+        gp.dgl_mode = DGL_ENABLED;
         dgl_name = "dgl mode";
     }
-    if (gp.dgl_mode == DGL_SDXL) {
+    if (gp.dgl_mode == DGL_ENABLED) {
         // the DGL script has no per-model defaults: settle the sampler the way
-        // the normal path does (SDXL models default to euler_a)
+        // the normal path does
         if (sample_method == sample_method_t::SAMPLE_METHOD_COUNT) {
-            sample_method = EULER_A_SAMPLE_METHOD;
+            const auto* definition = find_model_definition(info.version);
+            sample_method = definition != nullptr
+                ? definition->sampling.default_sample_method
+                : EULER_SAMPLE_METHOD;
         }
         // the C API resolves an unset eta per method (src/api/generation_program.cpp),
         // but the DGL builtin default is a flat 1 (src/dgl/bindings/registration.cpp):
@@ -4301,7 +4305,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         printf("\n[%s] No generation triggered, passthrough mode.\n", get_timestamp_str().c_str());
         fflush(stdout);
     }
-    else if (gp.dgl_mode == DGL_SDXL)
+    else if (gp.dgl_mode == DGL_ENABLED)
     {
 
         std::string ts = get_timestamp_str();
