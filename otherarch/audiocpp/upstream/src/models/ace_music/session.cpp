@@ -200,8 +200,8 @@ public:
             if (lyrics.empty())
                 lyrics = "[Instrumental]";
             const std::string user = "# Caption\n" + request.text_input->text + "\n\n# Lyric\n" + lyrics + "\n";
-            if (text::utf8_codepoint_count(user, "ACE Music prompt") > 4096)
-                throw std::invalid_argument("ACE Music caption and lyrics must fit a 4096-character prompt");
+            if (text::utf8_codepoint_count(user, "ACE Music prompt") > 16384)
+                throw std::invalid_argument("ACE Music caption and lyrics must fit a 16384-character prompt");
             const auto chat = "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n"
                 "<|im_start|>user\n" + user + "\n\n# Reference\nnone\nuse_abc: " + (score ? "true" : "false") +
                 "<|im_end|>\n<|im_start|>assistant\n";
