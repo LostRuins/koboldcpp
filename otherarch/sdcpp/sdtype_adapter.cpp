@@ -476,7 +476,6 @@ struct KcppLoadParams {
     // LoRA
     LoraMap lora_map;
     bool lora_dynamic = false;
-    bool lora_cache = false;
     int kcpp_lora_apply_mode = 0;
 
     int quant = 0;              // decoded into wtype
@@ -2587,10 +2586,7 @@ static void kcpp_resolve_load_parameters(SDLoadParams& lp, KcppLoadParams& klp)
             // bit 3: LoRAs can be changed dynamically
             // bit 4: cache the initial LoRA list in VRAM
             klp.lora_dynamic = !!(klp.kcpp_lora_apply_mode & (1<<3));
-            klp.lora_cache   = klp.lora_dynamic && !!(klp.kcpp_lora_apply_mode & (1<<4));
         }
-        // TODO: LoRA caching produces errors after a preloaded LoRA is later removed on a request
-        klp.lora_cache = false;
 
         if(klp.lora_map.items.size() > 0)
         {
@@ -2598,8 +2594,7 @@ static void kcpp_resolve_load_parameters(SDLoadParams& lp, KcppLoadParams& klp)
                 : lp.lora_apply_mode == LORA_APPLY_FORWARD ? "forward"
                 : "auto";
             const char * lora_dynamic_name = klp.lora_dynamic ? ", dynamic" : "";
-            const char * lora_cache_name = klp.lora_cache ? ", with caching" : "";
-            printf("With LoRAs in apply mode %s%s%s:\n", lora_apply_mode_name, lora_dynamic_name, lora_cache_name);
+            printf("With LoRAs in apply mode %s%s%s:\n", lora_apply_mode_name, lora_dynamic_name);
             for(auto lora: klp.lora_map.items)
             {
                 printf("  %s at %f power\n", lora.first.c_str(), lora.second);
