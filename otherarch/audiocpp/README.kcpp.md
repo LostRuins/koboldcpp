@@ -18,6 +18,8 @@ checked in and maintained by hand.
 - `supertonic`: offline generation through `otherarch/tts_adapter.cpp`, with
   GGUF and safetensors-package discovery, all ten built-in voices, language,
   seed, and the existing WAV/MP3 output path.
+- `ace_step` provides Audio.cpp ACE-Step 1.5 from one GGUF. The original
+  `acestep` family still handles the separate LM, embedding, DiT and VAE files.
 - `ace_music` supports ACE Music V1 Flash offline generation with captions,
   optional lyrics, an optional ABC planning stage, and 48 kHz stereo audio.
   One self-contained GGUF supplies all components. Reference audio, streaming
@@ -93,6 +95,28 @@ Pass a Supertonic GGUF file, or the root of its safetensors package, as the
 normal TTS model path. `custom_speaker_voice` accepts `M1` through `M5` and `F1`
 through `F5`; speaker seeds 1 through 10 map to the same presets when no custom
 voice is supplied.
+
+For Audio.cpp ACE-Step 1.5, pass one [standalone ACE-Step GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/main/ACE-Step1.5-GGUF)
+to `--musicllm`. Leave the other three music paths empty. Keep the model's
+original filename so the loader can select the matching Turbo, Base or XL
+variant. Detection uses `audiocpp.model_spec.family=ace_step`. The version
+endpoint reports `ace_step`. MusicUI selects the matching controls automatically.
+
+```sh
+koboldcpp --musicllm ace-step-1.5-turbo-q8_0.gguf --musiclowvram
+```
+
+POST a caption, optional lyrics and duration to `/api/extra/music/generate`
+for direct diffusion. For example, send
+`{"caption":"Jazz trio and brushed drums","duration":30,"seed":42}`.
+To plan first, send the same object to `/api/extra/music/prepare`. Add
+`"gen_codes":true` for 5 Hz audio codes. The returned JSON can be passed
+directly to generation. Audio codes use the same comma-separated format
+as the original integration. Clear them before planning fresh codes.
+The LM sampling controls apply to code generation. Metadata uses constrained
+decoding. Supply base64 audio as `music_reference_audio_data` for a cover.
+Only text-to-music and covers are exposed through the adapter. Low VRAM
+loads phases on demand and releases their runtimes between stages.
 
 Pass an [ACE Music V1 Flash GGUF](https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF)
 as `--musicllm` alone. The model is identified by its embedded family,

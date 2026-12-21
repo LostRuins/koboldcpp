@@ -407,7 +407,7 @@
                          "musicllm": {"type": "boolean"},
                          "musicfamily": {
                             "type": "string",
-                            "description": "Loaded music backend family, such as acestep, ace_music, yue2, or none."
+                            "description": "Loaded music backend family, such as acestep (acestep.cpp), ace_step (Audio.cpp), ace_music, yue2, or none."
                          },
                          "savedata": {"type": "boolean"},
                          "admin": {"type": "integer"},
@@ -2806,8 +2806,8 @@
                                      "timesignature": {"type": "string", "description": "ACE-Step time signature."},
                                      "vocal_language": {"type": "string", "description": "Language code for the lyrics."},
                                      "seed": {"type": "integer", "description": "Music generation seed."},
-                                     "musicfamily": {"type": "string", "enum": ["acestep", "ace_music", "yue2"], "description": "Select the loaded music family."},
-                                     "gen_codes": {"type": "boolean", "description": "Generate a planner/code response."},
+                                     "musicfamily": {"type": "string", "enum": ["acestep", "ace_step", "ace_music", "yue2"], "description": "Identifies the loaded music family. The model files select the backend at startup."},
+                                     "gen_codes": {"type": "boolean", "description": "Include 5 Hz audio codes in an ACE-Step plan. Set false for metadata only."},
                                      "rewrite_caption": {"type": "boolean", "default": true},
                                      "stereo": {"type": "boolean", "default": true},
                                      "use_mp3": {"type": "boolean", "description": "Request MP3 output."},
@@ -2962,7 +2962,7 @@
                                         "type": "number",
                                         "description": "How many diffusion steps to use."
                                      },
-                                     "musicfamily": {"type": "string", "enum": ["acestep", "ace_music", "yue2"]},
+                                     "musicfamily": {"type": "string", "enum": ["acestep", "ace_step", "ace_music", "yue2"]},
                                      "seed": {"type": "integer"},
                                      "gen_codes": {"type": "boolean"},
                                      "rewrite_caption": {"type": "boolean", "default": true},
@@ -2970,7 +2970,7 @@
                                      "use_mp3": {"type": "boolean"},
                                      "response_format": {"type": "string", "enum": ["wav", "mp3"]},
                                      "ace_music_plan": {"type": "object", "description": "Use the object returned by prepare to skip planning. Omit for direct generation."},
-                                     "audio_codes": {"type": "string", "description": "ACE-Step audio-code plan."},
+                                     "audio_codes": {"type": "string", "description": "Comma-separated ACE-Step audio codes from prepare. Omit for direct diffusion."},
                                      "music_reference_audio_data": {"type": "string", "description": "Base64 audio or data:audio URL for ACE-Step reference/cover generation."},
                                      "audio_cover_strength": {"type": "number"},
                                      "lm_temperature": {"type": "number"},

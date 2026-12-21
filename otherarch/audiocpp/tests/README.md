@@ -1,3 +1,11 @@
+# Audio.cpp ACE-Step 1.5 checks
+
+Start KoboldCpp with a standalone Audio.cpp ACE-Step 1.5 GGUF as
+`--musicllm`. Run `python otherarch/audiocpp/tests/ace_step.py` and use
+`--port` if needed. The test checks direct diffusion, metadata planning,
+5 Hz code generation and reuse, and a cover of the original test clip.
+Repeat with `--musiclowvram` to exercise staged model loading.
+
 # ACE Music checks
 
 With a local KoboldCpp server running an ACE Music V1 Flash GGUF on port

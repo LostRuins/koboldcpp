@@ -146,6 +146,12 @@ Update both documents when the import changes.
   generated/kcpp_tts_registry_loaders.inc
   generated/model_specs.inc
 
+[ace_step]
+  include/engine/models/ace_step/
+  model_specs/ace_step.json
+  src/models/ace_step/
+  src/framework/sampling/diffusion_math.cpp
+
 [ace_music]
   include/engine/framework/modules/gated_delta_net_module.h
   include/engine/models/ace_music/

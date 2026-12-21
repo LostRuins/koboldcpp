@@ -20,9 +20,22 @@ For each future update, append a dated entry here with the family, upstream
 commit or archive identifier, shared files changed, local adaptations and
 tests run. Record model and framework revisions separately when they differ.
 
+2026-12-21  ace_step  ed9ee61ed3d6ad90105a91e518aeac24b7d06fdf
+  Model sources, spec and src/framework/sampling/diffusion_math.cpp from
+  this revision. The remaining framework and GGML stay at local revisions.
+  Adapt planner.cpp to the local backend enum and three-field packed linear
+  config. Keep CSV audio code support in request_parser.cpp. In session.cpp
+  preserve stop_after=plan, CSV export and lazy loading with staged release
+  under mem_saver. Music adapter maps planning, direct DiT and audio covers.
+  Checks include the MinGW default build, MusicUI family switching and a
+  legacy acestep.cpp planner request. tests/ace_step.py passed with the
+  standalone Turbo Q8_0 package on CPU and NVIDIA Vulkan with low VRAM
+  enabled and on Intel Vulkan with normal loading.
+
 FAMILY MAP
 
 Music uses otherarch/acestep/music_adapter.cpp directly.
+  ace_step      Standalone Audio.cpp ACE-Step 1.5 packages. See revision above.
   ace_music     Flash. See the dedicated notes below.
   yue2          Uses BPE and portable GGML operations. Keep tokenizer and
                 separate VAE path handling. SheetSage2 can supply ABC to both.

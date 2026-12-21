@@ -221,7 +221,7 @@ select{
     <div>
       <label for="music_controls" title="Choose which model family's controls and request format to use. This does not load a model; it must match the music model loaded on the target server.">Music Model Controls</label>
       <select id="music_controls" title="Select the controls shown for the loaded music model">
-        <option value="acestep">ACE-Step</option>
+        <option value="acestep">ACE-Step 1.5</option>
         <option value="ace_music">ACE Music V1 Flash</option>
         <option value="yue2">YuE2</option>
       </select>
@@ -566,6 +566,10 @@ var has_music_llm_loaded = false;
 let statsRequestId = 0;
 let plannerSelectionVersion = 0;
 let musicControlSelectionVersion = 0;
+function isAceStepFamily(family){
+  return family === "acestep" || family === "ace_step";
+}
+let aceStepBackend = "acestep";
 let activeMusicControls = "acestep";
 const musicControlValues = {
   acestep: {codes_top_p:"0.99", codes_top_k:"1000", codes_temperature:"1.0", audio_codes:""},
@@ -604,11 +608,12 @@ async function fetchStats(){
       if(perf.tts) switchTab("tts", false);
       else if(perf.transcribe) switchTab("transcribe", false);
     }
+    aceStepBackend = perf?.musicfamily === "ace_step" ? "ace_step" : "acestep";
     if(controlSelectionVersion === musicControlSelectionVersion){
-      document.getElementById("music_controls").value = perf && ["ace_music","yue2"].includes(perf.musicfamily) ? perf.musicfamily : "acestep";
+      document.getElementById("music_controls").value = ["ace_music","yue2"].includes(perf?.musicfamily) ? perf.musicfamily : "acestep";
     }
     if(selectionVersion === plannerSelectionVersion){
-      document.getElementById("planner").value = has_llm_loaded && perf.musicfamily !== "ace_music" ? "main_llm" : "music_lm";
+      document.getElementById("planner").value = has_llm_loaded && !["ace_music","ace_step"].includes(perf.musicfamily) ? "main_llm" : "music_lm";
     }
     updateMusicControls();
     updatePlannerOptions();
@@ -983,11 +988,12 @@ function randomizeSeed(){
   const randomSeed = Math.floor(Math.random() * 899999 + 100000);
   seedInput.value = randomSeed;
   musicControlValues.ace_music.audio_codes = "";
-  if(document.getElementById("music_controls").value !== "acestep") document.getElementById("audio_codes").value = "";
+  if(!isAceStepFamily(document.getElementById("music_controls").value)) document.getElementById("audio_codes").value = "";
 }
 
 function getFormData(){
-  const family=document.getElementById("music_controls").value;
+  const selected=document.getElementById("music_controls").value;
+  const family=selected === "acestep" ? aceStepBackend : selected;
   const commonIds=["caption","lyrics","seed","inference_steps","codes_top_p","codes_top_k",
     "codes_temperature","guidance_scale","audio_codes"];
   const acestepIds=["bpm","duration","keyscale","timesignature","vocal_language","lm_temperature",
@@ -999,6 +1005,7 @@ function getFormData(){
     : commonIds.concat(family === "yue2" ? yue2Ids : acestepIds);
   const data={};
   ids.forEach(id=>{
+    if(family === "ace_step" && id.startsWith("codes_")) return;
     const el=document.getElementById(id);
     if(!el) return;
     const v=el.value;
@@ -1062,7 +1069,7 @@ function updateForm(data, itemType){
     if(data.language !== undefined) data.vocal_language=data.language;
   }else if(looksYue2){
     document.getElementById("music_controls").value="yue2";
-  }else if(data.musicfamily === "acestep"){
+  }else if(isAceStepFamily(data.musicfamily)){
     document.getElementById("music_controls").value="acestep";
   }
   updateMusicControls();
@@ -1135,7 +1142,7 @@ function deriveTitle(caption){
 
 function updatePlannerOptions(){
   const useLLM = document.getElementById("planner").value === "main_llm";
-  const isAceStep = document.getElementById("music_controls").value === "acestep";
+  const isAceStep = isAceStepFamily(document.getElementById("music_controls").value);
   document.getElementById("gen_codes_option").classList.toggle("hidden", !isAceStep || (useLLM && !has_music_llm_loaded));
 }
 
@@ -1153,11 +1160,13 @@ function updateMusicControls(){
   }
   const isYue2=selected === "yue2";
   const isAceMusic=selected === "ace_music";
-  document.querySelectorAll(".acestep-only").forEach(el=>el.classList.toggle("hidden", selected !== "acestep"));
+  const isAudioCppStep=selected === "acestep" && aceStepBackend === "ace_step";
+  document.querySelectorAll(".acestep-only").forEach(el=>el.classList.toggle("hidden", !isAceStepFamily(selected)));
   document.querySelectorAll(".ace-music-only").forEach(el=>el.classList.toggle("hidden", !isAceMusic));
   document.querySelectorAll(".duration-language").forEach(el=>el.classList.toggle("hidden", isYue2));
   ["codes_top_p","codes_top_k","codes_temperature","guidance_scale"].forEach(id=>
-    document.getElementById(id).parentElement.classList.toggle("hidden", isAceMusic));
+    document.getElementById(id).parentElement.classList.toggle("hidden",
+      isAceMusic || (isAudioCppStep && id.startsWith("codes_"))));
   document.querySelectorAll(".yue2-only").forEach(el=>el.classList.toggle("hidden", !isYue2));
   const cot=document.getElementById("cot").value;
   document.getElementById("abc_section").classList.toggle("hidden", !isAceMusic && (!isYue2 || cot === "off"));
@@ -1223,6 +1232,8 @@ function updateMusicControls(){
     ? "Describe the music and optionally supply lyrics. Leave lyrics blank for instrumental music.<br>Generate directly or use the Music LLM to prepare a reusable render plan."
     : isYue2
     ? "Plan first to generate an ABC score and semantic tokens. Editing style, lyrics, score, seed, or semantic sampling clears the old semantic plan.<br>When satisfied, click 'Generate Music' to render the audio."
+    : isAudioCppStep
+    ? "Set a duration and generate directly, or plan metadata first. Enable Generate Audio Codes before planning to guide the render. Clear AudioCodes for direct diffusion. The LM sampling controls apply to audio codes."
     : "Click 'Plan Lyrics' first to generate lyrics, BPM and duration. Edit as needed.<br>When satisfied, click 'Generate Music' to make the music";
   updatePlannerOptions();
 }
@@ -1247,7 +1258,7 @@ async function planSongNative(){
     if(seedInput.value === "-1" || seedInput.value === ""){
       randomizeSeed();
     }
-    if(document.getElementById("music_controls").value !== "acestep"){
+    if(!isAceStepFamily(document.getElementById("music_controls").value)){
       document.getElementById("audio_codes").value = "";
     }
 
@@ -1300,7 +1311,7 @@ async function planSongWithLLM(){
     if(seedInput.value === "-1" || seedInput.value === ""){
       randomizeSeed();
     }
-    if(document.getElementById("music_controls").value !== "acestep"){
+    if(!isAceStepFamily(document.getElementById("music_controls").value)){
       document.getElementById("audio_codes").value = "";
     }
 
@@ -1409,7 +1420,7 @@ async function generateSong(){
     const payload=getFormData();
 
     const refFile=document.getElementById("music_reference_audio");
-    if(payload.musicfamily === "acestep" && refFile && refFile.files && refFile.files.length > 0){
+    if(isAceStepFamily(payload.musicfamily) && refFile && refFile.files && refFile.files.length > 0){
       payload.music_reference_audio_data=await fileToBase64(refFile.files[0]);
     }
 
@@ -1617,11 +1628,11 @@ document.getElementById("music_controls").addEventListener("change", ()=>{
   updateMusicControls();
 });
 document.getElementById("cot").addEventListener("change", ()=>{
-  if(document.getElementById("music_controls").value !== "acestep") document.getElementById("audio_codes").value = "";
+  if(!isAceStepFamily(document.getElementById("music_controls").value)) document.getElementById("audio_codes").value = "";
   updateMusicControls();
 });
 ["caption","lyrics","abc","seed","guidance_scale","codes_top_p","codes_top_k","codes_temperature","semantic_repetition_penalty"].forEach(id=>document.getElementById(id).addEventListener("input", ()=>{
-  if(document.getElementById("music_controls").value !== "acestep") document.getElementById("audio_codes").value = "";
+  if(!isAceStepFamily(document.getElementById("music_controls").value)) document.getElementById("audio_codes").value = "";
 }));
 ["caption","lyrics","abc","seed","duration","vocal_language","loop_depth","generate_score"].forEach(id=>document.getElementById(id).addEventListener("input", ()=>{
   musicControlValues.ace_music.audio_codes = "";

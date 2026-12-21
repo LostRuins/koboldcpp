@@ -20,6 +20,7 @@
 #include "engine/framework/io/json.h"
 #include "engine/models/yue2/session.h"
 #include "engine/models/ace_music/loader.h"
+#include "engine/models/ace_step/loader.h"
 
 #include "./request.cpp"
 #include "./ace-qwen3.cpp"
@@ -36,6 +37,7 @@ static bool musicgen_diffusion_loaded = false;
 static std::string musicvulkandeviceenv;
 static bool is_audiocpp_yue2 = false;
 static bool is_ace_music = false;
+static bool is_audiocpp_ace_step = false;
 
 struct AudioCppMusicState {
     std::unique_ptr<engine::runtime::ILoadedVoiceModel> model;
@@ -76,18 +78,23 @@ bool musictype_load_model(const music_load_model_inputs inputs)
     bool lowvram = inputs.lowvram;
     is_audiocpp_yue2 = false;
     is_ace_music = false;
+    is_audiocpp_ace_step = false;
     auto & music = audiocpp_music_state();
     music.reset();
     musicgen_llm_loaded = false;
     musicgen_diffusion_loaded = false;
 
-    if (!musicllm_filename.empty() && musicvae_filename.empty() && musicembedding_filename.empty() &&
-        musicdiffusion_filename.empty() && gguf_get_string(musicllm_filename, "audiocpp.model_spec.family") == "ace_music") {
+    const bool standalone = !musicllm_filename.empty() && musicvae_filename.empty() &&
+        musicembedding_filename.empty() && musicdiffusion_filename.empty();
+    const std::string family = standalone ? gguf_get_string(musicllm_filename, "audiocpp.model_spec.family") : "";
+    if (family == "ace_music" || family == "ace_step") {
         try {
             engine::runtime::ModelLoadRequest request;
             request.model_path = std::filesystem::u8path(musicllm_filename);
-            request.family_hint = "ace_music";
-            auto model = engine::models::ace_music::make_ace_music_loader()->load(request);
+            request.family_hint = family;
+            auto loader = family == "ace_step" ? engine::models::ace_step::make_ace_step_loader()
+                                                : engine::models::ace_music::make_ace_music_loader();
+            auto model = loader->load(request);
             engine::runtime::SessionOptions options;
             options.backend.type = engine::core::BackendType::BestAvailable;
             options.backend.device = std::max(0, inputs.kcpp_main_gpu);
@@ -98,11 +105,12 @@ bool musictype_load_model(const music_load_model_inputs inputs)
             session->prepare({});
             music.model = std::move(model);
             music.session = std::move(session);
-            is_ace_music = true;
-            printf("\nAudio.cpp ACE Music V1 Flash loaded.\n");
+            is_ace_music = family == "ace_music";
+            is_audiocpp_ace_step = family == "ace_step";
+            printf("\nAudio.cpp %s loaded.\n", is_ace_music ? "ACE Music V1 Flash" : "ACE-Step 1.5");
             return true;
         } catch (const std::exception & error) {
-            printf("\nACE Music load error: %s\n", error.what());
+            printf("\nAudio.cpp %s load error: %s\n", family.c_str(), error.what());
             return false;
         }
     }
@@ -229,7 +237,76 @@ static music_generation_outputs musictype_generate_audiocpp(const music_generati
 
         engine::runtime::TaskRequest request;
         engine::runtime::TaskResult result;
-        if (is_ace_music) {
+        if (is_audiocpp_ace_step) {
+            // Only forward music parameters. Audio.cpp also accepts server-local file paths.
+            const auto * caption = root.find("caption");
+            if (!caption) caption = root.find("prompt");
+            request.text_input = engine::runtime::Transcript{caption ? caption->as_string() : ""};
+            auto & opts = request.options;
+            for (const auto & [key, value] : root.as_object()) {
+                std::string option = key;
+                if (key == "duration") option = "duration_sec";
+                if (key == "vocal_language") option = "language";
+                if (key == "inference_steps" || key == "steps") option = "num_inference_steps";
+                if (key == "lm_rep_pen") option = "lm_repetition_penalty";
+                if (option != "lyrics" && option != "duration_sec" && option != "language" &&
+                    option != "bpm" && option != "timesignature" && option != "keyscale" &&
+                    option != "seed" && option != "audio_codes" && option != "num_inference_steps" &&
+                    option != "lm_temperature" && option != "lm_top_k" && option != "lm_top_p" &&
+                    option != "lm_cfg_scale" && option != "lm_repetition_penalty" &&
+                    option != "guidance_scale" && option != "shift" && option != "audio_cover_strength") continue;
+                if (value.is_string() && !value.as_string().empty()) opts[option] = value.as_string();
+                else if (value.is_number()) opts[option] = engine::io::json::stringify_number(value.as_number());
+            }
+            if (!opts.count("seed") || opts.at("seed") == "-1")
+                opts["seed"] = std::to_string(std::random_device{}());
+            const bool cover = !inputs.is_planner_mode && inputs.music_reference_audio_data &&
+                *inputs.music_reference_audio_data;
+            if (cover && (!opts.count("audio_cover_strength") || std::stof(opts.at("audio_cover_strength")) > 0)) {
+                std::string encoded = inputs.music_reference_audio_data;
+                if (encoded.rfind("data:audio/", 0) == 0) {
+                    const auto comma = encoded.find(',');
+                    if (comma == std::string::npos) throw std::invalid_argument("Malformed ACE-Step audio URL");
+                    encoded.erase(0, comma + 1);
+                }
+                auto bytes = kcpp_base64_decode(encoded);
+                engine::runtime::AudioBuffer source{48000, 2, {}};
+                int frames = 0;
+                if (!kcpp_decode_audio_to_f32_stereo_48k(bytes.data(), bytes.size(), source.samples, frames) || frames <= 0)
+                    throw std::invalid_argument("Could not decode ACE-Step source audio");
+                if (frames > 420 * source.sample_rate)
+                    throw std::invalid_argument("ACE-Step cover audio exceeds 420 seconds");
+                request.audio_input = std::move(source);
+                opts["route"] = "cover";
+            }
+            // Like acestep.cpp, generation consumes the supplied plan or runs DiT directly.
+            opts["enable_thinking"] = inputs.is_planner_mode && inputs.gen_codes ? "true" : "false";
+            if (inputs.is_planner_mode) {
+                opts["stop_after"] = "plan";
+                opts["use_cot_caption"] = inputs.rewrite_caption ? "true" : "false";
+            } else {
+                opts["use_cot_caption"] = opts["use_cot_metas"] = opts["use_cot_language"] = "false";
+            }
+            result = offline->run(request);
+            if (inputs.is_planner_mode) {
+                if (result.output_artifacts.empty()) throw std::runtime_error("ACE-Step returned no plan");
+                const auto plan = engine::io::json::parse(audiocpp_artifact_text(result.output_artifacts.front()));
+                for (const auto & [key, value] : plan.as_object()) {
+                    if (key == "caption" && (!inputs.rewrite_caption || value.as_string().empty())) continue;
+                    const auto name = key == "language" ? "vocal_language" : key == "duration_seconds" ? "duration" : key;
+                    continuation[name] = value;
+                }
+                continuation["musicfamily"] = engine::io::json::Value::make_string("ace_step");
+                continuation["seed"] = engine::io::json::Value::make_number(std::stoul(opts.at("seed")));
+                music_output_json_str = engine::io::json::stringify(
+                    engine::io::json::Value::make_object(std::move(continuation)));
+                output.status = 1;
+                output.music_output_json = music_output_json_str.c_str();
+                output.data = "";
+                return output;
+            }
+            music_output_json_str = input_json;
+        } else if (is_ace_music) {
             request.options["stop_after"] = inputs.is_planner_mode ? "semantic" : "audio";
             request.options["duration_sec"] = "120"; // Match ACE-Step unless the request overrides it.
             if (const auto * plan = root.find("ace_music_plan"); plan && !inputs.is_planner_mode) {
@@ -393,7 +470,7 @@ static music_generation_outputs musictype_generate_audiocpp(const music_generati
 
 music_generation_outputs musictype_generate(const music_generation_inputs inputs)
 {
-    if (is_audiocpp_yue2 || is_ace_music) {
+    if (is_audiocpp_yue2 || is_ace_music || is_audiocpp_ace_step) {
         return musictype_generate_audiocpp(inputs);
     }
 
@@ -468,6 +545,7 @@ music_generation_outputs musictype_generate(const music_generation_inputs inputs
 
 const char * musictype_get_family()
 {
+    if (is_audiocpp_ace_step) return "ace_step";
     if (is_ace_music) return "ace_music";
     if (is_audiocpp_yue2) {
         return "yue2";
