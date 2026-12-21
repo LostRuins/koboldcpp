@@ -82,7 +82,20 @@
        {
          "name": "lyrics",
          "type": "string",
-@@ -88,7 +95,7 @@
+@@ -37,6 +44,12 @@
+         "type": "string",
+         "description": "Lyric language code; auto uses the model's plan, with zxx for instrumental music.",
+         "default": "auto",
++        "required": false
++      },
++      {
++        "name": "abc",
++        "type": "string",
++        "description": "ABC score to follow instead of composing one.",
+         "required": false
+       },
+       {
+@@ -88,7 +101,7 @@
        {
          "name": "mem_saver",
          "type": "bool",
@@ -91,7 +104,7 @@
          "default": false,
          "required": false
        },
-@@ -107,13 +114,6 @@
+@@ -107,13 +120,6 @@
          "description": "Weight storage; native retains package precision.",
          "preset": "weight_type_full",
          "default": "native",
@@ -315,17 +328,50 @@
  #include <limits>
  #include <random>
  #include <regex>
-@@ -26,8 +26,7 @@
+@@ -26,8 +26,40 @@
  
  constexpr const char * kFamily = "ace_music";
  
 -class Session final : public runtime::RuntimeSessionBase, public runtime::IOfflineVoiceTaskSession,
 -                      public runtime::StreamingTtsSessionBase {
++// Match the initial SheetSage2 header. Later changes belong to the score itself.
++void apply_score_header(const std::string & abc, std::string & plan, io::ConfigMap & metadata) {
++    const auto set_field = [&](const std::string & name, const std::string & value) {
++        metadata[name] = value;
++        const std::regex field("(^|\\n)" + name + ":[^\\n]*");
++        std::smatch match;
++        if (std::regex_search(plan, match, field))
++            plan.replace(match.position(), match.length(), match.str(1) + name + ": " + value);
++    };
++    std::istringstream lines(abc);
++    std::string line;
++    std::smatch match;
++    const std::regex tempo(R"(^Q:\s*(?:1/4\s*=\s*)?([1-9]\d{0,2})\s*$)");
++    const std::regex meter(R"(^M:\s*([1-9]\d?)/\d{1,2}\s*$)");
++    const std::regex key(R"(^K:\s*([A-G])([#b]?)(m|min|minor|maj|major)?\s*$)");
++    while (std::getline(lines, line)) {
++        if (line.size() > 256) continue;
++        if (std::regex_match(line, match, tempo))
++            set_field("bpm", match.str(1));
++        else if (std::regex_match(line, match, meter))
++            set_field("timesignature", match.str(1));
++        else if (line.rfind("K:", 0) == 0) {
++            if (std::regex_match(line, match, key)) {
++                const auto mode = match.str(3);
++                const bool minor = mode == "m" || mode == "min" || mode == "minor";
++                set_field("keyscale", match.str(1) + (match.str(2) == "#" ? "\u266f" : match.str(2) == "b" ? "\u266d" : "") +
++                    (minor ? " minor" : " major"));
++            }
++            break;
++        }
++    }
++}
++
 +class Session final : public runtime::RuntimeSessionBase, public runtime::IOfflineVoiceTaskSession {
      runtime::TaskSpec task_;
      std::shared_ptr<const Assets> assets_;
      std::shared_ptr<const model_spec::ModelContract> contract_;
-@@ -49,11 +48,10 @@
+@@ -49,11 +81,10 @@
      }
  
      std::vector<int32_t> sample_stage(const std::string & prefix, const std::string & stage,
@@ -339,7 +385,7 @@
          const auto offset = stage == "music" ? std::min({music_first_, eos_, im_end_}) : 0;
          const auto count = stage == "music" ? std::max({music_last_, eos_, im_end_}) - offset + 1 : 0;
          auto scores = lm_->prefill(ids, depth, static_cast<int64_t>(ids.size()) + maximum, offset, count);
-@@ -94,8 +92,6 @@
+@@ -94,8 +125,6 @@
              generated.push_back(selected);
              const bool finished = selected == eos_ || selected == im_end_ ||
                                    (stage == "plan" && selected == think_end_) || i + 1 == maximum;
@@ -348,7 +394,7 @@
              if (finished)
                  break;
              if (stage == "abc" && assets_->lm_tokenizer->decode(generated).find("</abc>") != std::string::npos)
-@@ -113,7 +109,7 @@
+@@ -113,7 +142,7 @@
          : RuntimeSessionBase(options), task_(task), assets_(std::move(assets)), contract_(std::move(contract)) {
          runtime::validate_spec_backed_session_options(options, *contract_, kFamily, "ACE Music");
          if (task.task != runtime::VoiceTaskKind::AudioGeneration)
@@ -357,7 +403,7 @@
      }
      std::string family() const override { return "ace_music"; }
      runtime::VoiceTaskKind task_kind() const override { return task_.task; }
-@@ -124,24 +120,15 @@
+@@ -124,24 +153,15 @@
              auto & execution = execution_context();
              const auto storage = assets::parse_tensor_storage_type(
                  runtime::find_option(options().options, {"weight_type"}).value_or("native"));
@@ -384,7 +430,7 @@
              if (encoder_backend == core::BackendType::Cpu && execution.backend_type() != core::BackendType::Cpu)
                  encoder_execution = std::make_unique<core::ExecutionContext>(
                      core::BackendConfig{core::BackendType::Cpu, 0, execution.config().threads});
-@@ -150,8 +137,7 @@
+@@ -150,8 +170,7 @@
              auto lm = std::make_unique<LanguageModel>(execution, assets_, storage);
              auto encoders = std::make_unique<TextEncoders>(encoder_execution ? *encoder_execution : execution, assets_, storage);
              auto dit = std::make_unique<Denoiser>(execution, assets_, storage);
@@ -394,7 +440,7 @@
              silence_ = assets_->dit->require_f32("silence_latents", {1, 10000, 128});
              sampling_policy_ = sampling::resolve_torch_cuda_sampling_policy(execution.backend_type(),
                  execution.config().device, "ace_music.rng", "ACE Music",
-@@ -174,19 +160,11 @@
+@@ -174,99 +193,145 @@
  
      runtime::TaskResult run(const runtime::TaskRequest & request) override {
          if (task_.mode != runtime::RunMode::Offline)
@@ -417,9 +463,17 @@
          const auto started = std::chrono::steady_clock::now();
          const auto seed = runtime::parse_u32_option(request.options, {"seed"}).value_or(42);
          const auto duration = runtime::parse_positive_finite_float_option(request.options, {"duration_sec"}).value_or(30);
-@@ -195,78 +173,117 @@
+         const auto depth = runtime::parse_int_option(request.options, {"loop_depth"}).value_or(assets_->default_loop_depth);
+         const auto steps = runtime::parse_int_option(request.options, {"num_inference_steps"}).value_or(15);
          const auto solver = runtime::find_option(request.options, {"sampler_mode"}).value_or("ab3");
-         const bool score = runtime::parse_bool_option(
+-        const bool score = runtime::parse_bool_option(
++        auto abc = runtime::find_option(request.options, {"abc"}).value_or("");
++        if (abc.find_first_not_of(" \t\r\n") == std::string::npos)
++            abc.clear();
++        if (abc.size() > 131072 || abc.find("<|") != std::string::npos ||
++            abc.find("<abc>") != std::string::npos || abc.find("</abc>") != std::string::npos)
++            throw std::invalid_argument("Supply plain ACE Music ABC notation up to 128 KiB without model tags");
++        const bool score = !abc.empty() || runtime::parse_bool_option(
              runtime::find_option(request.options, {"generate_score"}).value_or("false"), "generate_score");
 -        if (duration > 600 || duration < .08 || steps < 1)
 -            throw runtime::InvalidRequestError("ACE Music duration_sec must be 0.08–600 and num_inference_steps must be positive");
@@ -512,8 +566,8 @@
 +            if (lyrics.empty())
 +                lyrics = "[Instrumental]";
 +            const std::string user = "# Caption\n" + request.text_input->text + "\n\n# Lyric\n" + lyrics + "\n";
-+            if (text::utf8_codepoint_count(user, "ACE Music prompt") > 4096)
-+                throw std::invalid_argument("ACE Music caption and lyrics must fit a 4096-character prompt");
++            if (text::utf8_codepoint_count(user, "ACE Music prompt") > 16384)
++                throw std::invalid_argument("ACE Music caption and lyrics must fit a 16384-character prompt");
 +            const auto chat = "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n"
 +                "<|im_start|>user\n" + user + "\n\n# Reference\nnone\nuse_abc: " + (score ? "true" : "false") +
 +                "<|im_end|>\n<|im_start|>assistant\n";
@@ -545,6 +599,9 @@
 +            }
 +            if (metadata.empty())
 +                throw std::runtime_error("ACE Music failed to produce a complete duration-conditioned plan");
++            if (!abc.empty()) {
++                apply_score_header(abc, plan, metadata);
++            }
 +            const auto field = [&](const std::string & key) {
 +                const auto found = metadata.find(key);
 +                return found == metadata.end() || found->second.empty() || found->second == "unknown" ? "N/A" : found->second;
@@ -560,14 +617,17 @@
 +                std::to_string(static_cast<int64_t>(std::ceil(duration))) + " seconds\n<|endoftext|>\n";
 +            lyric = "# Languages\n" + language + "\n\n# Lyric\n" + lyrics + "<|endoftext|>\n";
 +            auto prefix = chat + plan;
-+            if (score) {
++            const bool supplied = !abc.empty();
++            if (score && !supplied) {
 +                const auto tokens = sample_stage(prefix + "\n<abc>\n", "abc", seed, depth, 8192);
-+                auto abc = assets_->lm_tokenizer->decode(tokens);
++                abc = assets_->lm_tokenizer->decode(tokens);
 +                const auto end = abc.find("</abc>");
 +                if (end == std::string::npos)
 +                    throw std::runtime_error("ACE Music language model did not close its ABC score");
-+                prefix += "\n<abc>\n" + abc.substr(0, end + 6);
++                abc.resize(end);
 +            }
++            if (score)
++                prefix += "\n<abc>\n" + abc + (supplied && abc.back() != '\n' ? "\n" : "") + "</abc>";
 +            prefix += "\n\n";
 +            const auto maximum = static_cast<int64_t>(std::floor(duration * 25.0F));
 +            for (const auto id : sample_stage(prefix, "music", uint64_t(seed) + 1, depth, maximum)) {
@@ -588,6 +648,9 @@
 +                {"codes", io::json::Value::make_array(std::move(frames))}});
 +            result.output_artifacts.push_back(runtime::make_text_artifact(
 +                runtime::ArtifactKind::Custom, "ace_music_plan", io::json::stringify(saved)));
++            if (score)
++                result.output_artifacts.push_back(runtime::make_text_artifact(
++                    runtime::ArtifactKind::Custom, "abc", abc));
 +            return result;
 +        }
          const auto text = encoders_->encode(prompt, lyric);
@@ -601,7 +664,7 @@
              if (samples.empty())
                  return;
              if (first_audio) {
-@@ -275,31 +292,13 @@
+@@ -275,31 +340,13 @@
              }
              runtime::AudioBuffer packet{48000, 2, std::move(samples)};
              runtime::append_audio_buffer(*result.audio_output, packet);
@@ -639,7 +702,7 @@
              RenderRequest window;
              window.music_tokens.assign(codes.begin() + start, codes.begin() + end);
              window.reference.assign(retained.begin() + start * 128, retained.end());
-@@ -322,7 +321,7 @@
+@@ -322,7 +369,7 @@
                          pcm[2 * i + channel] = (1 - weight) * pending[2 * frame + channel] + weight * pcm[2 * i + channel];
                  }
                  const auto count = std::min(pcm.size(), offset < stable_samples ? stable_samples - offset : size_t{0});
@@ -648,7 +711,7 @@
                  next_pending.insert(next_pending.end(), pcm.begin() + count, pcm.end());
                  offset += pcm.size();
              });
-@@ -330,7 +329,8 @@
+@@ -330,7 +377,8 @@
              committed = stable_end * 1920;
              retained.resize(static_cast<size_t>(start * 128));
              retained.insert(retained.end(), latent.begin(), latent.end());

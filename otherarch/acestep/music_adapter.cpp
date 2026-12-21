@@ -249,7 +249,7 @@ static music_generation_outputs musictype_generate_audiocpp(const music_generati
                 if (key == "steps" || key == "inference_steps") option = "num_inference_steps";
                 if (key == "vocal_language") option = "language";
                 if (option != "lyrics" && option != "duration_sec" && option != "num_inference_steps" &&
-                    option != "language" && option != "generate_score" && option != "seed" &&
+                    option != "language" && option != "generate_score" && option != "abc" && option != "seed" &&
                     option != "sampler_mode" && option != "loop_depth") continue;
                 if (option != key && continuation.count(option)) continue;
                 if (key == "steps" && continuation.count("inference_steps")) continue;
@@ -264,6 +264,10 @@ static music_generation_outputs musictype_generate_audiocpp(const music_generati
                 if (result.output_artifacts.empty()) throw std::runtime_error("ACE Music returned no plan");
                 continuation["ace_music_plan"] = engine::io::json::parse(
                     audiocpp_artifact_text(result.output_artifacts.front()));
+                for (const auto & artifact : result.output_artifacts) {
+                    if (artifact.id == "abc")
+                        continuation["abc"] = engine::io::json::Value::make_string(audiocpp_artifact_text(artifact));
+                }
                 if (request.options.count("seed"))
                     continuation["seed"] = engine::io::json::Value::make_number(std::stoul(request.options.at("seed")));
                 music_output_json_str = engine::io::json::stringify(

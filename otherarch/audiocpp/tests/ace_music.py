@@ -26,6 +26,13 @@ def main():
     codes = plan["ace_music_plan"]["codes"]
     assert 2 <= len(codes) <= 100 and all(isinstance(c, int) and 0 <= c < 32768 for c in codes)
     print(f"Prepared {len(codes)} frames")
+    abc = "X:1\nM:3/4\nL:1/4\nQ:1/4=90\nK:Am\nA B c | e d A |\n"
+    scored = json.loads(request("music/prepare", dict(song, abc=abc, generate_score=True)))
+    assert scored["abc"] == abc
+    prompt = scored["ace_music_plan"]["prompt"]
+    assert all(field in prompt for field in ("bpm: 90", "timesignature: 3", "keyscale: A minor"))
+    composed = json.loads(request("music/prepare", dict(song, generate_score=True)))
+    assert composed["abc"].strip() and composed["ace_music_plan"]["codes"]
     with wave.open(io.BytesIO(request("music/generate", plan))) as wav:
         assert wav.getframerate() == 48000 and wav.getnchannels() == 2 and wav.getsampwidth() == 2
         assert wav.getnframes() == len(codes) * 1920

@@ -166,7 +166,10 @@ Leave lyrics empty for instrumental music.
 To reuse a plan, send the same request to `/api/extra/music/prepare` and
 pass the returned JSON to `/api/extra/music/generate`. Its `ace_music_plan`
 contains the formatted text conditions and 25 Hz semantic codes. Replan
-after changing the caption, lyrics, language, duration or loop depth. You
+after changing the caption, lyrics, ABC, language, duration or loop depth.
+Supply plain ABC in `abc` or set `generate_score=true` to compose a score
+when blank. Prepare returns the score as `abc`. Remove `ace_music_plan` before
+rendering an edited score, since a saved plan skips semantic generation. You
 can change `num_inference_steps` (default 15), `sampler_mode` (`ab3` or
 `euler`), `stereo` and `use_mp3` without replanning. `--musiclowvram` runs
 the text encoders on CPU and caps decoder tiles at 64 frames. The language
@@ -306,7 +309,7 @@ music-to-ABC transcription instead of Whisper speech-to-text. Both
 `/api/extra/transcribe` and `/v1/audio/transcriptions` return the generated ABC
 in their normal `text` field. The convenience `/api/extra/music/transcribe`
 alias returns the same score as both `text` and `abc`. That ABC can be passed unchanged to
-`/api/extra/music/prepare` for YuE2; `cot=full` retains SheetSage's melody and
+`/api/extra/music/prepare` for ACE Music or YuE2. For YuE2, `cot=full` retains SheetSage's melody and
 harmonic conditioning, while `cot=melody` requests the melody-only path.
 SheetSage2 decodes input at 24 kHz and defaults to 1024-row attention tiling to
 avoid the model's multi-gigabyte untiled attention allocation. This compatibility

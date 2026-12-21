@@ -47,6 +47,12 @@
         "required": false
       },
       {
+        "name": "abc",
+        "type": "string",
+        "description": "ABC score to follow instead of composing one.",
+        "required": false
+      },
+      {
         "name": "generate_score",
         "type": "bool",
         "description": "Generate an ABC score before the music-token stage.",

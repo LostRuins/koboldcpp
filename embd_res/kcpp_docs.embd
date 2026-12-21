@@ -2831,7 +2831,7 @@
                                      "loop_depth": {"type": "integer", "minimum": 1, "maximum": 3, "description": "ACE Music language model loop depth."},
                                      "generate_score": {"type": "boolean", "description": "Plan an ABC score before generating ACE Music tokens."},
                                      "sampler_mode": {"type": "string", "enum": ["ab3", "euler"], "description": "ACE Music diffusion solver."},
-                                     "abc": {"type": "string", "description": "YuE2 ABC score."},
+                                     "abc": {"type": "string", "description": "YuE2 or ACE Music ABC score. For ACE Music this overrides automatic score composition. Omit ace_music_plan after editing."},
                                      "cot": {"type": "string", "enum": ["full", "melody", "off"], "description": "YuE2 score planning mode."},
                                      "semantic_prefix": {"type": "array", "items": {"type": "integer"}, "description": "YuE2 semantic token prefix from a previous plan."},
                                      "num_inference_steps": {"type": "integer", "description": "YuE2 acoustic steps or ACE Music diffusion steps."},
@@ -2883,7 +2883,7 @@
                                  },
                                   "schema": {
                                     "type": "object",
-                                    "description": "ACE Music returns ace_music_plan. ACE-Step plans commonly include audio_codes. YuE2 plans include abc and semantic_prefix.",
+                                    "description": "ACE Music returns ace_music_plan and abc when a score is used. ACE-Step plans commonly include audio_codes. YuE2 plans include abc and semantic_prefix.",
                                     "properties": {
                                        "caption": {"type": "string"},
                                        "lyrics": {"type": "string"},
@@ -2988,7 +2988,7 @@
                                      "loop_depth": {"type": "integer", "minimum": 1, "maximum": 3, "description": "ACE Music language model loop depth."},
                                      "generate_score": {"type": "boolean", "description": "Plan an ABC score before generating ACE Music tokens."},
                                      "sampler_mode": {"type": "string", "enum": ["ab3", "euler"], "description": "ACE Music diffusion solver."},
-                                     "abc": {"type": "string", "description": "YuE2 ABC score."},
+                                     "abc": {"type": "string", "description": "YuE2 or ACE Music ABC score. For ACE Music this overrides automatic score composition. Omit ace_music_plan after editing."},
                                      "cot": {"type": "string", "enum": ["full", "melody", "off"]},
                                      "semantic_prefix": {"type": "array", "items": {"type": "integer"}},
                                      "num_inference_steps": {"type": "integer"},
