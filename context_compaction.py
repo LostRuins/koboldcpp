@@ -620,7 +620,7 @@ def _message_text(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
         # otherwise reinterpret an older task as the request to resume.
         metadata_for_summary = {
             key: value for key, value in metadata.items()
-            if key not in {"pending_user_request", "resume_required"}
+            if key not in {"pending_user_request", "resume_required", "context_focus_manifest"}
         }
         try:
             metadata_text = json.dumps(metadata_for_summary, ensure_ascii=False, sort_keys=True)
@@ -2063,6 +2063,11 @@ INPUT SEGMENTS:
     # request and includes it in snapshot.metadata. Never let a summarizer replace
     # that request with a task mentioned in persistent memory or older history.
     metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), dict) else {}
+    focus_manifest = metadata.get("context_focus_manifest")
+    if isinstance(focus_manifest, dict) and focus_manifest.get("enabled") is True:
+        # Control-plane manifest is copied verbatim; it is not entrusted to the
+        # summarizer, and the full task content remains in Kobold-owned SQLite.
+        final_state["context_focus_manifest"] = focus_manifest
     resume_required = metadata.get("resume_required") is True
     pending_request = metadata.get("pending_user_request", "")
     if not isinstance(pending_request, str):
@@ -2313,6 +2318,22 @@ INPUT SEGMENTS:
             f"safety_tokens={config.prompt_safety_tokens}."
         )
     generation_summary = _generation_event_summary(config, run_id)
+    final_state["compaction_metadata"]["generation_telemetry"] = generation_summary
+    # Adding deterministic telemetry changes serialized checkpoint size. Recount
+    # after insertion and fail closed if it no longer fits the original reserve.
+    for _ in range(4):
+        final_tokens = token_count(json.dumps(final_state, ensure_ascii=False, separators=(",", ":")))
+        remaining = max(0, config.reserve_tokens - final_tokens)
+        metadata_state = final_state["compaction_metadata"]
+        if metadata_state.get("compacted_state_tokens") == final_tokens and metadata_state.get("remaining_reserve_tokens") == remaining:
+            break
+        metadata_state.update({"compacted_state_tokens": final_tokens, "remaining_reserve_tokens": remaining})
+    final_tokens = token_count(json.dumps(final_state, ensure_ascii=False, separators=(",", ":")))
+    if final_tokens + config.prompt_safety_tokens > config.reserve_tokens:
+        raise CompactionError(
+            "Compacted state with Context Focus metadata exceeds the maintenance reserve; "
+            "the original archive and all offloaded task snapshots remain intact."
+        )
     _report_progress(
         progress, phase="compaction_validated", map_total=len(source_chunks),
         map_completed=len(source_chunks), reduce_level=level,

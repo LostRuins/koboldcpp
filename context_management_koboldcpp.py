@@ -21,6 +21,7 @@ from urllib.parse import unquote
 from context_management_runtime import ContextManagementRuntime
 from context_management_api import ContextManagementHTTPError
 from context_management_jobs import ContextManagementJobs, JobCancelled, JobError
+from context_focus_store import ContextFocusStore, ContextFocusStoreError
 
 
 class KoboldCppContextManagement:
@@ -35,6 +36,7 @@ class KoboldCppContextManagement:
         external_archive: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
         external_persist: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
         external_policy: Optional[Callable[[], dict[str, Any]]] = None,
+        focus_store: Optional[ContextFocusStore] = None,
     ):
         self.runtime = runtime or ContextManagementRuntime()
         self.model_lock = model_lock
@@ -44,6 +46,25 @@ class KoboldCppContextManagement:
         self.external_archive = external_archive
         self.external_persist = external_persist
         self.external_policy = external_policy
+        # Context Focus owns its task snapshots locally. It has no dependency on
+        # ContextVault, MCP, or the external archive/index providers.
+        # Initialize Context Focus storage lazily. A missing/read-only data
+        # directory must never prevent KoboldCpp from starting when the feature
+        # is disabled; the first focus endpoint reports a clear 503 instead.
+        self._focus_store = focus_store
+        self._focus_store_init_error: Optional[Exception] = None
+
+    def _get_focus_store(self) -> ContextFocusStore:
+        if self._focus_store is not None:
+            return self._focus_store
+        if self._focus_store_init_error is not None:
+            raise ContextManagementHTTPError(503, f"Kobold-owned Context Focus storage is unavailable: {self._focus_store_init_error}", "context_focus_storage_unavailable")
+        try:
+            self._focus_store = ContextFocusStore()
+            return self._focus_store
+        except Exception as error:
+            self._focus_store_init_error = error
+            raise ContextManagementHTTPError(503, f"Kobold-owned Context Focus storage could not be initialized: {error}", "context_focus_storage_unavailable") from error
 
     @staticmethod
     def session_id(headers: Mapping[str, Any]) -> Optional[str]:
@@ -75,6 +96,25 @@ class KoboldCppContextManagement:
         parallelrequests: int = 1,
     ) -> dict[str, Any]:
         sid = self.session_id(headers)
+        focus_prefix = f"{self.BASE}/focus"
+        if path.startswith(focus_prefix):
+            if not sid:
+                raise ContextManagementHTTPError(400, "X-KoboldCpp-Session-ID is required", "missing_session_id")
+            focus_sid = str(headers.get("X-KoboldCpp-Focus-ID") or sid).strip()
+            try:
+                if path == f"{focus_prefix}/status":
+                    return self._get_focus_store().status(focus_sid)
+                if path == f"{focus_prefix}/tasks":
+                    return {"session_id": sid, "tasks": self._get_focus_store().list_tasks(focus_sid)}
+                task_prefix = f"{focus_prefix}/tasks/"
+                if path.startswith(task_prefix):
+                    task_id = unquote(path[len(task_prefix):].strip("/"))
+                    if not task_id or "/" in task_id:
+                        raise ContextManagementHTTPError(404, "Unknown Context Focus task", "not_found")
+                    return self._get_focus_store().get_task(focus_sid, task_id)
+            except ContextFocusStoreError as error:
+                raise ContextManagementHTTPError(error.status_code, str(error), error.code) from error
+            raise ContextManagementHTTPError(404, "Unknown Context Focus endpoint", "not_found")
         if path == f"{self.BASE}/artifacts/settings":
             return self.jobs.get_artifact_policy()
         if path == f"{self.BASE}/artifacts":
@@ -101,6 +141,8 @@ class KoboldCppContextManagement:
         if path == f"{self.BASE}/capabilities":
             result["supports_parallel_compaction"] = False
             result["supports_async_compaction_jobs"] = True
+            result["supports_context_focus"] = True
+            result["context_focus_storage"] = "kobold_owned_sqlite"
             if int(parallelrequests) > 1:
                 result["supported"] = False
                 result["disabled_reason"] = (
@@ -271,6 +313,41 @@ class KoboldCppContextManagement:
         generate: Optional[Callable[..., Any]] = None,
     ) -> dict[str, Any]:
         sid = self.session_id(headers)
+        focus_prefix = f"{self.BASE}/focus"
+        if path.startswith(focus_prefix):
+            if not sid:
+                raise ContextManagementHTTPError(400, "X-KoboldCpp-Session-ID is required", "missing_session_id")
+            focus_sid = str(headers.get("X-KoboldCpp-Focus-ID") or sid).strip()
+            data = self._body_object(body)
+            try:
+                if path == f"{focus_prefix}/configure":
+                    return self._get_focus_store().configure(focus_sid, data)
+                if path == f"{focus_prefix}/offload":
+                    task_id = str(data.get("task_id") or "").strip()
+                    payload = data.get("snapshot")
+                    return self._get_focus_store().save_task(focus_sid, task_id, payload, state=str(data.get("state") or "offloaded"))
+                if path == f"{focus_prefix}/save-active":
+                    task_id = str(data.get("task_id") or "").strip()
+                    payload = data.get("snapshot")
+                    result = self._get_focus_store().save_task(focus_sid, task_id, payload, state="active")
+                    return {"status": "saved", **result}
+                if path == f"{focus_prefix}/switch":
+                    target_id = str(data.get("target_task_id") or "").strip()
+                    current = data.get("current_task_snapshot")
+                    return self._get_focus_store().switch_task(focus_sid, target_id, current)
+                if path == f"{focus_prefix}/activate":
+                    task_id = str(data.get("task_id") or "").strip()
+                    result = self._get_focus_store().get_task(focus_sid, task_id)
+                    # Activation is a separate durable state transition. The
+                    # currently active task must be saved before this endpoint.
+                    self._get_focus_store().update_manifest(focus_sid, self._get_focus_store().list_tasks(focus_sid), task_id)
+                    return {"status": "loaded", **result}
+                if path == f"{focus_prefix}/manifest":
+                    manifest = data.get("tasks", [])
+                    return self._get_focus_store().update_manifest(focus_sid, manifest, str(data.get("active_task_id") or ""))
+            except ContextFocusStoreError as error:
+                raise ContextManagementHTTPError(error.status_code, str(error), error.code) from error
+            raise ContextManagementHTTPError(404, "Unknown Context Focus endpoint", "not_found")
         if path == f"{self.BASE}/artifacts/settings":
             data = self._body_object(body)
             mode = str(data.get("lifecycle_mode", "mark_stale"))
