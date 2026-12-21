@@ -1,0 +1,211 @@
+AUDIO.CPP MANUAL UPDATE GUIDE
+
+Start with FILES.txt for the files belonging to a family. README.kcpp.md
+describes supported packages, flags, endpoints and adapter behaviour.
+Paths in the inventory and compatibility notes are relative to upstream/.
+The build uses the checked-in code and tables directly. No import step runs.
+
+SOURCE AND REVISION RECORD
+
+Upstream is https://github.com/0xShug0/audio.cpp. Keep its Apache-2.0
+license as upstream/AUDIOCPP_LICENSE and retain third-party licenses.
+The shared snapshot identified itself as AUDIOCPP_VERSION=dev and lacked Git
+metadata. The original commits for the families below are unknown except
+for these two recorded baselines. Both have local edits.
+
+  ace_music  453520877bd85f59703336fb9ca33ce11ecc8291
+  tiny_voca  f79c88068a37319eaee105108a1941e471dea8a7
+
+For each future update, append a dated entry here with the family, upstream
+commit or archive identifier, shared files changed, local adaptations and
+tests run. Record model and framework revisions separately when they differ.
+
+FAMILY MAP
+
+Music uses otherarch/acestep/music_adapter.cpp directly.
+  ace_music     Flash. See the dedicated notes below.
+  yue2          Uses BPE and portable GGML operations. Keep tokenizer and
+                separate VAE path handling. SheetSage2 can supply ABC to both.
+
+Transcription uses otherarch/whispercpp/whisper_adapter.cpp.
+  sheetsage2    MIDI task, 24000 Hz. Source directory is sheetsage.
+  qwen3_asr     ASR, 16000 Hz. Includes qwen3_forced_aligner and Silero VAD.
+  audio8_asr    ASR, 16000 Hz. Shares the Qwen3 audio encoder with qwen3_asr.
+  sense_asr     ASR, 16000 Hz. SANM, shared chunking and Silero VAD.
+  mms_forced_aligner  Alignment, 16000 Hz. Uses the wav2vec2 encoder.
+
+Speech synthesis uses otherarch/tts_adapter.cpp.
+  chatterbox, chatterbox_turbo, kitten_tts2
+      Review s3genCluster and BPE together. Kitten also depends on Chatterbox
+      reference conditioning, S3 tokenizer and CAMPPlus.
+  cosyvoice3
+      Shares causal decoder, CAMPPlus, HiFT, FFT and BPE. Keep RKNN stubs
+      without enabling ENGINE_HAVE_RKNN or linking Rockchip libraries.
+  pocket_tts
+      Review sentencePieceInference and libyaml. Keep the local 0.2.1
+      config.h, inference sources, absl, darts_clone and protobuf-lite.
+      Exclude training tools, datasets, tests and benchmarks.
+  voxcpm1, voxcpm2
+      Review voxCpmShared. Keep separate loaders and checkpoint formats.
+  tiny_voca
+      Keep standalone Dizione and the optimized waveform head. Check
+      src/community_models/tiny_voca/dizione/text.h for dependencies on
+      newer framework/text/codepoints.h before changing revisions. Also
+      review sampling/noise.cpp and the cache_slots.h helper below.
+  fish_audio, maya1, soprano_tts, supertonic, vibevoice, omnivoice,
+  breeze_tts, ming3_tts, neutts, qwen3_tts
+      Each has its own FILES.txt section. Check shared codecs and decoder
+      changes across families. Qwen3-TTS selects Base, CustomVoice or
+      VoiceDesign from checkpoint metadata under a single loader.
+
+HOW TO UPDATE A FAMILY
+
+1. Start with a clean diff for the files you intend to change. Use a separate
+   Audio.cpp checkout. Record its commit with git rev-parse HEAD. Compare
+   the old and new upstream revisions for the family when both are known.
+   For an unknown baseline compare the candidate files to the local tree.
+   Review differences before copying, especially local changes listed below.
+
+2. Look up the family and shared sections in FILES.txt. Compare the spec,
+   loader, headers, implementation and dependencies together. Follow changed
+   includes and linked symbols into framework and external. Bring over only
+   the required changes. Review removed or renamed files individually.
+   Directory entries describe what is already here. An upstream directory
+   may now contain extra implementations that would be compiled locally.
+
+3. Keep the shared foundation stable during model updates where possible.
+   Review framework changes against all consumers. Keep KoboldCpp's GGML,
+   Unicode, adapters and compat/ code. Exclude upstream GGML, CLI, server,
+   model manager, converters, unrelated models and upstream test programs.
+   Preserve licenses. Keep host API mapping in the KoboldCpp adapters.
+
+4. Update the checked-in tables below and the relevant adapter. Check CLI
+   and request handling in koboldcpp.py, API docs in embd_res/kcpp_docs.embd
+   and music controls in embd_res/kcpp_musicui.embd when the API changes.
+
+5. Review the root Makefile and otherarch/audiocpp/CMakeLists.txt. They
+   discover source files under upstream/src and upstream/external. Check
+   include paths, compile definitions and dependencies for new file types.
+   Rebuild affected targets. Test loading and inference with the affected
+   packages, plus a second family when shared code changes. For Flash see
+   tests/README.md for the graph probe and tests/ace_music.py for the HTTP
+   test. Check direct rendering, prepared plans and external ABC separately.
+
+6. Review git status --short, git diff and git diff --check. Check new files
+   for missing headers, duplicate sources, weights and build outputs. Update
+   FILES.txt, this revision record and README.kcpp.md in the same change.
+
+CHECKED-IN TABLES IN upstream/generated/
+
+Maintain these five files by hand. There is no build-time regeneration.
+
+  model_specs.inc
+    Keep one entry per model_specs/*.json in filename order, keyed by
+    filename without .json. Copy the JSON text into the matching raw string.
+    Example entry with a minimal illustrative payload
+        {"example", R"AUDIOCPP_SPEC({})AUDIOCPP_SPEC"},
+    Use UTF-8 without a BOM. Split long entries at line boundaries into
+    adjacent raw strings of at most 12000 UTF-8 bytes each for MSVC. Preserve
+    line breaks inside the strings. The closing delimiter )AUDIOCPP_SPEC"
+    must never occur inside the JSON. Compare the joined payload to the JSON
+    after edits. package.cpp consumes this table.
+
+  kcpp_tts_registry_headers.inc and kcpp_tts_registry_loaders.inc
+    Pair the loader declaration include with a family ID and factory call.
+    Match the namespace in the header. Some community models use the models
+    namespace, including tiny_voca. Check the declared factory directly.
+
+  kcpp_transcription_registry_headers.inc and
+  kcpp_transcription_registry_loaders.inc
+    Pair the include and factory with the task kind and sample rate above.
+    The Qwen aligner and Silero VAD are supporting components. Keep their
+    loading paths separate from the primary transcription choices.
+
+FLASH COMPATIBILITY CHECKLIST
+
+Review the ace_music headers and sources together with its model spec.
+Keep these adaptations when comparing against the recorded baseline.
+
+  framework/modules/gated_delta_net_module and ace_music/hybrid_stack
+    Keep square per-head, per-sequence state views and F16 cache writes.
+    Both text towers reuse the local Qwen3.5 hybrid stack for causal forward
+    passes without the music LM's recurrent loop, decode cache or output head.
+  ace_music/decoder and denoiser
+    Preserve tiled convolutions, overlap checks, cosine/sine timestep MLP
+    without trailing RMS normalization and single-thread inverse FFT on
+    Windows to avoid a worker-pool deadlock during DLL teardown.
+  ace_music/session, assets and model_specs/ace_music.json
+    Keep offline generation, stop_after=semantic, 25 Hz ace_music_plan reuse,
+    supplied or generated ABC and initial SheetSage2 header conditioning.
+    Preserve CPU text encoders and the 64-frame decoder cap for mem_saver.
+    Review session and adapter changes together to keep plan reuse working.
+  ../compat/engine/framework/core/prepared_graph.h
+    The local graph owner shares scratch storage. Execute serially and
+    consume outputs before writing the next input.
+
+OTHER LOCAL COMPATIBILITY CHANGES
+
+1. src/framework/io/config.cpp: keep generic configs limited to JSON and simple
+   key/value pairs. YAML produces an explicit error here. PocketTTS and
+   Flash use separate YAML handling.
+2. src/framework/modules/activation_modules.cpp: replace Audio.cpp's
+   unofficial ggml_round_bf16 operation with a standard F32 -> BF16 -> F32
+   cast sequence. Inputs are first widened to F32 because KoboldCpp's Vulkan
+   backend intentionally has no direct F16 -> BF16 copy kernel.
+3. src/framework/modules/conv_modules.cpp: use standard cast, multiply, and
+   add graphs instead of Audio.cpp's private BF16-round, fused matmul-accumulate,
+   and cuDNN annotation helpers. Keep these portable fallbacks.
+4. src/framework/modules/linear_module.cpp: lower Audio.cpp's private
+   F16-output matmul to a normal matmul plus cast, and omit backend-specific
+   lowering hints. First-wave models do not request those hints.
+5. src/framework/modules/norm_modules.cpp: lower private CUDA F16/fused
+   affine hints and BF16 rounding to standard normalization, affine, and cast
+   graph operations.
+6. src/framework/modules/primitive_modules.cpp: expand the private fused
+   RoPE interleaved-pairs operation into multiply/add/subtract/concat nodes.
+7. src/framework/modules/structural_modules.cpp: omit Audio.cpp's private
+   CUDA concat-lowering hint and retain the ordinary concat graph.
+8. src/framework/assets/resource_bundle.cpp and tensor_source.cpp: reject
+   YAML resources and PyTorch pickle/bin tensors. Selected runtime packages use
+   JSON with safetensors or GGUF; the omitted formats mainly serve converters.
+9. src/framework/modules/attention/scaled_dot_product_attention.cpp: lower
+   Audio.cpp's CUDA-only head-40 flash kernel to standard flash attention plus
+   an output cast.
+10. YuE2 decoder/positional sources: replace all remaining private BF16-round
+    calls with F32 -> BF16 -> F32 casts.
+11. src/framework/runtime/graph_optimizer.cpp: disable optional graph
+    rewriting because Audio.cpp mutates GGML's private graph node count.
+12. The build reuses KoboldCpp's newer src/unicode.cpp implementation for the
+    imported llama BPE core. Audio.cpp's duplicate unicode translation units
+    are deliberately neither synchronized nor compiled.
+13. YuE2 asset/session loading accepts explicit absolute component paths and a
+    tokenizer override. Its fixed 3B and VAE configurations fall back to the
+    compiled defaults, allowing KoboldCpp to use --musicllm, --musicvae,
+    and the bundled tokenizer without upstream package sidecars.
+14. src/framework/codecs/fish_dac_codec_runtime.cpp: provide the same
+    portable F32 -> BF16 -> F32 compatibility lowering for Fish Audio S2's
+    remaining private ggml_round_bf16 calls.
+15. Framework filesystem/package sources route path normalization through
+    engine::io::normalize_path. On Windows this avoids MinGW's broken
+    weakly_canonical traversal for otherwise accessible special-folder paths;
+    other platforms retain upstream canonicalization.
+16. src/framework/debug/trace.cpp: use a locale-independent stream formatter
+    for scalar doubles because older Linux libstdc++ versions do not provide
+    the floating-point std::to_chars overload.
+17. src/framework/modules/attention/attention_internal.h: lower the optional
+    CUDA packed-four projection to the ordinary linear path because
+    ggml_mul_mat_pack4 is private to Audio.cpp's GGML fork.
+18. src/framework/modules/transformers/causal_decoder_runtime.cpp: replace
+    Audio.cpp's private BF16-round operation with portable F32 -> BF16 -> F32
+    casts. BreezeTTS uses this path to match its reference BF16 activations.
+19. SentencePiece's bundled protobuf-lite logger writes to standard error on
+    every platform. This avoids an otherwise unnecessary Android liblog
+    dependency while preserving protobuf diagnostics in Termux.
+
+20. include/engine/framework/runtime/cache_slots.h includes the five-line
+    for_each_value helper from Audio.cpp f79c8806 for tiny-voca graph cache
+    accounting. Preserve it during a shared framework refresh.
+21. src/framework/modules/transformers/decoder.cpp also uses portable
+    BF16 rounding. Check both decoder implementations after framework edits.
+22. Preserve alignment_transcript in src/models/qwen3_asr/session.cpp and
+    Kitten's Vulkan CPU fallback in the TTS adapter. See README.kcpp.md.

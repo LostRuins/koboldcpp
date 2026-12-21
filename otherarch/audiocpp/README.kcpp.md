@@ -5,70 +5,13 @@ This directory vendors a deliberately small source slice from
 Audio.cpp and must not import Audio.cpp's GGML, CLI/server, model manager,
 converters, tests, or unrelated model implementations.
 
-## Sync boundary
+## Manual updates
 
-Run the repository script against an Audio.cpp checkout or source snapshot:
-
-```powershell
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component supertonic
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component yue2
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component sheetsage2
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component qwen3_asr
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component audio8_asr
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component sense_asr
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component mms_forced_aligner
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component fish_audio
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component maya1
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component chatterbox
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component chatterbox_turbo
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component kitten_tts2
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component soprano_tts
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component cosyvoice3
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component voxcpm2
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component voxcpm1
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component omnivoice
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component breeze_tts
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component ming3_tts
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component neutts
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component qwen3_tts
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component yue2 -ModelSourcesOnly
-```
-
-Sync `ace_music` separately from an Audio.cpp Git checkout with history.
-The script exports revision `453520877bd85f59703336fb9ca33ce11ecc8291`
-and applies `patches/ace_music.patch` in a temporary directory. It leaves the
-source checkout untouched. Use `-GitExecutable` if Git is outside PATH.
-
-```powershell
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio.cpp -Component ace_music -ModelSourcesOnly
-```
-
-Sync `tiny_voca` separately from Audio.cpp commit
-`f79c88068a37319eaee105108a1941e471dea8a7` in a separate checkout.
-This revision includes the optimized waveform head and standalone Dizione
-phonemizer. Later revisions depend on a newer shared Unicode framework.
-The `all` selection skips this separately pinned model.
-
-```powershell
-./tools/sync-audiocpp.ps1 -SourceRoot C:\path\to\audio-f79c8806 -Component tiny_voca -ModelSourcesOnly
-```
-
-The script is intentionally additive: it overwrites files in its explicit
-manifest but does not delete anything. This makes an upstream refresh safe to
-review in Git and prevents a malformed source path from deleting local adapter
-or patch files. It also regenerates the small built-in model-spec catalog used
-by the selected models; model specs are metadata, not weights.
-
-`-ModelSourcesOnly` skips the full shared-foundation refresh and copies only
-the requested model plus the explicit dependency closure in that component's
-manifest. Some of those dependencies are shared framework files and may carry
-KoboldCpp compatibility patches, so always review and reapply the patches
-listed below after a component refresh.
-
-The `upstream` subtree retains Audio.cpp's Apache-2.0 license. KoboldCpp-owned
-adapters and compatibility code live outside that subtree. The imported local
-snapshot reports `AUDIOCPP_VERSION=dev` and contains no `.git` metadata, so an
-exact upstream commit cannot be recorded until a real checkout is supplied.
+Use [MANUAL_SYNC.txt](MANUAL_SYNC.txt) for upstream revisions, shared
+dependencies, compatibility changes and verification steps. [FILES.txt](FILES.txt)
+groups the vendored files by family and shared component. Update both records
+when changing the import. The five tables in `upstream/generated/` are
+checked in and maintained by hand.
 
 ## Selected scope
 
@@ -369,7 +312,5 @@ and CUDA operation uses the GGML flow implementation.
 
 KoboldCpp owns GGML. Audio.cpp's bundled GGML is never synchronized.
 
-Local changes are marked `// kcpp:` and are summarized in `patches/README.md`.
-The integration disables YAML configuration in favor of JSON model packages.
-YuE2's unofficial operations are expressed with standard GGML graph operations;
-no Audio.cpp GGML patch is carried in KoboldCpp.
+See [MANUAL_SYNC.txt](MANUAL_SYNC.txt) for the full compatibility checklist.
+Generic package configuration uses JSON. Selected components also use libyaml.

@@ -1,0 +1,543 @@
+AUDIO.CPP FILE INVENTORY
+
+Paths are relative to otherarch/audiocpp/upstream/. A trailing slash covers
+the tracked contents of that directory recursively. Use git ls-files from
+upstream/ to expand a directory. The list records the local tree, not a list
+of files to overwrite. Shared dependencies can appear under several families.
+See MANUAL_SYNC.txt for revision history, family dependencies and local edits.
+Update both documents when the import changes.
+
+[foundation]
+  AUDIOCPP_LICENSE
+  external/cJSON/LICENSE
+  external/cJSON/cJSON.c
+  external/cJSON/cJSON.h
+  include/engine/framework/
+  src/framework/assets/resource_bundle.cpp
+  src/framework/assets/tensor_source.cpp
+  src/framework/assets/weight_adapter.cpp
+  src/framework/assets/weight_adapter_source.cpp
+  src/framework/assets/weight_norm_folding.cpp
+  src/framework/core/backend.cpp
+  src/framework/core/deferred_tensor_writer.cpp
+  src/framework/core/execution_context.cpp
+  src/framework/core/load_progress.cpp
+  src/framework/core/module.cpp
+  src/framework/debug/profiler.cpp
+  src/framework/debug/trace.cpp
+  src/framework/io/binary.cpp
+  src/framework/io/config.cpp
+  src/framework/io/filesystem.cpp
+  src/framework/io/json.cpp
+  src/framework/io/safetensors.cpp
+  src/framework/io/text.cpp
+  src/framework/model_spec/options.cpp
+  src/framework/model_spec/package.cpp
+  src/framework/model_spec/schema.cpp
+  src/framework/modules/activation_modules.cpp
+  src/framework/modules/conv_modules.cpp
+  src/framework/modules/linear_module.cpp
+  src/framework/modules/lookup_modules.cpp
+  src/framework/modules/norm_modules.cpp
+  src/framework/modules/packed_linear_weights.cpp
+  src/framework/modules/primitive_modules.cpp
+  src/framework/modules/streaming_conv_modules.cpp
+  src/framework/modules/structural_modules.cpp
+  src/framework/modules/tensor_layout_utils.h
+  src/framework/runtime/artifacts.cpp
+  src/framework/runtime/cache.cpp
+  src/framework/runtime/graph_executor.cpp
+  src/framework/runtime/model.cpp
+  src/framework/runtime/options.cpp
+  src/framework/runtime/session.cpp
+  src/framework/runtime/session_base.cpp
+  src/framework/runtime/task_vocabulary.cpp
+  src/framework/runtime/workspace.cpp
+  src/framework/text/chunking.cpp
+  src/framework/text/unicode_nfkd_data.inc
+  src/framework/text/unicode_normalization.cpp
+
+[BPE]
+  external/llama_tokenizer/bpe-core.cpp
+  external/llama_tokenizer/bpe-core.h
+  external/llama_tokenizer/unicode.h
+
+[sentencePieceInference]
+  external/sentencepiece/LICENSE
+  external/sentencepiece/config.h
+  external/sentencepiece/src/bpe_model.cc
+  external/sentencepiece/src/bpe_model.h
+  external/sentencepiece/src/builtin_pb/sentencepiece.pb.cc
+  external/sentencepiece/src/builtin_pb/sentencepiece.pb.h
+  external/sentencepiece/src/builtin_pb/sentencepiece_model.pb.cc
+  external/sentencepiece/src/builtin_pb/sentencepiece_model.pb.h
+  external/sentencepiece/src/char_model.cc
+  external/sentencepiece/src/char_model.h
+  external/sentencepiece/src/common.h
+  external/sentencepiece/src/error.cc
+  external/sentencepiece/src/filesystem.cc
+  external/sentencepiece/src/filesystem.h
+  external/sentencepiece/src/freelist.h
+  external/sentencepiece/src/init.h
+  external/sentencepiece/src/model_factory.cc
+  external/sentencepiece/src/model_factory.h
+  external/sentencepiece/src/model_interface.cc
+  external/sentencepiece/src/model_interface.h
+  external/sentencepiece/src/normalizer.cc
+  external/sentencepiece/src/normalizer.h
+  external/sentencepiece/src/sentencepiece_processor.cc
+  external/sentencepiece/src/sentencepiece_processor.h
+  external/sentencepiece/src/unigram_model.cc
+  external/sentencepiece/src/unigram_model.h
+  external/sentencepiece/src/util.cc
+  external/sentencepiece/src/util.h
+  external/sentencepiece/src/word_model.cc
+  external/sentencepiece/src/word_model.h
+  external/sentencepiece/third_party/absl/
+  external/sentencepiece/third_party/darts_clone/
+  external/sentencepiece/third_party/protobuf-lite/
+
+[s3genCluster]
+  src/framework/audio/conversion.cpp
+  src/framework/audio/detail/speech_fft_internal.h
+  src/framework/audio/dsp.cpp
+  src/framework/audio/fft.cpp
+  src/framework/audio/istft_graph.cpp
+  src/framework/audio/kaldi_fbank.cpp
+  src/framework/audio/mel_spectrogram_frontend.cpp
+  src/framework/audio/reference_audio_frontend.cpp
+  src/framework/audio/resampling.cpp
+  src/framework/audio/wav_reader.cpp
+  src/framework/audio/waveform_ops.cpp
+  src/framework/codecs/s3gen_runtime.cpp
+  src/framework/core/attention_fallback.cpp
+  src/framework/modules/attention/attention_internal.h
+  src/framework/modules/attention/grouped_query_attention.cpp
+  src/framework/modules/attention/positional_encoding.cpp
+  src/framework/modules/attention/scaled_dot_product_attention.cpp
+  src/framework/modules/module_internal.h
+  src/framework/modules/optimizations/fast_kv_modules.cpp
+  src/framework/modules/positional_modules.cpp
+  src/framework/modules/speaker_encoders/campplus_encoder.cpp
+  src/framework/modules/transformers/causal_decoder.cpp
+  src/framework/modules/transformers/causal_decoder_runtime.cpp
+  src/framework/modules/vocoders/hift_vocoder.cpp
+  src/framework/runtime/bounded_static_kv_decode.cpp
+  src/framework/runtime/graph_executor.cpp
+  src/framework/runtime/host_ops.cpp
+  src/framework/runtime/kv_cache.cpp
+  src/framework/sampling/hf_sampler.cpp
+  src/framework/sampling/torch_random.cpp
+  src/framework/tokenizers/llama_bpe.cpp
+  src/framework/tokenizers/qwen_bpe_bundle.cpp
+
+[voxCpmShared]
+  src/framework/audio/conversion.cpp
+  src/framework/audio/resampling.cpp
+  src/framework/audio/waveform_ops.cpp
+  src/framework/modules/optimizations/fast_kv_modules.cpp
+  src/framework/runtime/kv_cache.cpp
+  src/framework/sampling/torch_random.cpp
+
+[KoboldCpp tables]
+  generated/kcpp_transcription_registry_headers.inc
+  generated/kcpp_transcription_registry_loaders.inc
+  generated/kcpp_tts_registry_headers.inc
+  generated/kcpp_tts_registry_loaders.inc
+  generated/model_specs.inc
+
+[ace_music]
+  include/engine/framework/modules/gated_delta_net_module.h
+  include/engine/models/ace_music/
+  model_specs/ace_music.json
+  src/framework/modules/gated_delta_net_module.cpp
+  src/models/ace_music/assets.cpp
+  src/models/ace_music/decoder.cpp
+  src/models/ace_music/denoiser.cpp
+  src/models/ace_music/hybrid_stack.cpp
+  src/models/ace_music/language_model.cpp
+  src/models/ace_music/lyric_language.cpp
+  src/models/ace_music/render.cpp
+  src/models/ace_music/session.cpp
+  src/models/ace_music/text_encoders.cpp
+
+[audio8_asr]
+  include/engine/community_models/audio8_asr/
+  model_specs/audio8_asr.json
+  src/community_models/audio8_asr/assets.cpp
+  src/community_models/audio8_asr/projector.cpp
+  src/community_models/audio8_asr/session.cpp
+  src/community_models/audio8_asr/thinker.cpp
+
+[breeze_tts]
+  include/engine/models/breeze_tts/
+  model_specs/breeze_tts.json
+  src/framework/modules/text_encoders/t5_gemma_encoder.cpp
+  src/models/breeze_tts/assets.cpp
+  src/models/breeze_tts/generator.cpp
+  src/models/breeze_tts/session.cpp
+  src/models/breeze_tts/speech_decoder.cpp
+  src/models/breeze_tts/speech_encoder.cpp
+  src/models/breeze_tts/text_encoder.cpp
+  src/models/breeze_tts/tokenizer_text.cpp
+
+[chatterbox]
+  include/engine/models/chatterbox/
+  model_specs/chatterbox.json
+  src/models/chatterbox/assets.cpp
+  src/models/chatterbox/audio_features.cpp
+  src/models/chatterbox/audio_processing.cpp
+  src/models/chatterbox/campplus_encoder_impl.cpp
+  src/models/chatterbox/component_weights.cpp
+  src/models/chatterbox/components/audio_processing.h
+  src/models/chatterbox/components/component_weights.h
+  src/models/chatterbox/components/t3_runtime.h
+  src/models/chatterbox/conditionals.cpp
+  src/models/chatterbox/loader.cpp
+  src/models/chatterbox/s3_tokenizer_impl.cpp
+  src/models/chatterbox/session.cpp
+  src/models/chatterbox/t3_component.cpp
+  src/models/chatterbox/t3_weights.cpp
+  src/models/chatterbox/text_tokenizer.cpp
+  src/models/chatterbox/tts.cpp
+  src/models/chatterbox/vc.cpp
+  src/models/chatterbox/voice_encoder_impl.cpp
+
+[chatterbox_turbo]
+  include/engine/community_models/chatterbox_turbo/
+  model_specs/chatterbox_turbo.json
+  src/community_models/chatterbox_turbo/assets.cpp
+  src/community_models/chatterbox_turbo/components/t3_turbo_runtime.h
+  src/community_models/chatterbox_turbo/loader.cpp
+  src/community_models/chatterbox_turbo/s3gen_turbo.cpp
+  src/community_models/chatterbox_turbo/session.cpp
+  src/community_models/chatterbox_turbo/t3_turbo_component.cpp
+  src/community_models/chatterbox_turbo/t3_turbo_weights.cpp
+  src/community_models/chatterbox_turbo/text_tokenizer_turbo.cpp
+  src/community_models/chatterbox_turbo/tts.cpp
+
+[cosyvoice3]
+  include/engine/models/cosyvoice3/
+  model_specs/cosyvoice3.json
+  src/framework/audio/conversion.cpp
+  src/framework/audio/detail/speech_fft_internal.h
+  src/framework/audio/dsp.cpp
+  src/framework/audio/fft.cpp
+  src/framework/audio/istft_graph.cpp
+  src/framework/audio/kaldi_fbank.cpp
+  src/framework/audio/resampling.cpp
+  src/framework/core/attention_fallback.cpp
+  src/framework/modules/attention/attention_internal.h
+  src/framework/modules/attention/grouped_query_attention.cpp
+  src/framework/modules/attention/positional_encoding.cpp
+  src/framework/modules/attention/projected_grouped_self_attention.cpp
+  src/framework/modules/attention/scaled_dot_product_attention.cpp
+  src/framework/modules/feed_forward_modules.cpp
+  src/framework/modules/module_internal.h
+  src/framework/modules/optimizations/fast_kv_modules.cpp
+  src/framework/modules/positional_modules.cpp
+  src/framework/modules/speaker_encoders/campplus_encoder.cpp
+  src/framework/modules/speech_encoders/s3_tokenizer.cpp
+  src/framework/modules/transformers/causal_decoder.cpp
+  src/framework/modules/transformers/causal_decoder_runtime.cpp
+  src/framework/modules/vocoders/hift_vocoder.cpp
+  src/framework/rknn/engine.cpp
+  src/framework/rknn/engine_resources.cpp
+  src/framework/runtime/bounded_static_kv_decode.cpp
+  src/framework/runtime/graph_executor.cpp
+  src/framework/runtime/host_ops.cpp
+  src/framework/runtime/kv_cache.cpp
+  src/framework/sampling/hf_sampler.cpp
+  src/framework/sampling/torch_random.cpp
+  src/framework/tokenizers/llama_bpe.cpp
+  src/models/cosyvoice3/ar.cpp
+  src/models/cosyvoice3/assets.cpp
+  src/models/cosyvoice3/flow.cpp
+  src/models/cosyvoice3/frontend.cpp
+  src/models/cosyvoice3/hift.cpp
+  src/models/cosyvoice3/rknn_flow.cpp
+  src/models/cosyvoice3/session.cpp
+  src/models/cosyvoice3/tokenizer_text.cpp
+
+[fish_audio]
+  include/engine/models/fish_audio/
+  model_specs/fish_audio.json
+  src/framework/audio/conversion.cpp
+  src/framework/audio/resampling.cpp
+  src/framework/audio/wav_reader.cpp
+  src/framework/codecs/fish_dac_codec_runtime.cpp
+  src/framework/core/host_memory.cpp
+  src/framework/modules/attention/streaming_frame_attention_cache.cpp
+  src/framework/modules/conditioning_modules.cpp
+  src/models/fish_audio/ar.cpp
+  src/models/fish_audio/assets.cpp
+  src/models/fish_audio/generator.cpp
+  src/models/fish_audio/loader.cpp
+  src/models/fish_audio/prompt_builder.cpp
+  src/models/fish_audio/session.cpp
+  src/models/fish_audio/tokenizer_text.cpp
+
+[kitten_tts2]
+  include/engine/community_models/kitten_tts2/
+  model_specs/kitten_tts2.json
+  src/community_models/kitten_tts2/decoder.cpp
+  src/community_models/kitten_tts2/session.cpp
+  src/community_models/kitten_tts2/speaker.cpp
+
+[maya1]
+  include/engine/models/maya1/
+  model_specs/maya1.json
+  src/framework/codecs/snac_decoder_runtime.cpp
+  src/framework/model_spec/metadata.cpp
+  src/models/maya1/assets.cpp
+  src/models/maya1/generator.cpp
+  src/models/maya1/session.cpp
+  src/models/maya1/tokenizer.cpp
+
+[ming3_tts]
+  include/engine/models/ming3_tts/
+  model_specs/ming3_tts.json
+  src/framework/codecs/ming_audio_vae_runtime.cpp
+  src/framework/modules/speech_decoders/ming_flow_runtime.cpp
+  src/models/ming3_tts/assets.cpp
+  src/models/ming3_tts/generator.cpp
+  src/models/ming3_tts/prompt.cpp
+  src/models/ming3_tts/session.cpp
+
+[mms_forced_aligner]
+  include/engine/community_models/mms_forced_aligner/
+  include/engine/framework/modules/speech_encoders/wav2vec2_encoder.h
+  model_specs/mms_forced_aligner.json
+  src/community_models/mms_forced_aligner/assets.cpp
+  src/community_models/mms_forced_aligner/ctc_alignment.cpp
+  src/community_models/mms_forced_aligner/emissions.cpp
+  src/community_models/mms_forced_aligner/session.cpp
+  src/community_models/mms_forced_aligner/text_processor.cpp
+  src/framework/modules/speech_encoders/wav2vec2_encoder.cpp
+
+[neutts]
+  include/engine/models/neutts/
+  model_specs/neutts.json
+  src/framework/codecs/fsq_audio_codec_runtime.cpp
+  src/models/neutts/ar.cpp
+  src/models/neutts/assets.cpp
+  src/models/neutts/backbone.cpp
+  src/models/neutts/codec.cpp
+  src/models/neutts/prompt.cpp
+  src/models/neutts/session.cpp
+
+[omnivoice]
+  include/engine/models/omnivoice/
+  model_specs/omnivoice.json
+  src/models/omnivoice/assets.cpp
+  src/models/omnivoice/audio_tokenizer.cpp
+  src/models/omnivoice/generator.cpp
+  src/models/omnivoice/generator_layerwise.inc
+  src/models/omnivoice/language_map.inc
+  src/models/omnivoice/loader.cpp
+  src/models/omnivoice/postprocess.cpp
+  src/models/omnivoice/prompt_builder.cpp
+  src/models/omnivoice/session.cpp
+  src/models/omnivoice/tokenizer_text.cpp
+
+[pocket_tts]
+  external/libyaml/LICENSE
+  external/libyaml/include/
+  external/libyaml/src/
+  include/engine/models/pocket_tts/
+  model_specs/pocket_tts.json
+  src/framework/io/yaml.cpp
+  src/framework/modules/attention/cross_attention.cpp
+  src/framework/modules/attention/self_attention.cpp
+  src/framework/modules/transformers/transformer_blocks.cpp
+  src/framework/tokenizers/sentencepiece.cpp
+  src/models/pocket_tts/acoustic_model.cpp
+  src/models/pocket_tts/assets.cpp
+  src/models/pocket_tts/audio_decoder.cpp
+  src/models/pocket_tts/backend_weights.cpp
+  src/models/pocket_tts/flow_lm.cpp
+  src/models/pocket_tts/graph_common.h
+  src/models/pocket_tts/loader.cpp
+  src/models/pocket_tts/mimi_decoder.cpp
+  src/models/pocket_tts/mimi_encoder.cpp
+  src/models/pocket_tts/session.cpp
+  src/models/pocket_tts/text_conditioner.cpp
+  src/models/pocket_tts/voice_conditioner.cpp
+  src/models/pocket_tts/voice_state_assets.cpp
+
+[qwen3_asr]
+  include/engine/framework/audio/chunking.h
+  include/engine/framework/modules/recurrent_modules.h
+  include/engine/framework/modules/speech_encoders/qwen3_audio_encoder_runtime.h
+  include/engine/framework/runtime/partial_text.h
+  include/engine/models/qwen3_asr/
+  include/engine/models/qwen3_forced_aligner/
+  include/engine/models/silero_vad/
+  model_specs/qwen3_asr.json
+  model_specs/qwen3_forced_aligner.json
+  src/framework/audio/chunking.cpp
+  src/framework/modules/recurrent_modules.cpp
+  src/framework/modules/speech_encoders/qwen3_audio_encoder_runtime.cpp
+  src/framework/runtime/partial_text.cpp
+  src/models/qwen3_asr/assets.cpp
+  src/models/qwen3_asr/frontend_whisper.cpp
+  src/models/qwen3_asr/loader.cpp
+  src/models/qwen3_asr/postprocess.cpp
+  src/models/qwen3_asr/prompt_asr.cpp
+  src/models/qwen3_asr/session.cpp
+  src/models/qwen3_asr/thinker.cpp
+  src/models/qwen3_asr/tokenizer_text.cpp
+  src/models/qwen3_forced_aligner/loader.cpp
+  src/models/qwen3_forced_aligner/processor.cpp
+  src/models/qwen3_forced_aligner/session.cpp
+  src/models/silero_vad/assets.cpp
+  src/models/silero_vad/runtime.cpp
+  src/models/silero_vad/session.cpp
+
+[qwen3_tts]
+  include/engine/models/qwen3_tts/
+  model_specs/qwen3_tts.json
+  src/models/qwen3_tts/assets.cpp
+  src/models/qwen3_tts/loader.cpp
+  src/models/qwen3_tts/prompt_tts_custom_voice.cpp
+  src/models/qwen3_tts/prompt_tts_voice_clone.cpp
+  src/models/qwen3_tts/prompt_tts_voice_design.cpp
+  src/models/qwen3_tts/rknn_speech_decoder.cpp
+  src/models/qwen3_tts/session.cpp
+  src/models/qwen3_tts/speaker_encoder.cpp
+  src/models/qwen3_tts/talker.cpp
+  src/models/qwen3_tts/tokenizer_speech_decoder.cpp
+  src/models/qwen3_tts/tokenizer_speech_encoder.cpp
+  src/models/qwen3_tts/tokenizer_text.cpp
+
+[sense_asr]
+  include/engine/community_models/sense_asr/
+  include/engine/framework/audio/chunking.h
+  include/engine/framework/modules/recurrent_modules.h
+  include/engine/framework/modules/speech_encoders/sanm.h
+  include/engine/framework/runtime/partial_text.h
+  include/engine/models/silero_vad/
+  model_specs/sense_asr.json
+  src/community_models/sense_asr/assets.cpp
+  src/community_models/sense_asr/encoder.cpp
+  src/community_models/sense_asr/frontend.cpp
+  src/community_models/sense_asr/session.cpp
+  src/framework/audio/chunking.cpp
+  src/framework/modules/recurrent_modules.cpp
+  src/framework/modules/speech_encoders/sanm.cpp
+  src/framework/runtime/partial_text.cpp
+  src/models/silero_vad/assets.cpp
+  src/models/silero_vad/runtime.cpp
+  src/models/silero_vad/session.cpp
+
+[sheetsage2]
+  include/engine/models/sheetsage/
+  model_specs/sheetsage2.json
+  src/models/sheetsage/audio_frontend.cpp
+  src/models/sheetsage/processing.cpp
+  src/models/sheetsage/runtime.cpp
+  src/models/sheetsage/session.cpp
+
+[soprano_tts]
+  include/engine/community_models/soprano_tts/
+  model_specs/soprano_tts.json
+  src/community_models/soprano_tts/assets.cpp
+  src/community_models/soprano_tts/generator.cpp
+  src/community_models/soprano_tts/session.cpp
+  src/community_models/soprano_tts/soprano_unidecode_table.inc
+  src/community_models/soprano_tts/text_normalizer.cpp
+  src/community_models/soprano_tts/tokenizer_text.cpp
+  src/community_models/soprano_tts/vocoder.cpp
+  src/framework/text/text_normalization.cpp
+
+[supertonic]
+  include/engine/models/supertonic/
+  model_specs/supertonic.json
+  src/models/supertonic/assets.cpp
+  src/models/supertonic/loader.cpp
+  src/models/supertonic/runtime.cpp
+  src/models/supertonic/session.cpp
+  src/models/supertonic/tokenizer_text.cpp
+
+[tiny_voca]
+  include/engine/community_models/tiny_voca/
+  model_specs/tiny_voca.json
+  src/community_models/tiny_voca/
+  src/framework/sampling/noise.cpp
+
+[vibevoice]
+  include/engine/models/vibevoice/
+  model_specs/vibevoice.json
+  src/models/vibevoice/assets.cpp
+  src/models/vibevoice/connector.cpp
+  src/models/vibevoice/decoder.cpp
+  src/models/vibevoice/diffusion_head.cpp
+  src/models/vibevoice/diffusion_sampler.cpp
+  src/models/vibevoice/generator.cpp
+  src/models/vibevoice/loader.cpp
+  src/models/vibevoice/lora.cpp
+  src/models/vibevoice/scheduler.cpp
+  src/models/vibevoice/session.cpp
+  src/models/vibevoice/tokenizer_audio.cpp
+  src/models/vibevoice/tokenizer_text.cpp
+
+[voxcpm1]
+  include/engine/community_models/voxcpm1/
+  model_specs/voxcpm1.json
+  src/community_models/voxcpm1/assets.cpp
+  src/community_models/voxcpm1/audiovae.cpp
+  src/community_models/voxcpm1/generator.cpp
+  src/community_models/voxcpm1/minicpm.cpp
+  src/community_models/voxcpm1/minicpm_blocks.h
+  src/community_models/voxcpm1/session.cpp
+  src/community_models/voxcpm1/tokenizer_text.cpp
+  src/framework/model_spec/metadata.cpp
+  src/framework/text/chinese_variant.cpp
+  src/framework/text/chinese_variant_data.inc
+
+[voxcpm2]
+  include/engine/models/voxcpm2/
+  model_specs/voxcpm2.json
+  src/models/voxcpm2/assets.cpp
+  src/models/voxcpm2/audiovae.cpp
+  src/models/voxcpm2/generator.cpp
+  src/models/voxcpm2/loader.cpp
+  src/models/voxcpm2/minicpm.cpp
+  src/models/voxcpm2/minicpm_blocks.h
+  src/models/voxcpm2/session.cpp
+  src/models/voxcpm2/tokenizer_text.cpp
+
+[yue2]
+  include/engine/models/yue2/
+  model_specs/yue2.json
+  src/framework/codecs/oobleck_audio_vae_runtime.cpp
+  src/framework/core/attention_fallback.cpp
+  src/framework/modules/attention/attention_internal.h
+  src/framework/modules/attention/grouped_query_attention.cpp
+  src/framework/modules/attention/positional_encoding.cpp
+  src/framework/modules/attention/scaled_dot_product_attention.cpp
+  src/framework/modules/module_internal.h
+  src/framework/modules/optimizations/fast_kv_modules.cpp
+  src/framework/modules/positional_modules.cpp
+  src/framework/modules/transformers/causal_decoder.cpp
+  src/framework/modules/transformers/causal_decoder_runtime.cpp
+  src/framework/modules/transformers/decoder.cpp
+  src/framework/runtime/bounded_static_kv_decode.cpp
+  src/framework/runtime/graph_executor.cpp
+  src/framework/runtime/graph_optimizer.cpp
+  src/framework/runtime/greedy_causal_decoder.cpp
+  src/framework/runtime/host_ops.cpp
+  src/framework/runtime/kv_cache.cpp
+  src/framework/sampling/greedy_decode.cpp
+  src/framework/sampling/hf_sampler.cpp
+  src/framework/sampling/torch_random.cpp
+  src/framework/tokenizers/llama_bpe.cpp
+  src/models/yue2/ar_runtime.cpp
+  src/models/yue2/assets.cpp
+  src/models/yue2/lora.cpp
+  src/models/yue2/nar_runtime.cpp
+  src/models/yue2/pipeline.cpp
+  src/models/yue2/request.cpp
+  src/models/yue2/session.cpp
+  src/models/yue2/tokenizer_text.cpp
+  src/models/yue2/types.cpp
