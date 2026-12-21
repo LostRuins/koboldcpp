@@ -10,9 +10,14 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
+import sqlite3
+import threading
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 from context_continuity import ContinuityCompactionConfig, ContinuityError, compact_continuity_ledger
@@ -42,7 +47,22 @@ class CompactionConfig:
     # Number of independent task-result fragments summarized in one model call.
     # A small batch reduces serial prompt/setup overhead without producing one
     # oversized JSON response for the entire ledger.
-    continuity_batch_max_items: int = 3
+    # This is the operator ceiling. The adaptive controller chooses the actual
+    # size for each next batch, subject to token/context limits.
+    continuity_batch_max_items: int = 12
+    adaptive_batching_enabled: bool = True
+    adaptive_batch_initial_items: int = 2
+    adaptive_reduce_initial_items: int = 3
+    adaptive_batch_min_items: int = 1
+    adaptive_batch_successes_to_increase: int = 2
+    adaptive_batch_decrease_factor: float = 0.5
+    adaptive_batch_output_utilization_target: float = 0.70
+    adaptive_batch_output_utilization_backoff: float = 0.90
+    adaptive_batch_latency_backoff_ratio: float = 1.75
+    adaptive_batch_metrics_db: str = ""
+    # Set this to a model name/path/fingerprint for isolated learned profiles.
+    # Snapshot metadata and environment variables are used when left empty.
+    model_fingerprint: str = ""
 
     def validate(self) -> None:
         if self.reserve_tokens < 512:
@@ -53,8 +73,337 @@ class CompactionConfig:
             raise CompactionError("Invalid compaction prompt limits")
         if not 0 <= self.max_response_retries <= 3:
             raise CompactionError("Response retries must be between 0 and 3")
-        if not 1 <= self.continuity_batch_max_items <= 6:
-            raise CompactionError("Continuity batch size must be between 1 and 6")
+        if not 1 <= self.continuity_batch_max_items <= 12:
+            raise CompactionError("Maximum adaptive batch size must be between 1 and 12")
+        if not 1 <= self.adaptive_batch_min_items <= self.continuity_batch_max_items:
+            raise CompactionError("Adaptive batch minimum is outside the configured batch range")
+        if not self.adaptive_batch_min_items <= self.adaptive_batch_initial_items <= 12:
+            raise CompactionError("Adaptive batch initial size must be between the minimum and 12")
+        if not self.adaptive_batch_min_items <= self.adaptive_reduce_initial_items <= 12:
+            raise CompactionError("Adaptive REDUCE initial size must be between the minimum and 12")
+        if not 1 <= self.adaptive_batch_successes_to_increase <= 5:
+            raise CompactionError("Adaptive batch increase threshold must be between 1 and 5")
+        if not 0.25 <= self.adaptive_batch_decrease_factor < 1.0:
+            raise CompactionError("Adaptive batch decrease factor must be between 0.25 and 1.0")
+        if not 0.10 <= self.adaptive_batch_output_utilization_target < self.adaptive_batch_output_utilization_backoff <= 1.0:
+            raise CompactionError("Invalid adaptive batch output-utilization thresholds")
+        if not 1.1 <= self.adaptive_batch_latency_backoff_ratio <= 5.0:
+            raise CompactionError("Invalid adaptive batch latency threshold")
+
+
+_ADAPTIVE_DB_LOCK = threading.Lock()
+
+
+def _default_adaptive_metrics_db() -> str:
+    """Choose a stable per-user metrics path without touching conversation data."""
+    configured = os.environ.get("KOBOLD_COMPACTION_METRICS_DB", "").strip()
+    if configured:
+        return configured
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        return str(Path(local_app_data) / "KoboldCpp" / "compaction_batch_metrics.sqlite3")
+    state_home = os.environ.get("XDG_STATE_HOME", "").strip()
+    root = Path(state_home) if state_home else Path.home() / ".local" / "state"
+    return str(root / "koboldcpp" / "compaction_batch_metrics.sqlite3")
+
+
+def _resolve_model_fingerprint(
+    config: CompactionConfig,
+    snapshot: dict[str, Any],
+    generate: Generator,
+) -> str:
+    """Resolve a stable model identity for learned controller profiles."""
+    candidates: list[Any] = [config.model_fingerprint]
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), dict) else {}
+    candidates.extend(metadata.get(key) for key in (
+        "model_fingerprint", "model_id", "model_name", "model_path", "model"
+    ))
+    candidates.extend(os.environ.get(key, "") for key in (
+        "KOBOLD_COMPACTION_MODEL_ID", "KOBOLD_MODEL_FINGERPRINT", "KOBOLD_MODEL_PATH",
+        "KOBOLD_MODEL", "KCPP_MODEL_PATH", "KCPP_MODEL"
+    ))
+    for attr in ("model_fingerprint", "model_id", "model_name", "model_path"):
+        candidates.append(getattr(generate, attr, ""))
+    try:
+        closure_values = inspect.getclosurevars(generate).nonlocals
+        for name, value in closure_values.items():
+            if any(marker in name.lower() for marker in ("model", "checkpoint", "weights")):
+                candidates.append(value if isinstance(value, (str, int, float, os.PathLike)) else "")
+            if isinstance(value, dict):
+                for key in ("model_fingerprint", "model_id", "model_name", "model_path", "model"):
+                    nested = value.get(key)
+                    if isinstance(nested, (str, int, float, os.PathLike)):
+                        candidates.append(nested)
+            else:
+                for attr in ("model_fingerprint", "model_id", "model_name", "model_path", "model_file"):
+                    nested = getattr(value, attr, None)
+                    if isinstance(nested, (str, int, float, os.PathLike)):
+                        candidates.append(nested)
+    except Exception:
+        pass
+    selected = next((os.fspath(value).strip() if isinstance(value, os.PathLike) else str(value).strip()
+                     for value in candidates if value is not None and str(value).strip()), "unidentified-model")
+    # Avoid storing private absolute paths in the metrics database. A digest is
+    # sufficient to isolate profiles and remains stable across restarts.
+    normalized = os.path.normcase(os.path.normpath(selected))
+    return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+class _AdaptiveBatchController:
+    """Sequential AIMD controller with token/latency feedback and SQLite memory.
+
+    It never starts concurrent generations. The controller only changes the
+    number of independent records packed into the *next* generation request.
+    Persistence failures degrade to an in-memory controller and never fail
+    conversation compaction.
+    """
+
+    def __init__(
+        self,
+        config: CompactionConfig,
+        stage: str,
+        model_key: str,
+        token_counter_name: str,
+    ) -> None:
+        self.enabled = bool(config.adaptive_batching_enabled)
+        self.minimum = int(config.adaptive_batch_min_items)
+        self.maximum = int(config.continuity_batch_max_items)
+        self.increase_after = int(config.adaptive_batch_successes_to_increase)
+        self.decrease_factor = float(config.adaptive_batch_decrease_factor)
+        self.utilization_target = float(config.adaptive_batch_output_utilization_target)
+        self.utilization_backoff = float(config.adaptive_batch_output_utilization_backoff)
+        self.latency_backoff_ratio = float(config.adaptive_batch_latency_backoff_ratio)
+        self.stage = stage
+        self.model_key = model_key
+        self.db_path = config.adaptive_batch_metrics_db or _default_adaptive_metrics_db()
+        config_material = json.dumps({
+            "reserve_tokens": config.reserve_tokens,
+            "max_output_tokens": config.max_output_tokens,
+            "min_output_tokens": config.min_output_tokens,
+            "prompt_safety_tokens": config.prompt_safety_tokens,
+            "token_counter": token_counter_name,
+            "minimum_batch_items": self.minimum,
+            "maximum_batch_items": self.maximum,
+            "initial_batch_items": config.adaptive_batch_initial_items,
+            "initial_reduce_items": config.adaptive_reduce_initial_items,
+            "successes_to_increase": self.increase_after,
+            "decrease_factor": self.decrease_factor,
+            "output_utilization_target": self.utilization_target,
+            "output_utilization_backoff": self.utilization_backoff,
+            "latency_backoff_ratio": self.latency_backoff_ratio,
+        }, sort_keys=True, separators=(",", ":"))
+        self.config_key = hashlib.sha256(config_material.encode("utf-8")).hexdigest()[:24]
+        configured_initial = (
+            config.adaptive_reduce_initial_items
+            if stage.startswith("reduce_level_")
+            else config.adaptive_batch_initial_items
+        )
+        self.batch_size = max(self.minimum, min(self.maximum, int(configured_initial)))
+        self.success_streak = 0
+        self.ewma_tokens_per_second: float | None = None
+        self.ewma_latency_per_item: float | None = None
+        self.ewma_output_utilization: float | None = None
+        self.samples = 0
+        self.persistence_error = ""
+        self.last_outcome = "initial"
+        if self.enabled:
+            self._load()
+        else:
+            self.batch_size = self.maximum
+
+    def _connect(self) -> sqlite3.Connection:
+        path = Path(self.db_path).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(str(path), timeout=5.0)
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS adaptive_batch_state (
+                model_key TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                config_key TEXT NOT NULL,
+                batch_size INTEGER NOT NULL,
+                success_streak INTEGER NOT NULL,
+                ewma_tokens_per_second REAL,
+                ewma_latency_per_item REAL,
+                ewma_output_utilization REAL,
+                samples INTEGER NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (model_key, stage, config_key)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS adaptive_batch_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_key TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                config_key TEXT NOT NULL,
+                batch_items INTEGER NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                output_budget INTEGER NOT NULL,
+                elapsed_seconds REAL NOT NULL,
+                outcome TEXT NOT NULL,
+                next_batch_size INTEGER NOT NULL,
+                created_at REAL NOT NULL
+            )
+        """)
+        return connection
+
+    def _load(self) -> None:
+        try:
+            with _ADAPTIVE_DB_LOCK:
+                connection = self._connect()
+                try:
+                    row = connection.execute(
+                        "SELECT batch_size, success_streak, ewma_tokens_per_second, "
+                        "ewma_latency_per_item, ewma_output_utilization, samples "
+                        "FROM adaptive_batch_state WHERE model_key=? AND stage=? AND config_key=?",
+                        (self.model_key, self.stage, self.config_key),
+                    ).fetchone()
+                finally:
+                    connection.close()
+            if row:
+                self.batch_size = max(self.minimum, min(self.maximum, int(row[0])))
+                self.success_streak = max(0, int(row[1]))
+                self.ewma_tokens_per_second = float(row[2]) if row[2] is not None else None
+                self.ewma_latency_per_item = float(row[3]) if row[3] is not None else None
+                self.ewma_output_utilization = float(row[4]) if row[4] is not None else None
+                self.samples = max(0, int(row[5]))
+                self.last_outcome = "restored"
+        except Exception as exc:  # persistence must never break compaction
+            self.persistence_error = f"{type(exc).__name__}: {exc}"
+            self.last_outcome = "memory_only"
+
+    def _persist(self, batch_items: int, prompt_tokens: int, output_tokens: int,
+                 output_budget: int, elapsed_seconds: float, outcome: str) -> None:
+        try:
+            now = time.time()
+            with _ADAPTIVE_DB_LOCK:
+                connection = self._connect()
+                try:
+                    connection.execute("""
+                        INSERT INTO adaptive_batch_state (
+                            model_key, stage, config_key, batch_size, success_streak,
+                            ewma_tokens_per_second, ewma_latency_per_item,
+                            ewma_output_utilization, samples, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(model_key, stage, config_key) DO UPDATE SET
+                            batch_size=excluded.batch_size,
+                            success_streak=excluded.success_streak,
+                            ewma_tokens_per_second=excluded.ewma_tokens_per_second,
+                            ewma_latency_per_item=excluded.ewma_latency_per_item,
+                            ewma_output_utilization=excluded.ewma_output_utilization,
+                            samples=excluded.samples,
+                            updated_at=excluded.updated_at
+                    """, (
+                        self.model_key, self.stage, self.config_key, self.batch_size,
+                        self.success_streak, self.ewma_tokens_per_second,
+                        self.ewma_latency_per_item, self.ewma_output_utilization,
+                        self.samples, now,
+                    ))
+                    connection.execute("""
+                        INSERT INTO adaptive_batch_history (
+                            model_key, stage, config_key, batch_items, prompt_tokens,
+                            output_tokens, output_budget, elapsed_seconds, outcome,
+                            next_batch_size, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        self.model_key, self.stage, self.config_key, int(batch_items),
+                        int(prompt_tokens), int(output_tokens), int(output_budget),
+                        max(0.0, float(elapsed_seconds)), outcome, self.batch_size, now,
+                    ))
+                    # Keep the history bounded; the aggregate state remains durable.
+                    connection.execute("""
+                        DELETE FROM adaptive_batch_history WHERE id NOT IN (
+                            SELECT id FROM adaptive_batch_history
+                            ORDER BY id DESC LIMIT 5000
+                        )
+                    """)
+                    connection.commit()
+                finally:
+                    connection.close()
+        except Exception as exc:  # metrics are advisory, not a compaction dependency
+            self.persistence_error = f"{type(exc).__name__}: {exc}"
+
+    @staticmethod
+    def _ewma(previous: float | None, current: float, alpha: float = 0.30) -> float:
+        return current if previous is None else (alpha * current) + ((1.0 - alpha) * previous)
+
+    def observe_success(
+        self, *, batch_items: int, prompt_tokens: int, output_tokens: int,
+        output_budget: int, elapsed_seconds: float,
+    ) -> None:
+        if not self.enabled:
+            return
+        elapsed = max(0.001, float(elapsed_seconds))
+        item_count = max(1, int(batch_items))
+        utilization = max(0.0, float(output_tokens)) / max(1, int(output_budget))
+        throughput = (max(0, int(prompt_tokens)) + max(0, int(output_tokens))) / elapsed
+        latency_per_item = elapsed / item_count
+        previous_throughput = self.ewma_tokens_per_second
+        previous_latency = self.ewma_latency_per_item
+
+        if item_count > 1 and (
+            utilization >= self.utilization_backoff
+            or (previous_throughput and throughput < previous_throughput * 0.55)
+            or (previous_latency and latency_per_item > previous_latency * self.latency_backoff_ratio)
+        ):
+            self.batch_size = max(self.minimum, int(math.floor(min(self.batch_size, item_count) * self.decrease_factor)))
+            self.success_streak = 0
+            outcome = "success_backoff"
+        elif item_count > 1 and utilization <= self.utilization_target and (
+            previous_throughput is None or throughput >= previous_throughput * 0.80
+        ):
+            self.success_streak += 1
+            if self.success_streak >= self.increase_after:
+                self.batch_size = min(self.maximum, max(self.batch_size, item_count) + 1)
+                self.success_streak = 0
+            outcome = "success_growth_eligible"
+        else:
+            self.success_streak = 0
+            outcome = "success_hold"
+
+        self.ewma_tokens_per_second = self._ewma(self.ewma_tokens_per_second, throughput)
+        self.ewma_latency_per_item = self._ewma(self.ewma_latency_per_item, latency_per_item)
+        self.ewma_output_utilization = self._ewma(self.ewma_output_utilization, utilization)
+        self.samples += 1
+        self.last_outcome = outcome
+        self._persist(item_count, prompt_tokens, output_tokens, output_budget, elapsed, outcome)
+
+    def observe_failure(self, *, batch_items: int, prompt_tokens: int = 0,
+                         output_tokens: int = 0, output_budget: int = 0,
+                         elapsed_seconds: float = 0.0, reason: str = "batch_failed") -> None:
+        if not self.enabled:
+            return
+        attempted = max(1, int(batch_items))
+        old_size = self.batch_size
+        if attempted > 1:
+            self.batch_size = max(
+                self.minimum,
+                int(math.floor(min(old_size, attempted) * self.decrease_factor)),
+            )
+        self.success_streak = 0
+        self.samples += 1
+        self.last_outcome = f"backoff:{reason[:80]}"
+        self._persist(attempted, prompt_tokens, output_tokens, output_budget,
+                      elapsed_seconds, self.last_outcome)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "stage": self.stage,
+            "batch_size": self.batch_size,
+            "minimum": self.minimum,
+            "maximum": self.maximum,
+            "success_streak": self.success_streak,
+            "samples": self.samples,
+            "ewma_tokens_per_second": round(self.ewma_tokens_per_second, 2) if self.ewma_tokens_per_second is not None else None,
+            "ewma_latency_per_item_seconds": round(self.ewma_latency_per_item, 3) if self.ewma_latency_per_item is not None else None,
+            "ewma_output_utilization": round(self.ewma_output_utilization, 3) if self.ewma_output_utilization is not None else None,
+            "last_outcome": self.last_outcome,
+            "persistence": "sqlite" if not self.persistence_error else "memory_only",
+            "persistence_error": self.persistence_error,
+        }
 
 
 def _message_text(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
@@ -560,6 +909,7 @@ def _compact_continuity_for_snapshot(
     artifact_store: Any = None,
     artifact_counts: dict[str, int] | None = None,
     iteration_progress: Callable[[str, str, str], None] | None = None,
+    batch_controller: _AdaptiveBatchController | None = None,
 ) -> dict[str, Any]:
     """Compact the independent task ledger into the space left by the main state."""
     tasks = raw_ledger.get("tasks", []) if isinstance(raw_ledger, dict) else []
@@ -801,6 +1151,10 @@ def _compact_continuity_for_snapshot(
         if not items:
             return []
 
+        controller = batch_controller or _AdaptiveBatchController(
+            config, "continuity_result_map", "unidentified-model", "unknown-tokenizer"
+        )
+
         results: dict[str, dict[str, Any]] = {}
         pending: list[dict[str, Any]] = []
 
@@ -919,9 +1273,27 @@ INPUT ITEMS:
             # specialized truncation splitting and the original JSON schema.
             if len(group) == 1:
                 item = group[0]
-                summary = summarize(
-                    str(item["text"]), str(item["label"]), str(item["phase"]),
-                    int(item.get("output_tokens", config.max_output_tokens)),
+                started = time.perf_counter()
+                single_prompt = _continuity_summary_prompt(
+                    str(item["text"]), str(item["label"]), str(item["phase"])
+                )
+                try:
+                    summary = summarize(
+                        str(item["text"]), str(item["label"]), str(item["phase"]),
+                        int(item.get("output_tokens", config.max_output_tokens)),
+                    )
+                except Exception as exc:
+                    controller.observe_failure(
+                        batch_items=1, prompt_tokens=token_count(single_prompt),
+                        elapsed_seconds=time.perf_counter() - started,
+                        reason=f"singleton:{type(exc).__name__}",
+                    )
+                    raise
+                controller.observe_success(
+                    batch_items=1, prompt_tokens=token_count(single_prompt),
+                    output_tokens=token_count(json.dumps(summary, ensure_ascii=False)),
+                    output_budget=int(item.get("output_tokens", config.max_output_tokens)),
+                    elapsed_seconds=time.perf_counter() - started,
                 )
                 results[str(item["id"])] = summary
                 return
@@ -932,18 +1304,31 @@ INPUT ITEMS:
             available = config.reserve_tokens - prompt_tokens - config.prompt_safety_tokens
             output_budget = min(output_budget, available)
             if output_budget < max(96, continuity_min_output * min(2, len(group))):
+                controller.observe_failure(
+                    batch_items=len(group), prompt_tokens=prompt_tokens,
+                    output_budget=output_budget, reason="context_budget_split",
+                )
                 middle = len(group) // 2
                 process_group(group[:middle])
                 process_group(group[middle:])
                 return
 
+            started = time.perf_counter()
+            response_tokens = 0
             try:
                 raw = _invoke_generator(generate, prompt, output_budget, 0)
                 response, completion_tokens, diagnostics = _result_text(raw, f"CONTINUITY BATCH ({len(group)} results)")
+                response_tokens = token_count(response) if response else 0
                 if not response:
                     raise CompactionError(f"Batched continuity generation returned empty output: {diagnostics}")
                 parsed = parse_batch_response(response, group)
-            except Exception:
+            except Exception as exc:
+                controller.observe_failure(
+                    batch_items=len(group), prompt_tokens=prompt_tokens,
+                    output_tokens=response_tokens, output_budget=output_budget,
+                    elapsed_seconds=time.perf_counter() - started,
+                    reason=f"batch_invalid:{type(exc).__name__}",
+                )
                 # Smaller batches isolate truncation/formatting problems. A
                 # single source ultimately falls back to adaptive subdivision.
                 if len(group) > 1:
@@ -967,29 +1352,40 @@ INPUT ITEMS:
                 if iteration_progress is not None:
                     iteration_progress("start", str(item["phase"]), str(item["label"]))
                     iteration_progress("complete", str(item["phase"]), str(item["label"]))
-
-        # Greedily pack up to the configured item count, also checking the real
-        # tokenizer against the complete prompt + output + maintenance reserve.
-        groups: list[list[dict[str, Any]]] = []
-        current_group: list[dict[str, Any]] = []
-        for item in pending:
-            candidate = current_group + [item]
-            fits_count = len(candidate) <= config.continuity_batch_max_items
-            candidate_prompt = batch_prompt_for(candidate)
-            candidate_budget = batch_budget_for(candidate)
-            fits_context = (
-                token_count(candidate_prompt) + candidate_budget + config.prompt_safety_tokens
-                <= config.reserve_tokens
+            controller.observe_success(
+                batch_items=len(group), prompt_tokens=prompt_tokens,
+                output_tokens=response_tokens, output_budget=output_budget,
+                elapsed_seconds=time.perf_counter() - started,
             )
-            if current_group and (not fits_count or not fits_context):
-                groups.append(current_group)
-                current_group = [item]
-            else:
-                current_group = candidate
-        if current_group:
-            groups.append(current_group)
-        for group in groups:
+
+        # Re-evaluate the target after every completed batch. Context/token
+        # constraints remain a hard ceiling even when the controller is eager.
+        cursor = 0
+        while cursor < len(pending):
+            target_size = controller.batch_size if controller.enabled else config.continuity_batch_max_items
+            target_size = max(1, min(config.continuity_batch_max_items, target_size))
+            group: list[dict[str, Any]] = []
+            for item in pending[cursor:cursor + target_size]:
+                candidate = group + [item]
+                candidate_prompt = batch_prompt_for(candidate)
+                candidate_budget = batch_budget_for(candidate)
+                fits_context = (
+                    token_count(candidate_prompt) + candidate_budget + config.prompt_safety_tokens
+                    <= config.reserve_tokens
+                )
+                if group and not fits_context:
+                    break
+                group = candidate
+            if not group:
+                group = [pending[cursor]]
+            prior_size = len(group)
             process_group(group)
+            cursor += prior_size
+            if iteration_progress is not None:
+                iteration_progress(
+                    "batch_controller", "TASK-RESULT-MAP",
+                    f"batch={prior_size}; next={controller.batch_size}; outcome={controller.last_outcome}",
+                )
 
         # Return in original job order; the caller's ids remain authoritative.
         return [results[str(item["id"])] for item in items]
@@ -1047,6 +1443,24 @@ def compact_snapshot(
     """Map-reduce compact a session snapshot within a reserved token budget."""
     config.validate()
     records = _message_text(snapshot)
+    model_key = _resolve_model_fingerprint(config, snapshot, generate)
+    token_counter_name = (
+        f"{getattr(token_count, '__module__', '')}.{getattr(token_count, '__qualname__', type(token_count).__name__)}"
+    )
+    map_controller = _AdaptiveBatchController(
+        config, "transcript_map", model_key, token_counter_name
+    )
+    continuity_controller = _AdaptiveBatchController(
+        config, "continuity_result_map", model_key, token_counter_name
+    )
+    _report_progress(
+        progress, phase="adaptive_batch_controller_initialized",
+        adaptive_batch_controllers={
+            "transcript_map": map_controller.snapshot(),
+            "continuity_result_map": continuity_controller.snapshot(),
+            "model_profile": model_key,
+        },
+    )
     map_prompt_overhead = token_count(
         _summary_prompt("", "message 0000 role=assistant part 1", "MAP")
     )
@@ -1190,11 +1604,28 @@ INPUT SEGMENTS:
             return
         if len(group) == 1:
             item = group[0]
-            summary, reused = _generate_or_reuse_summary(
-                generate, item["prompt"], item["output_budget"],
-                stage=f"MAP {item['label']}", token_count=token_count, config=config,
-                artifact_store=artifact_store, artifact_key=item["artifact_key"],
-            )
+            started = time.perf_counter()
+            try:
+                summary, reused = _generate_or_reuse_summary(
+                    generate, item["prompt"], item["output_budget"],
+                    stage=f"MAP {item['label']}", token_count=token_count, config=config,
+                    artifact_store=artifact_store, artifact_key=item["artifact_key"],
+                )
+            except Exception as exc:
+                map_controller.observe_failure(
+                    batch_items=1, prompt_tokens=token_count(item["prompt"]),
+                    output_budget=item["output_budget"],
+                    elapsed_seconds=time.perf_counter() - started,
+                    reason=f"singleton:{type(exc).__name__}",
+                )
+                raise
+            if not reused:
+                map_controller.observe_success(
+                    batch_items=1, prompt_tokens=token_count(item["prompt"]),
+                    output_tokens=token_count(json.dumps(summary, ensure_ascii=False)),
+                    output_budget=item["output_budget"],
+                    elapsed_seconds=time.perf_counter() - started,
+                )
             map_results[item["index"]] = (summary, reused)
             report_map_progress_ready()
             return
@@ -1204,17 +1635,30 @@ INPUT SEGMENTS:
         available = config.reserve_tokens - token_count(prompt) - config.prompt_safety_tokens
         output_budget = min(output_budget, available)
         if output_budget < max(config.min_output_tokens, config.min_output_tokens * min(2, len(group))):
+            map_controller.observe_failure(
+                batch_items=len(group), prompt_tokens=token_count(prompt),
+                output_budget=output_budget, reason="context_budget_split",
+            )
             middle = len(group) // 2
             process_map_group(group[:middle])
             process_map_group(group[middle:])
             return
+        started = time.perf_counter()
+        response_tokens = 0
         try:
             raw = _invoke_generator(generate, prompt, output_budget, 0)
             response, _completion_tokens, diagnostics = _result_text(raw, f"MAP BATCH ({len(group)} segments)")
+            response_tokens = token_count(response) if response else 0
             if not response:
                 raise CompactionError(f"MAP batch generation returned empty output: {diagnostics}")
             parsed = parse_map_batch(response, group)
-        except Exception:
+        except Exception as exc:
+            map_controller.observe_failure(
+                batch_items=len(group), prompt_tokens=token_count(prompt),
+                output_tokens=response_tokens, output_budget=output_budget,
+                elapsed_seconds=time.perf_counter() - started,
+                reason=f"batch_invalid:{type(exc).__name__}",
+            )
             if len(group) > 1:
                 middle = len(group) // 2
                 process_map_group(group[:middle])
@@ -1229,25 +1673,39 @@ INPUT SEGMENTS:
                 artifact_store.save_artifact(
                     item["artifact_key"], "map", item["batch_digest"], summary,
                 )
+        map_controller.observe_success(
+            batch_items=len(group), prompt_tokens=token_count(prompt),
+            output_tokens=response_tokens, output_budget=output_budget,
+            elapsed_seconds=time.perf_counter() - started,
+        )
+        _report_progress(
+            progress, phase="adaptive_batch_controller",
+            adaptive_batch_controller=map_controller.snapshot(),
+            iteration_phase="MAP",
+            iteration_label=f"MAP batch {len(group)} completed; next batch {map_controller.batch_size}",
+        )
         report_map_progress_ready()
 
-    groups: list[list[dict[str, Any]]] = []
-    current_group: list[dict[str, Any]] = []
-    for item in map_jobs:
-        candidate = current_group + [item]
-        fits_count = len(candidate) <= config.continuity_batch_max_items
-        prompt_tokens = token_count(map_batch_prompt(candidate))
-        output_budget = map_batch_output_budget(candidate)
-        fits_context = prompt_tokens + output_budget + config.prompt_safety_tokens <= config.reserve_tokens
-        if current_group and (not fits_count or not fits_context):
-            groups.append(current_group)
-            current_group = [item]
-        else:
-            current_group = candidate
-    if current_group:
-        groups.append(current_group)
-    for group in groups:
+    # Dynamic sequential packing: each next group uses the latest controller
+    # decision and the actual tokenizer/context reserve, never parallel calls.
+    map_cursor = 0
+    while map_cursor < len(map_jobs):
+        target_size = map_controller.batch_size if map_controller.enabled else config.continuity_batch_max_items
+        target_size = max(1, min(config.continuity_batch_max_items, target_size))
+        group: list[dict[str, Any]] = []
+        for item in map_jobs[map_cursor:map_cursor + target_size]:
+            candidate = group + [item]
+            prompt_tokens = token_count(map_batch_prompt(candidate))
+            output_budget = map_batch_output_budget(candidate)
+            fits_context = prompt_tokens + output_budget + config.prompt_safety_tokens <= config.reserve_tokens
+            if group and not fits_context:
+                break
+            group = candidate
+        if not group:
+            group = [map_jobs[map_cursor]]
+        group_size = len(group)
         process_map_group(group)
+        map_cursor += group_size
 
     # Batches are processed in order; all source segments must have reported
     # completion before reduction begins.
@@ -1257,61 +1715,104 @@ INPUT SEGMENTS:
 
     level = 0
     current = summaries
+    reduce_controller_states: dict[str, dict[str, Any]] = {}
     while len(current) > 1:
         level += 1
         if level > config.max_reduce_levels:
             raise CompactionError("Compaction exceeded the maximum reduce depth")
-        # Plan the entire reduction level before executing it so the UI can
-        # display an accurate current/total count for this level.
-        groups: list[list[dict[str, Any]]] = []
-        group: list[dict[str, Any]] = []
-        group_tokens = 0
-        for item in current:
-            item_text = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-            item_tokens = token_count(item_text)
-            if group and group_tokens + item_tokens > chunk_budget:
-                groups.append(group)
-                group, group_tokens = [], 0
-            group.append(item)
-            group_tokens += item_tokens
-        if group:
-            groups.append(group)
-        if not groups:
-            raise CompactionError("Reduce pass produced no groups")
-        if len(groups) >= len(current):
-            raise CompactionError("Reduce pass did not shrink the number of summaries")
-
-        iteration_state["total"] += len(groups)
+        reduce_controller = _AdaptiveBatchController(
+            config, f"reduce_level_{level:02d}", model_key, token_counter_name
+        )
+        # Process groups one at a time so observations from a completed group
+        # can change the next group's size in this same REDUCE level. The UI's
+        # total is an estimate and is adjusted as the controller learns.
+        initial_reduce_target = max(2, min(
+            config.continuity_batch_max_items, reduce_controller.batch_size
+        ))
+        estimated_total = max(1, math.ceil(len(current) / initial_reduce_target))
+        iteration_state["total"] += estimated_total
         _report_progress(
             progress, phase="reduce_start", reduce_level=level,
-            reduce_input_count=len(current), reduce_total=len(groups),
+            reduce_input_count=len(current), reduce_total=estimated_total,
             reduce_completed=0, map_total=len(source_chunks),
             map_completed=len(source_chunks),
             iteration_current=iteration_state["current"],
             iteration_total=iteration_state["total"], iteration_phase="REDUCE",
-            iteration_label=f"Planning REDUCE level {level}",
+            iteration_label=f"Starting REDUCE level {level} with adaptive batch {initial_reduce_target}",
         )
         next_level: list[dict[str, Any]] = []
-        for reduce_group_index, reduce_group in enumerate(groups):
-            reduced, reused = _reduce_group(
-                reduce_group, token_count, generate, config, level,
-                artifact_store=artifact_store,
-                artifact_key=f"reduce:{level:02d}:{reduce_group_index:05d}",
+        reduce_cursor = 0
+        reduce_group_index = 0
+        while reduce_cursor < len(current):
+            target_size = reduce_controller.batch_size if reduce_controller.enabled else config.continuity_batch_max_items
+            # REDUCE must combine at least two summaries to make progress.
+            target_size = max(2, min(config.continuity_batch_max_items, target_size))
+            reduce_group: list[dict[str, Any]] = []
+            group_tokens = 0
+            for item in current[reduce_cursor:reduce_cursor + target_size]:
+                item_text = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                item_tokens = token_count(item_text)
+                if reduce_group and group_tokens + item_tokens > chunk_budget:
+                    break
+                reduce_group.append(item)
+                group_tokens += item_tokens
+            if not reduce_group:
+                reduce_group = [current[reduce_cursor]]
+            reduce_text = json.dumps(reduce_group, ensure_ascii=False, separators=(",", ":"))
+            reduce_prompt = _summary_prompt(
+                reduce_text, f"{len(reduce_group)} intermediate summaries", f"REDUCE-{level}"
             )
+            reduce_output_budget = min(
+                config.max_output_tokens,
+                config.reserve_tokens - token_count(reduce_prompt) - config.prompt_safety_tokens,
+            )
+            reduce_started = time.perf_counter()
+            try:
+                reduced, reused = _reduce_group(
+                    reduce_group, token_count, generate, config, level,
+                    artifact_store=artifact_store,
+                    artifact_key=f"reduce:{level:02d}:{reduce_group_index:05d}",
+                )
+            except Exception as exc:
+                reduce_controller.observe_failure(
+                    batch_items=len(reduce_group), prompt_tokens=token_count(reduce_prompt),
+                    output_budget=reduce_output_budget,
+                    elapsed_seconds=time.perf_counter() - reduce_started,
+                    reason=f"reduce_generation:{type(exc).__name__}",
+                )
+                raise
+            if not reused:
+                reduce_controller.observe_success(
+                    batch_items=len(reduce_group), prompt_tokens=token_count(reduce_prompt),
+                    output_tokens=token_count(json.dumps(reduced, ensure_ascii=False)),
+                    output_budget=reduce_output_budget,
+                    elapsed_seconds=time.perf_counter() - reduce_started,
+                )
             next_level.append(reduced)
             artifact_counts["reduce_reused" if reused else "reduce_generated"] += 1
             iteration_state["current"] += 1
+            reduce_group_index += 1
+            reduce_cursor += len(reduce_group)
+            remaining_inputs = len(current) - reduce_cursor
+            next_target = max(2, min(config.continuity_batch_max_items, reduce_controller.batch_size))
+            new_estimated_total = reduce_group_index + math.ceil(remaining_inputs / next_target)
+            iteration_state["total"] += new_estimated_total - estimated_total
+            estimated_total = new_estimated_total
             _report_progress(
                 progress, phase="reduce", reduce_level=level,
-                reduce_input_count=len(current), reduce_total=len(groups),
-                reduce_completed=reduce_group_index + 1,
+                reduce_input_count=len(current), reduce_total=estimated_total,
+                reduce_completed=reduce_group_index,
                 map_total=len(source_chunks), map_completed=len(source_chunks),
                 iteration_current=iteration_state["current"],
                 iteration_total=iteration_state["total"], iteration_phase="REDUCE",
-                iteration_label=f"REDUCE level {level} group {reduce_group_index + 1}/{len(groups)}",
+                iteration_label=f"REDUCE level {level} group {reduce_group_index}/{estimated_total}",
+                adaptive_batch_controller=reduce_controller.snapshot(),
                 generated_artifacts=artifact_counts["map_generated"] + artifact_counts["reduce_generated"],
                 reused_artifacts=artifact_counts["map_reused"] + artifact_counts["reduce_reused"],
             )
+        if len(next_level) >= len(current):
+            raise CompactionError("Reduce pass did not shrink the number of summaries")
+        reduce_controller_states[f"level_{level}"] = reduce_controller.snapshot()
         current = next_level
 
     final_state = current[0]
@@ -1357,6 +1858,16 @@ INPUT SEGMENTS:
         "reserve_tokens": config.reserve_tokens,
         "prompt_safety_tokens": config.prompt_safety_tokens,
         "artifact_recovery": dict(artifact_counts),
+        "adaptive_batching": {
+            "enabled": config.adaptive_batching_enabled,
+            "policy": "sequential-aimd-token-aware",
+            "model_profile": model_key,
+            "controllers": {
+                "transcript_map": map_controller.snapshot(),
+                "continuity_result_map": continuity_controller.snapshot(),
+                "reduce_levels": reduce_controller_states,
+            },
+        },
     }
 
     raw_continuity_ledger = snapshot.get("continuity_ledger")
@@ -1419,6 +1930,14 @@ INPUT SEGMENTS:
                     iteration_total=iteration_state["total"],
                     iteration_phase="CONTINUITY", iteration_label=label,
                 )
+            elif action == "batch_controller":
+                _report_progress(
+                    progress, phase="adaptive_batch_controller",
+                    adaptive_batch_controller=continuity_controller.snapshot(),
+                    iteration_current=iteration_state["current"],
+                    iteration_total=iteration_state["total"],
+                    iteration_phase="CONTINUITY", iteration_label=label,
+                )
 
         compacted_ledger = None
         last_ledger_error: Exception | None = None
@@ -1431,6 +1950,7 @@ INPUT SEGMENTS:
                     artifact_store=artifact_store,
                     artifact_counts=artifact_counts,
                     iteration_progress=continuity_iteration,
+                    batch_controller=continuity_controller,
                 )
                 if compression_profile != "standard":
                     _report_progress(
@@ -1469,6 +1989,9 @@ INPUT SEGMENTS:
                 ) from last_ledger_error
             raise CompactionError("Continuity ledger compaction did not produce a result")
         final_state["continuity_ledger"] = compacted_ledger
+        final_state["compaction_metadata"]["adaptive_batching"]["controllers"]["continuity_result_map"] = (
+            continuity_controller.snapshot()
+        )
         ledger_tokens = token_count(
             json.dumps(compacted_ledger, ensure_ascii=False, separators=(",", ":"))
         )
