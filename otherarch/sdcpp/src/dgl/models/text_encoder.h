@@ -25,12 +25,14 @@ namespace sd::dgl::models {
     class TextEncoder final : public Model {
         ModelRuntime runtime_;
         TokenizerConfig tokenizer_;
+        std::string tokenizer_gguf_path_;
 
         bool refresh_weights() override { return runtime_.refresh_weights(); }
         bool attach_loras() override { return runtime_.attach_loras(); }
         bool build_variant(const Model& source, ModelLoader loader) override {
             const auto& base = static_cast<const TextEncoder&>(source);
-            tokenizer_       = base.tokenizer_;
+            tokenizer_            = base.tokenizer_;
+            tokenizer_gguf_path_  = base.tokenizer_gguf_path_;
             return runtime_.build_variant(base.runtime_, std::move(loader));
         }
 

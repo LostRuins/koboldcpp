@@ -32,9 +32,8 @@
 
 #include "stable-diffusion.h"
 #include "kcpp_media.h"
-#include "src/kcpp_sd_extensions.h"
+#include "kcpp_sd_extensions.h"
 #include "src/conditioning/prompt_input.h"
-#include "sdcpp_gguf_tokenizer.h"
 #include "src/core/ggml_extend_backend.h"
 #include "src/core/util.h"
 #include "src/core/option_types.h"
@@ -730,15 +729,9 @@ static std::string read_str_from_disk(std::string filepath)
 
 struct KcppTokenizerResources {
     std::string explicit_umt5_json;
-    std::string extracted_umt5_json;
-    std::string extracted_gemma_merges;
-    std::string extracted_gemma_vocab;
 
     void reset() {
         explicit_umt5_json.clear();
-        extracted_umt5_json.clear();
-        extracted_gemma_merges.clear();
-        extracted_gemma_vocab.clear();
     }
 };
 
@@ -766,17 +759,11 @@ std::string load_qwen2_merges()
 std::string load_gemma_merges()
 {
     static std::string cache;
-    if (!kcpp_tokenizer_resources.extracted_gemma_merges.empty()) {
-        return kcpp_tokenizer_resources.extracted_gemma_merges;
-    }
     return load_embd_file(cache, "embd_res/gemma_merges_utf8_c_str.embd");
 }
 std::string load_gemma_vocab_json()
 {
     static std::string cache;
-    if (!kcpp_tokenizer_resources.extracted_gemma_vocab.empty()) {
-        return kcpp_tokenizer_resources.extracted_gemma_vocab;
-    }
     return load_embd_file(cache, "embd_res/gemma_vocab_json.embd");
 }
 std::string load_mistral_merges()
@@ -799,9 +786,6 @@ std::string load_umt5_tokenizer_json()
     static std::string cache;
     if (!kcpp_tokenizer_resources.explicit_umt5_json.empty()) {
         return kcpp_tokenizer_resources.explicit_umt5_json;
-    }
-    if (!kcpp_tokenizer_resources.extracted_umt5_json.empty()) {
-        return kcpp_tokenizer_resources.extracted_umt5_json;
     }
     return load_embd_file(cache, "embd_res/umt5_tokenizer_json.embd");
 }
@@ -1944,47 +1928,6 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         }
     }
 
-    const auto resource_missing = [&](const char* name) {
-        return !file_exists(sd_executable_path + "embd_res/" + name);
-    };
-
-    // Reconstruct exactly what the existing tokenizer classes need from the
-    // selected text encoder's GGUF metadata, entirely in memory.
-    if (bits.is_wan && kcpp_tokenizer_resources.explicit_umt5_json.empty()) {
-        const std::string tokenizer_gguf = !lp.t5xxl_path.empty() ? lp.t5xxl_path : lp.model_path;
-        if (!tokenizer_gguf.empty() && is_gguf_file(tokenizer_gguf)) {
-            std::string tokenizer_error;
-            if (kcpp_sd::gguf_tokenizer_extractor::to_unigram_json(
-                    tokenizer_gguf,
-                    kcpp_tokenizer_resources.extracted_umt5_json,
-                    tokenizer_error)) {
-                printf("\nKCPP: using UMT5 tokenizer metadata from %s\n", tokenizer_gguf.c_str());
-            } else {
-                printf("\nKCPP: could not use UMT5 tokenizer metadata from %s: %s\n",
-                       tokenizer_gguf.c_str(),
-                       tokenizer_error.c_str());
-            }
-        }
-    }
-
-    if (bits.is_ltx && kcpp_main_tokenizer.empty()) {
-        const std::string tokenizer_gguf = !lp.llm_path.empty() ? lp.llm_path : lp.model_path;
-        if (!tokenizer_gguf.empty() && is_gguf_file(tokenizer_gguf)) {
-            std::string tokenizer_error;
-            if (kcpp_sd::gguf_tokenizer_extractor::to_vocab_and_merges(
-                    tokenizer_gguf,
-                    kcpp_tokenizer_resources.extracted_gemma_vocab,
-                    kcpp_tokenizer_resources.extracted_gemma_merges,
-                    tokenizer_error)) {
-                printf("\nKCPP: using Gemma tokenizer metadata from %s\n", tokenizer_gguf.c_str());
-            } else {
-                printf("\nKCPP: could not use Gemma tokenizer metadata from %s: %s\n",
-                       tokenizer_gguf.c_str(),
-                       tokenizer_error.c_str());
-            }
-        }
-    }
-
     if (!kcpp_main_tokenizer.empty()) {
         // assemble the tokenizer config
         if (!file_exists(kcpp_main_tokenizer)) {
@@ -1995,41 +1938,7 @@ static void kcpp_set_model_paths(SDLoadParams& lp, KcppLoadParams& klp)
         }
         kcpp_tokenizer_path += "main=";
         kcpp_tokenizer_path += kcpp_main_tokenizer;
-    } else if (kcpp_tokenizer_path.empty()) {
-        // Explicit tokenizer JSON wins. Models with built-in tokenizer assets
-        // keep using them; GGUF metadata is only the final in-memory fallback.
-        const bool baked_missing =
-            (bits.uses_baked_qwen && resource_missing("qwen2_merges_utf8_c_str.embd")) ||
-            (bits.uses_baked_mistral &&
-             (resource_missing("mistral2_merges_utf8_c_str.embd") || resource_missing("mistral2_vocab_json.embd")));
-
-        if (bits.needs_tokenizer || baked_missing) {
-            const std::string tokenizer_gguf = !lp.llm_path.empty() ? lp.llm_path : lp.model_path;
-            if (!tokenizer_gguf.empty() && is_gguf_file(tokenizer_gguf)) {
-                std::string tokenizer_error;
-                const auto profile = bits.is_moss ? kcpp_sd::tokenizer_profile::MOSS_IMAGE
-                                             : kcpp_sd::tokenizer_profile::DEFAULT;
-                if (kcpp_sd::gguf_tokenizer_extractor::to_hf_json(tokenizer_gguf,
-                                                                  kcpp_tokenizer_path,
-                                                                  tokenizer_error,
-                                                                  profile)) {
-                    printf("\nKCPP: using tokenizer metadata from %s\n", tokenizer_gguf.c_str());
-                    // keep the payload on the global in-memory file table, to prevent
-                    // sd.cpp debug paths from dumping it as if it were a file path
-                    if (!kcpp_tokenizer_path.empty()) {
-                        std::string standin = "kcpp-tokenizer:" + tokenizer_gguf;
-                        kcpp_sd::in_memory_file_set(standin, std::move(kcpp_tokenizer_path));
-                        kcpp_tokenizer_path = standin;
-                    }
-                } else {
-                    printf("\nKCPP: could not use tokenizer metadata from %s: %s\n",
-                           tokenizer_gguf.c_str(),
-                           tokenizer_error.c_str());
-                }
-            }
-        }
     }
-
     // patch hidream to fix broken images on vulkan
     // https://github.com/leejet/stable-diffusion.cpp/issues/1496
     if(tempver == VERSION_HIDREAM_O1 && lp.tensor_type_rules.empty())

@@ -8,7 +8,9 @@ Use a Hugging Face `tokenizer.json` to supply the tokenizer vocabulary, merges,
 added tokens, and processing stages. **PiD (including PiD 1.5) and Lens (including
 Lens Turbo) require an external JSON**; their Gemma 2 and GPT-OSS tokenizers are
 not embedded. Initialization fails if the main tokenizer is missing. Other
-models keep their embedded tokenizer when this option is omitted.
+models keep their embedded tokenizer when this option is omitted; a text
+encoder GGUF may also carry its own tokenizer metadata, see
+[Tokenizers embedded in GGUF](#tokenizers-embedded-in-gguf).
 
 ```shell
 sd-cli --diffusion-model model.gguf --llm text_encoder.gguf \
@@ -26,7 +28,8 @@ vocabulary is not loaded in this case.
 | PiD / PiD 1.5 | Gemma 2 matching the text encoder checkpoint | `--tokenizer tokenizer_gemma2.json` |
 | Lens / Lens Turbo | GPT-OSS matching the text encoder checkpoint | `--tokenizer tokenizer_gpt_oss.json` |
 
-The Gemma 3/4 tokenizer used by LTX-2 remains embedded.
+The Gemma 3/4 tokenizer used by LTX-2 remains built-in unless the text encoder
+GGUF carries Gemma vocabulary and merges, which take precedence.
 
 | Option | Encoder |
 | --- | --- |
@@ -46,7 +49,8 @@ quote the complete argument when paths contain spaces.
 SD3 overrides must name the `clip-l` or `clip-g` slot. SDXL uses one shared
 tokenizer for both CLIP encoders. Do not supply both `main` and `clip-l` for Flux.
 A slot targeting an absent or unsupported encoder fails initialization.
-T5/SentencePiece Unigram tokenizers are outside this implementation's scope.
+T5/SentencePiece Unigram tokenizers are supplied from the T5 GGUF's embedded
+metadata (see below); no external Unigram JSON is accepted.
 
 For example, SD3 can load the same CLIP JSON into both slots:
 
@@ -73,6 +77,22 @@ sd_opt_free(opt);
 
 Rebuild applications against the updated public header when using the updated
 library.
+
+## Tokenizers embedded in GGUF
+
+A text encoder GGUF may carry its tokenizer as `tokenizer.ggml.*` metadata
+(model, `pre`, tokens, token types, merges, scores and the special-token ids).
+When the main tokenizer slot is empty, that metadata supplies the tokenizer
+instead of failing: BPE (`gpt2`) vocabularies and merges, T5 SentencePiece
+Unigram, and Gemma vocabulary/merges are all supported. An explicit `--tokenizer`
+main slot always wins over the embedded metadata.
+
+MOSS-Image additionally requires the Qwen3.5 vocabulary: its profile appends
+seven image tokens into the vocab slots that follow the official Qwen3.5
+added-token range, and initialization fails when `tokenizer.ggml.pre` is not
+`qwen35` or the vocabulary is too small.
+
+The metadata is read once, when the text encoder is created.
 
 ## Supported components
 

@@ -5,7 +5,6 @@
 #include "core/file_access.h"
 #include "core/util.h"
 #include "hf_tokenizer.h"
-#include "kcpp_sd_extensions.h"
 
 TokenizerConfig::TokenizerConfig(const char* config) {
     if (!config || !*config) {
@@ -46,16 +45,17 @@ TokenizerConfig::TokenizerConfig(const char* config) {
 }
 
 bool TokenizerConfig::has(Slot slot) const {
-    return !paths_[slot].empty();
+    return !paths_[slot].empty() || !embedded_[slot].empty();
 }
 
 std::shared_ptr<Tokenizer> TokenizerConfig::create(Slot slot, int64_t embedding_rows, int padding_id, bool pad_left, bool clip) const {
     if (!has(slot)) {
         return nullptr;
     }
-    const bool in_memory = kcpp_sd::in_memory_file_get(paths_[slot]).has_value();
+    const bool embedded = !embedded_[slot].empty();
+    const std::string& source = embedded ? embedded_[slot] : paths_[slot];
     try {
-        auto tokenizer = std::make_shared<HFTokenizer>(paths_[slot]);
+        auto tokenizer = embedded ? HFTokenizer::from_json(source) : HFTokenizer::from_file(source);
         tokenizer->set_padding(padding_id, pad_left);
         tokenizer->validate_vocab_size(embedding_rows);
         if (clip && (tokenizer->BOS_TOKEN_ID < 0 || tokenizer->EOS_TOKEN_ID < 0)) {
@@ -63,17 +63,17 @@ std::shared_ptr<Tokenizer> TokenizerConfig::create(Slot slot, int64_t embedding_
         }
         used_[slot]         = true;
         const char* names[] = {"main", "clip-l", "clip-g"};
-        if (in_memory) {
-            LOG_INFO("using in-memory tokenizer (%s): %s", names[slot], paths_[slot].c_str());
+        if (embedded) {
+            LOG_INFO("using embedded tokenizer (%s)", names[slot]);
         } else {
-            LOG_INFO("using external tokenizer (%s): %s", names[slot], paths_[slot].c_str());
+            LOG_INFO("using external tokenizer (%s): %s", names[slot], source.c_str());
         }
         return tokenizer;
     } catch (const std::exception& error) {
-        if (in_memory) {
-            throw std::runtime_error("failed to load in-memory tokenizer '" + paths_[slot] + "': " + error.what());
+        if (embedded) {
+            throw std::runtime_error(std::string("failed to load embedded tokenizer: ") + error.what());
         }
-        throw std::runtime_error("failed to load tokenizer '" + paths_[slot] + "': " + error.what());
+        throw std::runtime_error("failed to load tokenizer '" + source + "': " + error.what());
     }
 }
 
@@ -83,5 +83,27 @@ void TokenizerConfig::validate_usage() const {
         if (!paths_[i].empty() && !used_[i]) {
             throw std::runtime_error(std::string("tokenizer slot '") + names[i] + "' does not target an active, supported text encoder; SD3 uses the clip-l and clip-g slots");
         }
+    }
+}
+
+void TokenizerConfig::add_gguf(const std::string& path, GGUFTokenizer::Profile profile) {
+    if (!paths_[MAIN].empty() || !embedded_[MAIN].empty()) {
+        return;
+    }
+    GGUFTokenizer::Data data;
+    std::string error;
+    if (!GGUFTokenizer::extract(path, data, error, profile)) {
+        LOG_WARN("failed to extract tokenizer from '%s': %s", path.c_str(), error.c_str());
+        return;
+    }
+    if (!data.hf_json.empty()) {
+        embedded_[MAIN] = std::move(data.hf_json);
+    }
+    if (!data.unigram_json.empty()) {
+        t5_json_ = std::move(data.unigram_json);
+    }
+    if (!data.vocab_json.empty()) {
+        gemma_vocab_json_ = std::move(data.vocab_json);
+        gemma_merges_     = std::move(data.merges);
     }
 }

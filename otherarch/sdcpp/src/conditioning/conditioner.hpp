@@ -533,7 +533,7 @@ struct SD3CLIPEmbedder : public Conditioner {
     SD3CLIPEmbedder(ggml_backend_t backend,
                     const String2TensorStorage& tensor_storage_map      = {},
                     std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
-                    const TokenizerConfig& tokenizers                   = {}) {
+                    const TokenizerConfig& tokenizers                   = {}) : t5_tokenizer(false, tokenizers.t5_json()) {
         bool use_clip_l = false;
         bool use_clip_g = false;
         bool use_t5     = false;
@@ -1274,8 +1274,9 @@ struct T5CLIPEmbedder : public Conditioner {
                    int mask_pad                                        = 0,
                    bool is_umt5                                        = false,
                    std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
-                   const char* model_args                              = nullptr)
-        : use_mask(use_mask), mask_pad(mask_pad), t5_tokenizer(is_umt5) {
+                   const char* model_args                              = nullptr,
+                   const TokenizerConfig& tokenizers                   = {})
+        : use_mask(use_mask), mask_pad(mask_pad), t5_tokenizer(is_umt5, tokenizers.t5_json()) {
         for (const auto& [key, value] : parse_key_value_args(model_args, "model arg")) {
             if (key == "chroma_use_t5_mask") {
                 bool parsed = false;
@@ -1511,7 +1512,8 @@ struct MiniT2IConditioner : public Conditioner {
 
     MiniT2IConditioner(ggml_backend_t backend,
                        const String2TensorStorage& tensor_storage_map      = {},
-                       std::shared_ptr<RunnerWeightManager> weight_manager = nullptr) {
+                       std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
+                       const TokenizerConfig& tokenizers                   = {}) : tokenizer(false, tokenizers.t5_json()) {
         bool use_t5 = false;
         for (const auto& pair : tensor_storage_map) {
             if (pair.first.find("text_encoders.t5xxl") != std::string::npos) {
@@ -2185,7 +2187,9 @@ struct LTXAVEmbedder : public Conditioner {
                                                      false,
                                                      weight_manager);
         tokenizer = tokenizers.create(TokenizerConfig::MAIN, llm->config.vocab_size, 0, true);
-        if (!tokenizer) {
+        if (tokenizers.has_gemma()) {
+            tokenizer = std::make_shared<GemmaTokenizer>(tokenizers.gemma_vocab_json(), tokenizers.gemma_merges());
+        } else if (!tokenizer) {
             tokenizer = std::make_shared<GemmaTokenizer>();
         }
         dual_projection = tensor_storage_map.find(projector_prefix + ".video_aggregate_embed.weight") != tensor_storage_map.end();
