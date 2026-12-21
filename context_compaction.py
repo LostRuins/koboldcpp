@@ -43,6 +43,11 @@ class CompactionConfig:
     # A positive value remains an optional operator-imposed upper bound.
     reduce_group_target_tokens: int = 0
     max_map_chunks: int = 2048
+    # Bound one transcript MAP response. Oversized individual source chunks
+    # are subdivided instead of consuming the entire maintenance reserve.
+    map_item_output_ceiling: int = 768
+    map_split_min_input_tokens: int = 384
+    map_split_max_depth: int = 8
     max_reduce_levels: int = 8
     # Total additional generation attempts after an empty or unparsable result.
     max_response_retries: int = 2
@@ -77,6 +82,12 @@ class CompactionConfig:
             raise CompactionError("Maintenance reserve is too small for safe compaction")
         if self.max_output_tokens < self.min_output_tokens or self.min_output_tokens < 64:
             raise CompactionError("Invalid compaction output-token limits")
+        if not 64 <= self.map_item_output_ceiling <= 8192:
+            raise CompactionError("MAP item output ceiling must be between 64 and 8192")
+        if not 64 <= self.map_split_min_input_tokens <= 8192:
+            raise CompactionError("MAP split minimum must be between 64 and 8192 tokens")
+        if not 1 <= self.map_split_max_depth <= 12:
+            raise CompactionError("MAP split depth must be between 1 and 12")
         if self.prompt_safety_tokens < 0 or (self.reduce_group_target_tokens != 0 and self.reduce_group_target_tokens < 256):
             raise CompactionError("Invalid compaction prompt limits")
         if not 0 <= self.max_response_retries <= 3:
@@ -116,7 +127,7 @@ def _default_adaptive_metrics_db() -> str:
 
 
 def _stop_reason_label(value: Any) -> str:
-    labels = {1: "eos", 2: "stop_sequence", -1: "aborted", -2: "native_generation_error"}
+    labels = {1: "eos", 2: "stop_sequence", 106: "turn_end", -1: "aborted", -2: "native_generation_error"}
     try:
         return labels.get(int(value), str(value)[:48])
     except (TypeError, ValueError):
@@ -131,6 +142,8 @@ def _record_generation_event(
     stop_reason: Any = None, json_valid: bool | None = None,
     outcome: str = "unknown", retry_index: int = 0,
     split_depth: int | None = None, response_chars: int = 0,
+    response_trimmed_chars: int = 0, trailing_whitespace_chars: int = 0,
+    grammar_schema: str | None = None,
 ) -> None:
     """Record generation diagnostics only; never persist prompt or response text."""
     if not config.telemetry_enabled:
@@ -142,6 +155,7 @@ def _record_generation_event(
         "run_id":config.telemetry_run_id or "untracked",
         "model_key":config.telemetry_model_key or "unidentified-model",
         "stage":str(stage).replace("\n"," ")[:120],
+        "grammar_schema":str(grammar_schema or "unknown")[:32],
         "batch_items":max(1,int(batch_items)),
         "prompt_tokens_estimated":max(0,int(prompt_tokens)),
         "prompt_tokens_native":int(native_prompt_tokens) if native_prompt_tokens is not None else None,
@@ -161,6 +175,8 @@ def _record_generation_event(
         "retry_index":max(0,int(retry_index)),
         "split_depth":max(0,int(config.telemetry_split_depth if split_depth is None else split_depth)),
         "response_chars":max(0,int(response_chars)),
+        "response_trimmed_chars":max(0,int(response_trimmed_chars)),
+        "trailing_whitespace_chars":max(0,int(trailing_whitespace_chars)),
         "created_at":time.time(),
     }
     try:
@@ -202,15 +218,18 @@ def _record_generation_event(
     except Exception as exc:
         logging.getLogger("koboldcpp.compaction").debug("Compaction telemetry persistence failed: %s",exc)
     log_template = (
-        "[CompactionTelemetry] run=%s stage=%s items=%d prompt=%d/native:%s mismatch=%s output=%d/%d/native:%s cap=%s json=%s stop=%s elapsed=%.1fs tps=%.2f retry=%d split=%d outcome=%s"
+        "[CompactionTelemetry] run=%s stage=%s schema=%s items=%d prompt=%d/native:%s mismatch=%s "
+        "output=%d/%d/native:%s cap=%s json=%s chars=%d/trimmed:%d tail_ws=%d "
+        "stop=%s elapsed=%.1fs tps=%.2f retry=%d split=%d outcome=%s"
     )
     log_args = (
-        event["run_id"],event["stage"],event["batch_items"],event["prompt_tokens_estimated"],
+        event["run_id"],event["stage"],event["grammar_schema"],event["batch_items"],event["prompt_tokens_estimated"],
         event["prompt_tokens_native"] if event["prompt_tokens_native"] is not None else "n/a",
         "YES" if event["prompt_count_mismatch"] else "no",
         event["output_tokens_estimated"],event["output_budget"],
         event["output_tokens_native"] if event["output_tokens_native"] is not None else "n/a",
         "YES" if cap else "no","yes" if json_valid is True else ("no" if json_valid is False else "n/a"),
+        event["response_chars"],event["response_trimmed_chars"],event["trailing_whitespace_chars"],
         event["stop_reason"],elapsed,event["tokens_per_second"],event["retry_index"],event["split_depth"],event["outcome"])
     print(log_template % log_args, flush=True)
     if config.telemetry_progress is not None:
@@ -704,7 +723,7 @@ def _normalize_summary_object(obj: Any) -> dict[str, Any]:
     return obj
 
 
-def _parse_summary(text: str) -> dict[str, Any]:
+def _parse_summary(text: str, *, strict: bool = False) -> dict[str, Any]:
     """Parse a summary JSON object, tolerating BOMs, fences, and brief preambles.
 
     We only accept an object that passes the compaction schema. This does not
@@ -714,6 +733,18 @@ def _parse_summary(text: str) -> dict[str, Any]:
         raise CompactionError("Compaction output was empty")
 
     candidate = text.lstrip("\ufeff\u200b\u2060 \t\r\n")
+    if strict:
+        if not candidate.startswith("{"):
+            raise CompactionError("Constrained compaction output did not start with a JSON object")
+        try:
+            obj, end = json.JSONDecoder().raw_decode(candidate)
+        except json.JSONDecodeError as exc:
+            raise CompactionError(
+                f"Constrained compaction JSON is incomplete: {exc.msg} at line {exc.lineno}, column {exc.colno}"
+            ) from exc
+        if candidate[end:].strip(" \t\r\n"):
+            raise CompactionError("Constrained compaction output contains trailing non-JSON content")
+        return _normalize_compact_batch_row(obj) if isinstance(obj, dict) and "s" in obj and "summary" not in obj else _normalize_summary_object(obj)
     # A common model response is a fenced JSON block. The decoder below can
     # locate the object inside the fence, so do not depend on fence spelling.
     decoder = json.JSONDecoder()
@@ -765,24 +796,42 @@ def _parse_summary(text: str) -> dict[str, Any]:
     )
 
 
+def _compaction_schema_for_stage(stage: str, prompt: str) -> str:
+    """Select exactly the output schema expected by this compaction call."""
+    stage_upper = str(stage or "").upper()
+    if "BATCH" in stage_upper:
+        return "batch"
+    if stage_upper.startswith("MAP ") or stage_upper.startswith("REDUCE"):
+        return "compact_map"
+    if stage_upper.startswith("CONTINUITY"):
+        if "return only this compact json object" in str(prompt or "").lower():
+            return "compact_continuity"
+        return "full_continuity"
+    return "full_continuity"
+
 def _invoke_generator(
     generate: Generator,
     prompt: str,
     max_output_tokens: int,
     attempt: int,
+    schema: str | None = None,
 ) -> str | dict[str, Any]:
-    """Pass the attempt index to adapters that support it, preserving 2-arg callbacks."""
+    """Pass attempt/schema to adapters that support them, preserving legacy callbacks."""
     try:
-        parameters = inspect.signature(generate).parameters.values()
-        supports_attempt = any(
-            parameter.name == "attempt" or parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters
+        parameters = inspect.signature(generate).parameters
+        accepts_kwargs = any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
         )
     except (TypeError, ValueError):
-        supports_attempt = False
-    if supports_attempt:
-        return generate(prompt, max_output_tokens, attempt=attempt)
-    return generate(prompt, max_output_tokens)
+        parameters = {}
+        accepts_kwargs = False
+    kwargs: dict[str, Any] = {}
+    if "attempt" in parameters or accepts_kwargs:
+        kwargs["attempt"] = attempt
+    if schema is not None and "schema" in parameters:
+        kwargs["schema"] = schema
+    return generate(prompt, max_output_tokens, **kwargs)
 
 
 def _result_text(
@@ -797,6 +846,7 @@ def _result_text(
             for key in (
                 "status", "stopreason", "prompt_tokens", "completion_tokens",
                 "attempt", "max_output_tokens", "temperature", "top_k", "top_p",
+                "grammar_enforced", "grammar_schema",
             )
             if key in result
         }
@@ -816,8 +866,28 @@ def _result_text(
                 completion_tokens = None
     else:
         text = result
-    return (text.strip() if isinstance(text, str) else "", completion_tokens, diagnostics)
+    # Preserve the exact native text. Stripping here can erase a long run of
+    # whitespace emitted inside an unterminated JSON string, hiding the real
+    # response size and obscuring output-cap diagnostics. Parsers handle BOMs
+    # and surrounding whitespace themselves.
+    return (text if isinstance(text, str) else "", completion_tokens, diagnostics)
 
+
+def _generation_hit_output_cap(completion_tokens: int | None, output_budget: int, stop_reason: Any) -> bool:
+    """True when native generation exhausted max_length instead of terminating normally."""
+    if completion_tokens is None or output_budget <= 0:
+        return False
+    try:
+        stop_code = int(stop_reason) if stop_reason is not None else None
+    except (TypeError, ValueError):
+        stop_code = None
+    # Gemma-family turn-end (106) is an EOG token in the user's tokenizer;
+    # 1 is EOS and 2 is a configured stop sequence.
+    terminal_stop_codes = {1, 2, 106}
+    return (
+        int(completion_tokens) >= max(1, int(output_budget * 0.98))
+        and stop_code not in terminal_stop_codes
+    )
 
 def _generate_summary(
     generate: Generator,
@@ -869,13 +939,15 @@ def _generate_summary(
         generation_started=time.perf_counter()
         native_diagnostics: dict[str,Any]={}; response=""; reported_completion_tokens=None
         try:
-            result=_invoke_generator(generate,attempt_prompt,attempt_output_tokens,attempt)
+            result=_invoke_generator(generate,attempt_prompt,attempt_output_tokens,attempt,
+                schema=_compaction_schema_for_stage(stage, attempt_prompt))
             response,reported_completion_tokens,native_diagnostics=_result_text(result,stage)
         except Exception as exc:
             _record_generation_event(config,stage=stage,batch_items=1,prompt_tokens=prompt_tokens,
                 native_prompt_tokens=None,output_tokens=0,native_output_tokens=None,output_budget=attempt_output_tokens,
                 elapsed_seconds=time.perf_counter()-generation_started,json_valid=False,
-                outcome=f"generation_error:{type(exc).__name__}",retry_index=attempt)
+                outcome=f"generation_error:{type(exc).__name__}",retry_index=attempt,
+                grammar_schema=_compaction_schema_for_stage(stage, attempt_prompt))
             raise
         try: native_prompt_tokens=int(native_diagnostics.get("prompt_tokens")) if native_diagnostics.get("prompt_tokens") is not None else None
         except (TypeError,ValueError): native_prompt_tokens=None
@@ -888,7 +960,8 @@ def _generate_summary(
                 native_prompt_tokens=native_prompt_tokens,output_tokens=int(empty_tokens or 0),
                 native_output_tokens=reported_completion_tokens,output_budget=attempt_output_tokens,
                 elapsed_seconds=time.perf_counter()-generation_started,stop_reason=native_diagnostics.get("stopreason"),
-                json_valid=False,outcome="empty_response",retry_index=attempt)
+                json_valid=False,outcome="empty_response",retry_index=attempt,
+                grammar_schema=native_diagnostics.get("grammar_schema"))
             stopreason = native_diagnostics.get("stopreason")
             stop_labels = {1: "EOS", 2: "stop_sequence", -1: "aborted", -2: "native_generation_error"}
             stop_label = stop_labels.get(stopreason, "unknown")
@@ -923,42 +996,69 @@ def _generate_summary(
                     f"{diagnostic_text})"
                 )
         else:
+            raw_chars = len(response)
+            trimmed_chars = len(response.strip())
+            trailing_ws_chars = len(response) - len(response.rstrip())
             try:
-                parsed_summary=_parse_summary(response)
+                parsed_summary=_parse_summary(response, strict=bool(native_diagnostics.get("grammar_enforced")))
                 observed_estimated=token_count(response)
+                observed_tokens = reported_completion_tokens if reported_completion_tokens is not None else observed_estimated
+                stop_reason = native_diagnostics.get("stopreason")
+                # A syntactically valid object is not accepted as complete when
+                # generation actually stopped at max_length. Reaching the cap
+                # can leave a valid-looking prefix or an incomplete semantic
+                # record. EOS/stop-sequence termination is distinct from cap.
+                hit_output_cap = _generation_hit_output_cap(
+                    observed_tokens, attempt_output_tokens, stop_reason
+                )
+                if hit_output_cap:
+                    _record_generation_event(config,stage=stage,batch_items=1,prompt_tokens=prompt_tokens,
+                        native_prompt_tokens=native_prompt_tokens,output_tokens=int(observed_estimated),
+                        native_output_tokens=reported_completion_tokens,output_budget=attempt_output_tokens,
+                        elapsed_seconds=time.perf_counter()-generation_started,stop_reason=stop_reason,
+                        json_valid=True,outcome="valid_json_at_output_cap",retry_index=attempt,
+                        response_chars=raw_chars,response_trimmed_chars=trimmed_chars,
+                        trailing_whitespace_chars=trailing_ws_chars,
+                        grammar_schema=native_diagnostics.get("grammar_schema"))
+                    last_failure = (
+                        f"truncated at output cap despite parseable JSON "
+                        f"({observed_tokens}/{attempt_output_tokens} tokens; stopreason={stop_reason!r})"
+                    )
+                    break
                 _record_generation_event(config,stage=stage,batch_items=1,prompt_tokens=prompt_tokens,
                     native_prompt_tokens=native_prompt_tokens,output_tokens=int(observed_estimated),
                     native_output_tokens=reported_completion_tokens,output_budget=attempt_output_tokens,
-                    elapsed_seconds=time.perf_counter()-generation_started,stop_reason=native_diagnostics.get("stopreason"),
-                    json_valid=True,outcome="success",retry_index=attempt,response_chars=len(response))
+                    elapsed_seconds=time.perf_counter()-generation_started,stop_reason=stop_reason,
+                    json_valid=True,outcome="success",retry_index=attempt,response_chars=raw_chars,
+                    response_trimmed_chars=trimmed_chars,trailing_whitespace_chars=trailing_ws_chars,
+                    grammar_schema=native_diagnostics.get("grammar_schema"))
                 return parsed_summary
             except CompactionError as exc:
                 observed_estimated = token_count(response)
                 observed_tokens = reported_completion_tokens if reported_completion_tokens is not None else observed_estimated
                 hit_output_cap = observed_tokens >= max(1,int(attempt_output_tokens*0.98))
+                outcome = "output_cap_truncated" if hit_output_cap else "invalid_json"
+                if hit_output_cap and raw_chars > 0 and trimmed_chars < max(128, raw_chars // 20):
+                    outcome = "output_cap_whitespace_heavy"
                 _record_generation_event(config,stage=stage,batch_items=1,prompt_tokens=prompt_tokens,
                     native_prompt_tokens=native_prompt_tokens,output_tokens=int(observed_estimated),
                     native_output_tokens=reported_completion_tokens,output_budget=attempt_output_tokens,
                     elapsed_seconds=time.perf_counter()-generation_started,stop_reason=native_diagnostics.get("stopreason"),
-                    json_valid=False,outcome="output_cap_truncated" if hit_output_cap else "invalid_json",
-                    retry_index=attempt,response_chars=len(response))
+                    json_valid=False,outcome=outcome,
+                    retry_index=attempt,response_chars=raw_chars,response_trimmed_chars=trimmed_chars,
+                    trailing_whitespace_chars=trailing_ws_chars,
+                    grammar_schema=native_diagnostics.get("grammar_schema"))
                 if hit_output_cap:
                     last_failure = (
                         f"not valid JSON/schema; truncated at output cap "
                         f"({observed_tokens}/{attempt_output_tokens} tokens): {exc}"
                     )
-                    # If the previous attempt already consumed the full
-                    # prompt-bound allowance, another retry cannot create more
-                    # room: the prompt is unchanged except for format guidance.
-                    # Return control to the caller so it can split the source.
-                    if (previous_attempt_output_tokens is not None and
-                            attempt_output_tokens <= previous_attempt_output_tokens):
-                        last_failure += "; prompt-bound output ceiling did not increase; split source"
-                        break
-                    # Grow only after evidence that the prior response exhausted
-                    # its generation allowance. Avoid increasing limits for an
-                    # ordinary malformed response that stopped naturally.
-                    next_output_budget = max(attempt_output_tokens + 256, attempt_output_tokens * 2)
+                    # An output-cap failure is a source-sizing signal, not a
+                    # reason to spend another multi-minute generation call on
+                    # the same input. Return to the caller immediately so it
+                    # can subdivide this source. Continuity MAP and transcript
+                    # MAP both have loss-preserving subdivision paths.
+                    break
                 else:
                     last_failure = f"not valid JSON/schema: {exc}"
                     next_output_budget = attempt_output_tokens
@@ -1392,8 +1492,10 @@ and unresolved work. Never invent evidence or completion or move information bet
 INPUT ITEMS:
 """+json.dumps(payload,ensure_ascii=False,separators=(",",":"))+"\n\nReturn only the required JSON object."
 
-        def parse_batch_response(response: str, group: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        def parse_batch_response(response: str, group: list[dict[str, Any]], *, strict: bool = False) -> dict[str, dict[str, Any]]:
             candidate = response.lstrip("\ufeff\u200b\u2060 \t\r\n")
+            if strict and not candidate.startswith("{"):
+                raise CompactionError("Batched continuity output did not start with a JSON object")
             decoder = json.JSONDecoder()
             parsed: Any = None
             error: Exception | None = None
@@ -1401,6 +1503,8 @@ INPUT ITEMS:
             for position in positions:
                 try:
                     parsed, _end = decoder.raw_decode(candidate, position)
+                    if strict and candidate[_end:].strip(" \t\r\n"):
+                        raise CompactionError("Batched continuity output contains trailing non-JSON content")
                     break
                 except json.JSONDecodeError as exc:
                     error = exc
@@ -1524,19 +1628,24 @@ INPUT ITEMS:
             started=time.perf_counter(); response_tokens=0; completion_tokens=None; native_prompt_tokens=None
             diagnostics:dict[str,Any]={}; response=""
             try:
-                raw=_invoke_generator(generate,prompt,output_budget,0)
+                raw=_invoke_generator(generate,prompt,output_budget,0,schema="batch")
                 response,completion_tokens,diagnostics=_result_text(raw,f"CONTINUITY BATCH ({len(group)} results)")
                 response_tokens=completion_tokens if completion_tokens is not None else (token_count(response) if response else 0)
                 try: native_prompt_tokens=int(diagnostics.get("prompt_tokens")) if diagnostics.get("prompt_tokens") is not None else None
                 except (TypeError,ValueError): native_prompt_tokens=None
                 if not response: raise CompactionError(f"Batched continuity generation returned empty output: {diagnostics}")
-                parsed=parse_batch_response(response,group)
+                parsed=parse_batch_response(response,group,strict=bool(diagnostics.get("grammar_enforced")))
+                if _generation_hit_output_cap(completion_tokens, output_budget, diagnostics.get("stopreason")):
+                    raise CompactionError(
+                        f"Batched continuity response reached output cap ({completion_tokens}/{output_budget})"
+                    )
             except Exception as exc:
                 _record_generation_event(config,stage="CONTINUITY_TASK_RESULT_MAP_BATCH",batch_items=len(group),
                     prompt_tokens=prompt_tokens,native_prompt_tokens=native_prompt_tokens,output_tokens=response_tokens,
                     native_output_tokens=completion_tokens,output_budget=output_budget,
                     elapsed_seconds=time.perf_counter()-started,stop_reason=diagnostics.get("stopreason"),json_valid=False,
-                    outcome=f"batch_invalid:{type(exc).__name__}",split_depth=split_depth,response_chars=len(response))
+                    outcome=f"batch_invalid:{type(exc).__name__}",split_depth=split_depth,response_chars=len(response),
+                    grammar_schema=diagnostics.get("grammar_schema"))
                 controller.observe_failure(
                     batch_items=len(group), prompt_tokens=prompt_tokens,
                     output_tokens=response_tokens, output_budget=output_budget,
@@ -1691,10 +1800,13 @@ def compact_snapshot(
     map_prompt_overhead = token_count(
         _summary_prompt("", "message 0000 role=assistant part 1", "MAP")
     )
+    map_item_output_ceiling = min(
+        config.max_output_tokens, max(config.min_output_tokens, config.map_item_output_ceiling)
+    )
     chunk_budget = _dynamic_prompt_input_target(
         config.reserve_tokens,
         map_prompt_overhead,
-        config.max_output_tokens,
+        map_item_output_ceiling,
         config.prompt_safety_tokens,
         utilization=0.80,
     )
@@ -1711,7 +1823,7 @@ def compact_snapshot(
 
     summaries: list[dict[str, Any]] = []
     artifact_counts = {
-        "map_generated": 0, "map_reused": 0,
+        "map_generated": 0, "map_reused": 0, "map_adaptive_splits": 0,
         "reduce_generated": 0, "reduce_reused": 0,
         "continuity_generated": 0, "continuity_reused": 0,
         "continuity_adaptive_splits": 0,
@@ -1739,6 +1851,7 @@ def compact_snapshot(
                 progress, phase="map", map_total=len(source_chunks), map_completed=map_reported + 1,
                 map_current=label, map_generated=artifact_counts["map_generated"],
                 map_reused=artifact_counts["map_reused"],
+                map_adaptive_splits=artifact_counts["map_adaptive_splits"],
                 reduce_generated=artifact_counts["reduce_generated"],
                 reduce_reused=artifact_counts["reduce_reused"],
                 generated_artifacts=artifact_counts["map_generated"] + artifact_counts["reduce_generated"],
@@ -1752,7 +1865,7 @@ def compact_snapshot(
     for chunk_index, (label, text) in enumerate(source_chunks):
         prompt = _summary_prompt(text, label, "MAP")
         prompt_tokens = token_count(prompt)
-        output_budget = min(config.max_output_tokens, config.reserve_tokens - prompt_tokens - config.prompt_safety_tokens)
+        output_budget = min(map_item_output_ceiling, config.reserve_tokens - prompt_tokens - config.prompt_safety_tokens)
         if output_budget < config.min_output_tokens:
             raise CompactionError(
                 f"Compaction prompt for {label} exceeds reserve; retry with a smaller map chunk budget"
@@ -1790,12 +1903,18 @@ Do not invent facts. Keep every segment independent. Use concise, self-contained
 INPUT SEGMENTS:
 """+json.dumps(payload,ensure_ascii=False,separators=(",",":"))+"\n\nReturn only the required JSON object."
 
-    def parse_map_batch(response: str, group: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def parse_map_batch(response: str, group: list[dict[str, Any]], *, strict: bool = False) -> dict[str, dict[str, Any]]:
         candidate=response.lstrip("\ufeff\u200b\u2060 \t\r\n")
+        if strict and not candidate.startswith("{"):
+            raise CompactionError("MAP batch output did not start with a JSON object")
         decoder=json.JSONDecoder(); parsed=None
         positions=[0] if candidate.startswith("{") else [m.start() for m in re.finditer(r"\{",candidate)]
         for position in positions:
-            try: parsed,_end=decoder.raw_decode(candidate,position); break
+            try:
+                parsed,_end=decoder.raw_decode(candidate,position)
+                if strict and candidate[_end:].strip(" \t\r\n"):
+                    raise CompactionError("MAP batch output contains trailing non-JSON content")
+                break
             except json.JSONDecodeError: continue
         if not isinstance(parsed,dict) or not isinstance(parsed.get("items"),list):
             raise CompactionError("MAP batch output is not a valid JSON object with an items array")
@@ -1825,6 +1944,145 @@ INPUT SEGMENTS:
             + 48 * len(group) + 64,
         )
 
+    def merge_map_subsummaries(parts: list[dict[str, Any]]) -> dict[str, Any]:
+        """Merge ordered subpart summaries without another generation call."""
+        merged: dict[str, Any] = {
+            "summary": "\n".join(
+                f"Part {index}: {part.get('summary', '').strip()}"
+                for index, part in enumerate(parts, 1)
+                if isinstance(part.get("summary"), str) and part.get("summary", "").strip()
+            )
+        }
+        for key in (
+            "facts", "decisions", "constraints", "open_questions", "pending_tasks",
+            "completed_tasks", "identifiers", "evidence_refs", "tool_results", "warnings",
+        ):
+            values: list[Any] = []
+            seen: set[str] = set()
+            for part in parts:
+                raw_values = part.get(key, [])
+                if not isinstance(raw_values, list):
+                    continue
+                for value in raw_values:
+                    try:
+                        signature = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    except (TypeError, ValueError):
+                        signature = repr(value)
+                    if signature not in seen:
+                        seen.add(signature)
+                        values.append(value)
+            if values:
+                merged[key] = values
+        for key in ("pending_user_request", "resume_instruction", "active_tool_cycle"):
+            values = []
+            for part in parts:
+                value = part.get(key, "")
+                if isinstance(value, str) and value.strip() and value.strip() not in values:
+                    values.append(value.strip())
+            if values:
+                merged[key] = "\n".join(values)
+        return _normalize_summary_object(merged)
+
+    def process_single_map_item(
+        item: dict[str, Any], split_depth: int = 0
+    ) -> tuple[dict[str, Any], bool, int, float, bool]:
+        """Generate one MAP item; recursively subdivide only output-cap failures.
+
+        Returns (summary, all_reused, generated_tokens, elapsed_seconds, split_used).
+        The original map job remains one logical progress item regardless of its
+        internal subdivisions.
+        """
+        started = time.perf_counter()
+        try:
+            summary, reused = _generate_or_reuse_summary(
+                generate, item["prompt"], item["output_budget"],
+                stage=f"MAP {item['label']}", token_count=token_count, config=config,
+                artifact_store=artifact_store, artifact_key=item["artifact_key"],
+            )
+            output_tokens = 0 if reused else _last_generation_output_tokens(
+                config, "MAP ", token_count(json.dumps(summary, ensure_ascii=False))
+            )
+            return summary, reused, output_tokens, time.perf_counter() - started, False
+        except CompactionError as exc:
+            message = str(exc)
+            is_output_cap = (
+                "truncated at output cap" in message
+                or "prompt-bound output ceiling" in message
+                or "output_cap_whitespace_heavy" in message
+            )
+            if not is_output_cap:
+                raise
+
+            source_tokens = token_count(item["text"])
+            if split_depth >= config.map_split_max_depth:
+                if source_tokens <= config.map_split_min_input_tokens:
+                    fallback = _normalize_summary_object({
+                        "summary": "[Verbatim MAP fallback after output-cap exhaustion]\n" + item["text"],
+                        "warnings": ["This source fragment was retained verbatim because constrained JSON generation repeatedly exhausted its output allowance."],
+                    })
+                    digest = _artifact_input_digest(f"MAP {item['label']}", item["prompt"], item["output_budget"])
+                    if artifact_store is not None:
+                        artifact_store.save_artifact(item["artifact_key"], "map", digest, fallback)
+                    return fallback, False, 0, time.perf_counter() - started, True
+                raise
+
+            if source_tokens <= config.map_split_min_input_tokens:
+                fallback = _normalize_summary_object({
+                    "summary": "[Verbatim MAP fallback after output-cap exhaustion]\n" + item["text"],
+                    "warnings": ["This source fragment was retained verbatim because constrained JSON generation exhausted its output allowance."],
+                })
+                digest = _artifact_input_digest(f"MAP {item['label']}", item["prompt"], item["output_budget"])
+                if artifact_store is not None:
+                    artifact_store.save_artifact(item["artifact_key"], "map", digest, fallback)
+                return fallback, False, 0, time.perf_counter() - started, True
+
+            child_target = max(config.map_split_min_input_tokens // 2, source_tokens // 2)
+            parts = _split_text_by_tokens(item["text"], child_target, token_count)
+            if len(parts) < 2:
+                raise
+            _report_progress(
+                progress, phase="map_source_subdivision", original_item=item["label"],
+                source_tokens=source_tokens, split_depth=split_depth + 1,
+                subpart_count=len(parts), reason="output_cap_truncated",
+                iteration_label=f"Subdividing {item['label']} into {len(parts)} recoverable pieces",
+            )
+            artifact_counts["map_adaptive_splits"] = int(artifact_counts.get("map_adaptive_splits", 0)) + 1
+            child_summaries: list[dict[str, Any]] = []
+            total_output_tokens = 0
+            total_elapsed = 0.0
+            all_reused = True
+            for part_index, part in enumerate(parts, 1):
+                child_label = f"{item['label']} subpart {part_index}/{len(parts)} depth {split_depth + 1}"
+                child_prompt = _summary_prompt(part, child_label, "MAP")
+                child_prompt_tokens = token_count(child_prompt)
+                child_available = config.reserve_tokens - child_prompt_tokens - config.prompt_safety_tokens
+                child_budget = min(map_item_output_ceiling, child_available)
+                if child_budget < config.min_output_tokens:
+                    raise CompactionError(
+                        f"MAP subpart {child_label} has insufficient output reserve ({child_available} tokens)"
+                    )
+                part_digest = hashlib.sha256(part.encode("utf-8")).hexdigest()
+                child_key = f"{item['artifact_key']}:split:{split_depth + 1}:{part_index}:{part_digest[:16]}"
+                child = {
+                    "id": f"{item['id']}_s{split_depth + 1}_{part_index}",
+                    "index": item["index"], "label": child_label, "text": part,
+                    "prompt": child_prompt, "output_budget": child_budget,
+                    "artifact_key": child_key, "batch_digest": part_digest,
+                }
+                summary, reused, child_tokens, child_elapsed, child_split = process_single_map_item(
+                    child, split_depth + 1
+                )
+                child_summaries.append(summary)
+                total_output_tokens += child_tokens
+                total_elapsed += child_elapsed
+                all_reused = all_reused and reused
+
+            merged = merge_map_subsummaries(child_summaries)
+            parent_digest = _artifact_input_digest(f"MAP {item['label']}", item["prompt"], item["output_budget"])
+            if artifact_store is not None:
+                artifact_store.save_artifact(item["artifact_key"], "map", parent_digest, merged)
+            return merged, all_reused, total_output_tokens, total_elapsed, True
+
     def process_map_group(group: list[dict[str, Any]], split_depth: int = 0) -> None:
         if not group:
             return
@@ -1832,11 +2090,7 @@ INPUT SEGMENTS:
             item = group[0]
             started = time.perf_counter()
             try:
-                summary, reused = _generate_or_reuse_summary(
-                    generate, item["prompt"], item["output_budget"],
-                    stage=f"MAP {item['label']}", token_count=token_count, config=config,
-                    artifact_store=artifact_store, artifact_key=item["artifact_key"],
-                )
+                summary, reused, generated_tokens, elapsed, split_used = process_single_map_item(item)
             except Exception as exc:
                 map_controller.observe_failure(
                     batch_items=1, prompt_tokens=token_count(item["prompt"]),
@@ -1845,14 +2099,17 @@ INPUT SEGMENTS:
                     reason=f"singleton:{type(exc).__name__}",
                 )
                 raise
-            if not reused:
+            if split_used:
+                map_controller.observe_failure(
+                    batch_items=1, prompt_tokens=token_count(item["prompt"]),
+                    output_tokens=generated_tokens, output_budget=item["output_budget"],
+                    elapsed_seconds=elapsed, reason="singleton_output_cap_subdivided",
+                )
+            elif not reused:
                 map_controller.observe_success(
                     batch_items=1, prompt_tokens=token_count(item["prompt"]),
-                    output_tokens=_last_generation_output_tokens(
-                        config, "MAP ", token_count(json.dumps(summary, ensure_ascii=False))
-                    ),
-                    output_budget=item["output_budget"],
-                    elapsed_seconds=time.perf_counter() - started,
+                    output_tokens=generated_tokens,
+                    output_budget=item["output_budget"], elapsed_seconds=elapsed,
                 )
             map_results[item["index"]] = (summary, reused)
             report_map_progress_ready()
@@ -1874,19 +2131,26 @@ INPUT SEGMENTS:
         started=time.perf_counter(); response_tokens=0; native_completion_tokens=None; native_prompt_tokens=None
         diagnostics:dict[str,Any]={}; response=""
         try:
-            raw=_invoke_generator(generate,prompt,output_budget,0)
+            raw=_invoke_generator(generate,prompt,output_budget,0,schema="batch")
             response,native_completion_tokens,diagnostics=_result_text(raw,f"MAP BATCH ({len(group)} segments)")
             response_tokens=native_completion_tokens if native_completion_tokens is not None else (token_count(response) if response else 0)
             try: native_prompt_tokens=int(diagnostics.get("prompt_tokens")) if diagnostics.get("prompt_tokens") is not None else None
             except (TypeError,ValueError): native_prompt_tokens=None
             if not response: raise CompactionError(f"MAP batch generation returned empty output: {diagnostics}")
-            parsed=parse_map_batch(response,group)
+            parsed=parse_map_batch(response,group,strict=bool(diagnostics.get("grammar_enforced")))
+            if _generation_hit_output_cap(native_completion_tokens, output_budget, diagnostics.get("stopreason")):
+                raise CompactionError(
+                    f"MAP batch response reached output cap ({native_completion_tokens}/{output_budget})"
+                )
         except Exception as exc:
             _record_generation_event(config,stage="TRANSCRIPT_MAP_BATCH",batch_items=len(group),
                 prompt_tokens=token_count(prompt),native_prompt_tokens=native_prompt_tokens,
                 output_tokens=token_count(response) if response else 0,native_output_tokens=native_completion_tokens,output_budget=output_budget,
                 elapsed_seconds=time.perf_counter()-started,stop_reason=diagnostics.get("stopreason"),json_valid=False,
-                outcome=f"batch_invalid:{type(exc).__name__}",response_chars=len(response))
+                outcome=f"batch_invalid:{type(exc).__name__}",response_chars=len(response),
+                response_trimmed_chars=len(response.strip()),
+                trailing_whitespace_chars=len(response)-len(response.rstrip()),
+                grammar_schema=diagnostics.get("grammar_schema"))
             map_controller.observe_failure(
                 batch_items=len(group), prompt_tokens=token_count(prompt),
                 output_tokens=response_tokens, output_budget=output_budget,
@@ -1904,7 +2168,10 @@ INPUT SEGMENTS:
             prompt_tokens=token_count(prompt),native_prompt_tokens=native_prompt_tokens,
             output_tokens=token_count(response) if response else 0,native_output_tokens=native_completion_tokens,output_budget=output_budget,
             elapsed_seconds=time.perf_counter()-started,stop_reason=diagnostics.get("stopreason"),
-            json_valid=True,outcome="success",response_chars=len(response))
+            json_valid=True,outcome="success",response_chars=len(response),
+            response_trimmed_chars=len(response.strip()),
+            trailing_whitespace_chars=len(response)-len(response.rstrip()),
+            grammar_schema=diagnostics.get("grammar_schema"))
         for item in group:
             summary = parsed[item["id"]]
             map_results[item["index"]] = (summary, False)
@@ -2344,7 +2611,8 @@ INPUT SEGMENTS:
         iteration_phase="COMPLETE", iteration_label="Compaction validated",
         telemetry_run_id=run_id,
         original_map_segments=len(source_chunks),
-        adaptive_subdivisions=artifact_counts.get("continuity_adaptive_splits", 0),
+        adaptive_subdivisions=(artifact_counts.get("continuity_adaptive_splits", 0)
+                               + artifact_counts.get("map_adaptive_splits", 0)),
         generation_telemetry=generation_summary,
     )
     logging.getLogger("koboldcpp.compaction").info(

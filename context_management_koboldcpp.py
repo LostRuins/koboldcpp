@@ -529,11 +529,22 @@ class KoboldCppContextManagement:
         return ContextManagementRuntime.error_payload(exc)
 
 
-# GBNF grammar for the exact compaction-state contract. The root cannot finish
-# until the required non-empty summary and all typed fields have been emitted;
-# this prevents an immediate EOS token from producing an empty MAP response.
-_COMPACTION_STATE_GBNF = r"""
-root ::= ws "{" ws summary-key ws ":" ws nonempty-json-string ws "," ws facts-key ws ":" ws string-array ws "," ws decisions-key ws ":" ws string-array ws "," ws constraints-key ws ":" ws string-array ws "," ws open-questions-key ws ":" ws string-array ws "," ws pending-tasks-key ws ":" ws string-array ws "," ws completed-tasks-key ws ":" ws string-array ws "," ws pending-user-request-key ws ":" ws json-string ws "," ws resume-instruction-key ws ":" ws json-string ws "," ws active-tool-cycle-key ws ":" ws json-string ws "," ws identifiers-key ws ":" ws string-array ws "," ws evidence-refs-key ws ":" ws string-array ws "," ws tool-results-key ws ":" ws string-array ws "," ws warnings-key ws ":" ws string-array ws "}" ws
+# Stage-specific GBNF grammars. A union root is unsafe here: for example, a
+# batch prompt could legally terminate as a single-item MAP object, which the
+# batch parser then rejects after spending a full generation call.
+_COMPACTION_GBNF_RULES = r"""
+compact-batch-root ::= ws "{" ws "\"items\"" ws ":" ws "[" ws compact-batch-row (ws "," ws compact-batch-row)* ws "]" ws "}" ws
+compact-batch-row ::= ws "{" ws "\"i\"" ws ":" ws integer ws "," ws "\"s\"" ws ":" ws nonempty-json-string (ws "," ws compact-array-field)* ws "}"
+integer ::= "0" | [1-9] [0-9]*
+
+compact-map-root ::= ws "{" ws "\"s\"" ws ":" ws nonempty-json-string (ws "," ws compact-array-field)* ws "}" ws
+compact-array-field ::= compact-array-key ws ":" ws string-array
+compact-array-key ::= "\"f\"" | "\"d\"" | "\"c\"" | "\"q\"" | "\"p\"" | "\"x\"" | "\"n\"" | "\"e\"" | "\"t\"" | "\"w\""
+
+compact-continuity-root ::= ws "{" ws summary-key ws ":" ws nonempty-json-string ws "}" ws
+
+full-continuity-root ::= ws "{" ws summary-key ws ":" ws nonempty-json-string ws "," ws facts-key ws ":" ws string-array ws "," ws decisions-key ws ":" ws string-array ws "," ws constraints-key ws ":" ws string-array ws "," ws open-questions-key ws ":" ws string-array ws "," ws pending-tasks-key ws ":" ws string-array ws "," ws completed-tasks-key ws ":" ws string-array ws "," ws pending-user-request-key ws ":" ws json-string ws "," ws resume-instruction-key ws ":" ws json-string ws "," ws active-tool-cycle-key ws ":" ws json-string ws "," ws identifiers-key ws ":" ws string-array ws "," ws evidence-refs-key ws ":" ws string-array ws "," ws tool-results-key ws ":" ws string-array ws "," ws warnings-key ws ":" ws string-array ws "}" ws
+
 summary-key ::= "\"summary\""
 facts-key ::= "\"facts\""
 decisions-key ::= "\"decisions\""
@@ -548,13 +559,49 @@ identifiers-key ::= "\"identifiers\""
 evidence-refs-key ::= "\"evidence_refs\""
 tool-results-key ::= "\"tool_results\""
 warnings-key ::= "\"warnings\""
+
+# Do not allow arbitrary runs of literal spaces inside generated strings.
+# The previous rule admitted spaces as ordinary json-char values, allowing a
+# constrained model to spend thousands of tokens on whitespace inside an
+# unterminated JSON string. One single space is allowed only between visible
+# content characters; control whitespace must use JSON escapes (\\n, etc.).
+json-string ::= "\"" json-content? "\""
+nonempty-json-string ::= "\"" json-content "\""
+json-content ::= json-value-char (json-value-char | " " json-value-char)*
+json-value-char ::= [^"\\\x00-\x20] | "\\" (["\\/bfnrt] | "u" hex hex hex hex)
 string-array ::= "[" ws (json-string (ws "," ws json-string)*)? ws "]"
-json-string ::= "\"" json-char* "\""
-nonempty-json-string ::= "\"" json-char json-char* "\""
-json-char ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" hex hex hex hex)
 hex ::= [0-9a-fA-F]
-ws ::= [ \t\n\r]*
+ws ::= [ \t\n\r]?
 """
+
+_COMPACTION_GBNF_ROOTS = {
+    "batch": "compact-batch-root",
+    "compact_map": "compact-map-root",
+    "compact_continuity": "compact-continuity-root",
+    "full_continuity": "full-continuity-root",
+}
+
+
+def _compaction_gbnf_for_schema(schema: str) -> str:
+    root = _COMPACTION_GBNF_ROOTS.get(str(schema or ""), _COMPACTION_GBNF_ROOTS["full_continuity"])
+    return f"root ::= {root}\n" + _COMPACTION_GBNF_RULES
+
+
+# Backward-compatible constant for integrations importing the old symbol.
+# Native generation below deliberately uses a stage-specific root instead.
+_COMPACTION_STATE_GBNF = _compaction_gbnf_for_schema("full_continuity")
+
+
+def _infer_compaction_schema(prompt: str) -> str:
+    """Best-effort schema selection for legacy callers that omit `schema`."""
+    lowered = str(prompt or "").lower()
+    if '"items"' in lowered and ("input order" in lowered or "input segments" in lowered or "input items" in lowered):
+        return "batch"
+    if "return only this compact json object" in lowered or '"summary":"one concise' in lowered:
+        return "compact_continuity"
+    if "return one valid json object using compact keys" in lowered or "phase: map" in lowered or "phase: reduce" in lowered:
+        return "compact_map"
+    return "full_continuity"
 
 
 def make_native_compaction_generator(
@@ -565,12 +612,15 @@ def make_native_compaction_generator(
 
     The model lock is acquired by the job worker, not by this callback. The
     callback therefore assumes its caller owns the shared model-busy lock.
-    A GBNF root requires a nonempty summary, so EOS is not legal before a
-    complete state object has been generated. The native stop/token metadata
+    The GBNF root supports the exact compact MAP, MAP-batch, compact continuity,
+    and full continuity schemas. EOS is not legal before a complete state object
+    has been generated. The native stop/token metadata
     is returned to context_compaction for actionable failure diagnostics.
     """
-    def _generate(prompt: str, max_output_tokens: int, *, attempt: int = 0) -> dict[str, Any]:
+    def _generate(prompt: str, max_output_tokens: int, *, attempt: int = 0, schema: str | None = None) -> dict[str, Any]:
         attempt = max(0, int(attempt))
+        selected_schema = schema if schema in _COMPACTION_GBNF_ROOTS else _infer_compaction_schema(prompt)
+        grammar = _compaction_gbnf_for_schema(selected_schema)
         # The prior first attempt used temperature=0.1/top_k=1, which is
         # extremely greedy and can select EOS immediately. Constrained JSON
         # decoding makes modest sampling safer without sacrificing structure.
@@ -593,7 +643,7 @@ def make_native_compaction_generator(
                 "rep_pen": 1.0,
                 "stop_sequence": [],
                 "ban_eos_token": False,
-                "grammar": _COMPACTION_STATE_GBNF,
+                "grammar": grammar,
             },
             stream_flag=False,
         )
@@ -610,6 +660,8 @@ def make_native_compaction_generator(
             "temperature": temperature,
             "top_k": top_k,
             "top_p": top_p,
+            "grammar_enforced": True,
+            "grammar_schema": selected_schema,
         }
     _generate.model_fingerprint = ""
     _generate.compaction_context_limit = int(context_limit)
