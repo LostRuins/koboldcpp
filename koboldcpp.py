@@ -198,6 +198,17 @@ device_loss_recovery_lock = threading.RLock()
 device_loss_recovery_wakeup = threading.Event()
 device_loss_recovery_worker_started = False
 device_loss_recovery_retry_active = False
+# Native llama.cpp/ggml errors are often caught inside the C++ wrapper and
+# returned as a failed generation result instead of crossing the ctypes
+# boundary as a Python exception. Keep callback objects alive for the process
+# lifetime and chain the existing native log callbacks so normal logging is
+# unchanged.
+device_loss_recovery_log_callbacks = []
+device_loss_recovery_log_sources = set()
+device_loss_native_log_tails = {}
+DEVICE_LOSS_NATIVE_LOG_CALLBACK = ctypes.CFUNCTYPE(
+    None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p
+)
 device_loss_recovery_state = {
     "enabled": os.environ.get("KCPP_DEVICE_LOSS_RECOVERY", "0").strip().lower() in ("1", "true", "yes", "on"),
     "supported": False,
@@ -222,6 +233,7 @@ def _device_loss_recovery_supported():
 def _device_loss_recovery_status_payload():
     with device_loss_recovery_lock:
         payload = dict(device_loss_recovery_state)
+        payload["native_log_monitors"] = sorted(device_loss_recovery_log_sources)
     payload["supported"] = _device_loss_recovery_supported()
     payload["retry_interval_seconds"] = DEVICE_LOSS_RECOVERY_INTERVAL_SECONDS
     return payload
@@ -280,8 +292,123 @@ def _device_loss_recovery_set_enabled(enabled):
     return _device_loss_recovery_status_payload()
 
 def _is_vulkan_device_lost_error(error):
+    """Recognize Vulkan device-loss exceptions and native backend log lines."""
     message = str(error or "").lower()
-    return "errordevicelost" in message or ("vk::" in message and "device" in message and "lost" in message)
+    if "errordevicelost" in message:
+        return True
+    if "device lost on vulkan" in message:
+        return True
+    if "ggml_vulkan" in message and "device" in message and "lost" in message:
+        return True
+    return "vk::" in message and "device" in message and "lost" in message
+
+def _device_loss_recovery_process_native_log(message, source="native"):
+    """Inspect native llama/ggml log text without replacing its existing logger."""
+    if not message:
+        return False
+    text = str(message)
+    # Native callbacks may split a diagnostic across adjacent log records.
+    # Retain only the immediately preceding fragment per callback source; do
+    # not mix interleaved llama and ggml messages or stale log traffic.
+    with device_loss_recovery_lock:
+        previous_fragment = device_loss_native_log_tails.get(source, "")
+        combined = (previous_fragment + "\n" + text)[-2048:]
+        device_loss_native_log_tails[source] = text[-1024:]
+        if _is_vulkan_device_lost_error(text) or _is_vulkan_device_lost_error(combined):
+            device_loss_recovery_state["last_native_log_source"] = str(source)
+            device_loss_recovery_state["last_native_log"] = text[-1500:]
+            detected = True
+        else:
+            detected = False
+    if detected:
+        print(f"[Device Recovery] Native Vulkan device-loss log detected ({source}): {text.strip()[:500]}", flush=True)
+        _device_loss_recovery_schedule(combined[-1500:])
+    return detected
+
+def _device_loss_recovery_install_log_callback(library, getter_name, setter_name, source):
+    """Chain an existing ggml/llama C logger and inspect its messages."""
+    getter = getattr(library, getter_name, None)
+    setter = getattr(library, setter_name, None)
+    if getter is None or setter is None:
+        return False
+    try:
+        user_data = ctypes.c_void_p()
+        getter.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        getter.restype = ctypes.c_void_p
+        previous_address = getter(ctypes.byref(user_data))
+        previous_callback = (
+            ctypes.cast(previous_address, DEVICE_LOSS_NATIVE_LOG_CALLBACK)
+            if previous_address else None
+        )
+        previous_user_data = ctypes.c_void_p(user_data.value) if user_data.value else None
+
+        def chained_callback(level, message, _our_user_data):
+            try:
+                if isinstance(message, bytes):
+                    decoded = message.decode("utf-8", "replace")
+                elif message:
+                    decoded = ctypes.string_at(message).decode("utf-8", "replace")
+                else:
+                    decoded = ""
+            except Exception:
+                decoded = ""
+            # Preserve the DLL's previous logging behavior and destination.
+            # Isolate forwarding failures so they cannot suppress detection.
+            try:
+                if previous_callback is not None:
+                    previous_callback(level, message, previous_user_data)
+                elif decoded:
+                    # Some builds expose a getter before installing a custom
+                    # callback. Preserve visibility if that getter returns NULL.
+                    sys.stderr.write(decoded)
+                    sys.stderr.flush()
+            except Exception:
+                pass
+            try:
+                _device_loss_recovery_process_native_log(decoded, source)
+            except Exception:
+                # Logging callbacks must never propagate Python exceptions
+                # through a native C/C++ logging boundary.
+                pass
+
+        callback = DEVICE_LOSS_NATIVE_LOG_CALLBACK(chained_callback)
+        setter.argtypes = [DEVICE_LOSS_NATIVE_LOG_CALLBACK, ctypes.c_void_p]
+        setter.restype = None
+        setter(callback, None)
+        device_loss_recovery_log_callbacks.append(callback)
+        device_loss_recovery_log_sources.add(source)
+        print(f"[Device Recovery] Native {source} log monitor installed.", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[Device Recovery] Could not install native {source} log monitor: {type(exc).__name__}: {exc}", flush=True)
+        return False
+
+def _device_loss_recovery_install_log_monitors():
+    """Install non-invasive chained monitors for llama and Vulkan ggml logs."""
+    libraries = []
+    # In the common-library layout, llama logs come from koboldcpp_common.dll
+    # and Vulkan/ggml logs come from the selected backend DLL.
+    for library, label in (
+        (globals().get("handle"), "common"),
+        (globals().get("backend_variant_handle"), "backend"),
+        (globals().get("common_backend_handle"), "backend-forwarder"),
+    ):
+        if library is not None and all(library is not item[0] for item in libraries):
+            libraries.append((library, label))
+
+    installed = 0
+    for library, label in libraries:
+        if _device_loss_recovery_install_log_callback(
+            library, "llama_log_get", "llama_log_set", f"llama/{label}"
+        ):
+            installed += 1
+        if _device_loss_recovery_install_log_callback(
+            library, "ggml_log_get", "ggml_log_set", f"ggml/{label}"
+        ):
+            installed += 1
+    if not installed:
+        print("[Device Recovery] WARNING: native log callbacks are unavailable; generation-time Vulkan device loss may not be detectable.", flush=True)
+    return installed
 
 def _device_loss_recovery_schedule(reason, force=False):
     """Schedule recovery only for a device-loss error or an explicit recovery retry."""
@@ -16164,6 +16291,8 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         print("Unable to determine available RAM")
 
     init_library() # Note: if blas does not exist and is enabled, program will crash.
+    if _device_loss_recovery_supported():
+        _device_loss_recovery_install_log_monitors()
     print("==========")
     time.sleep(1)
 
