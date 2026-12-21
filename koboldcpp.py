@@ -51,6 +51,7 @@ from stream_write_retry import StreamWriteRetryMixin
 from generation_recovery import GenerationRecoveryStore
 import shutil
 import subprocess
+import tempfile
 import gzip
 import zlib
 import queue
@@ -237,6 +238,147 @@ def _device_loss_recovery_status_payload():
     payload["supported"] = _device_loss_recovery_supported()
     payload["retry_interval_seconds"] = DEVICE_LOSS_RECOVERY_INTERVAL_SECONDS
     return payload
+
+
+DEVICE_RECOVERY_LAUNCH_STATE_ENV = "KCPP_DEVICE_RECOVERY_STATE"
+DEVICE_RECOVERY_LAUNCH_STATE_VERSION = 1
+
+def _device_loss_recovery_state_directory():
+    """Return a per-user directory for short-lived restart handoff snapshots."""
+    if os.name == "nt":
+        root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    else:
+        root = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(root, "KoboldCpp", "DeviceRecovery")
+
+def _device_loss_recovery_json_value(value, field_name="args"):
+    """Convert an argparse value to JSON without silently losing its type/value."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    if isinstance(value, os.PathLike):
+        return os.fspath(value)
+    if isinstance(value, argparse.Namespace):
+        value = vars(value)
+    if isinstance(value, dict):
+        converted = {}
+        for key, item in value.items():
+            converted[str(key)] = _device_loss_recovery_json_value(item, f"{field_name}.{key}")
+        return converted
+    if isinstance(value, (list, tuple)):
+        return [_device_loss_recovery_json_value(item, f"{field_name}[]") for item in value]
+    if isinstance(value, (set, frozenset)):
+        converted = [_device_loss_recovery_json_value(item, f"{field_name}[]") for item in value]
+        return sorted(converted, key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False))
+    raise TypeError(f"Cannot preserve launch argument {field_name}: unsupported value type {type(value).__name__}")
+
+def _device_loss_recovery_save_launch_state():
+    """Persist the fully resolved runtime args before replacing this process.
+
+    In GUI-launcher mode sys.argv often contains no selected model/config. The
+    resolved argparse namespace does contain the effective model and settings;
+    preserving it prevents recovery from returning to model-selection UI.
+    """
+    current_args = globals().get("args")
+    if not isinstance(current_args, argparse.Namespace):
+        raise RuntimeError("Resolved KoboldCpp launch arguments are unavailable")
+    args_snapshot = _device_loss_recovery_json_value(vars(current_args), "args")
+    payload = {
+        "version": DEVICE_RECOVERY_LAUNCH_STATE_VERSION,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "pid": os.getpid(),
+        "cwd": os.getcwd(),
+        "script": os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else os.path.abspath(__file__),
+        "gui_launcher": bool(using_gui_launcher),
+        "args": args_snapshot,
+    }
+    state_dir = _device_loss_recovery_state_directory()
+    os.makedirs(state_dir, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(state_dir, 0o700)
+        except OSError:
+            pass
+    filename = f"launch-{os.getpid()}-{time.time_ns()}.json"
+    final_path = os.path.join(state_dir, filename)
+    fd, temp_path = tempfile.mkstemp(prefix=".launch-", suffix=".tmp", dir=state_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            try:
+                os.chmod(temp_path, 0o600)
+            except OSError:
+                pass
+        os.replace(temp_path, final_path)
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+    print(
+        "[Device Recovery] Saved effective launch configuration "
+        f"(model={getattr(current_args, 'model_param', None) or getattr(current_args, 'model', None) or 'no text model'}, "
+        f"backend={'Vulkan' if getattr(current_args, 'usevulkan', None) is not None else 'non-Vulkan'}, "
+        f"context={getattr(current_args, 'contextsize', 'unknown')}) to per-user recovery state.",
+        flush=True,
+    )
+    return final_path
+
+def _device_loss_recovery_restore_launch_state(launch_args, state_path):
+    """Restore the pre-loss effective args before normal startup can show a GUI."""
+    expected_dir = os.path.realpath(_device_loss_recovery_state_directory())
+    actual_path = os.path.realpath(os.path.abspath(state_path))
+    try:
+        if os.path.commonpath([expected_dir, actual_path]) != expected_dir:
+            raise ValueError("Recovery state path is outside the KoboldCpp per-user recovery directory")
+    except ValueError:
+        raise ValueError("Recovery state path is invalid")
+    if not os.path.isfile(actual_path):
+        raise FileNotFoundError(f"Recovery launch state not found: {actual_path}")
+    if os.path.getsize(actual_path) > 4 * 1024 * 1024:
+        raise ValueError("Recovery launch state exceeds the 4 MiB safety limit")
+    with open(actual_path, "r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if not isinstance(payload, dict) or payload.get("version") != DEVICE_RECOVERY_LAUNCH_STATE_VERSION:
+        raise ValueError("Unsupported or malformed recovery launch state")
+    saved_args = payload.get("args")
+    if not isinstance(saved_args, dict) or not saved_args:
+        raise ValueError("Recovery launch state does not contain resolved arguments")
+    # Restore every resolved setting, including values originating in the GUI
+    # or a .kcpps config, rather than reconstructing only the original argv.
+    for key, value in saved_args.items():
+        if not isinstance(key, str) or not key or key.startswith("__"):
+            continue
+        setattr(launch_args, key, value)
+    # The config has already been merged into saved_args. Re-reading it could
+    # pick up changed values and override the exact runtime configuration.
+    launch_args.config = None
+    launch_args.showgui = False
+    launch_args.skiplauncher = True
+    launch_args.launch = None
+    launch_args.device_recovery_restored = True
+    global using_gui_launcher
+    using_gui_launcher = bool(payload.get("gui_launcher", False))
+    os.environ["KCPP_DEVICE_LOSS_RECOVERY"] = "1"
+    os.environ["KCPP_DEVICE_LOSS_RECOVERY_RETRY"] = "1"
+    os.environ.pop(DEVICE_RECOVERY_LAUNCH_STATE_ENV, None)
+    model_value = getattr(launch_args, "model_param", None) or getattr(launch_args, "model", None) or "no text model"
+    print(
+        "[Device Recovery] Restored effective launch configuration; "
+        f"model={model_value}, backend=Vulkan, context={getattr(launch_args, 'contextsize', 'unknown')}. "
+        "GUI model selection is suppressed for this recovery launch.",
+        flush=True,
+    )
+    try:
+        os.unlink(actual_path)
+    except OSError as exc:
+        print(f"[Device Recovery] Could not remove consumed launch-state file: {exc}", flush=True)
+    return launch_args
 
 def _device_loss_recovery_set_enabled(enabled):
     """Apply the UI preference to this process and preserve it across recovery restarts."""
@@ -478,6 +620,14 @@ def _device_loss_recovery_restart_backend():
         except Exception as exc:
             print(f"[Device Recovery] Could not request supervisor restart: {exc}; falling back to process replacement.", flush=True)
 
+    # Persist the fully resolved runtime configuration. When KoboldCpp was
+    # launched through its GUI, sys.argv commonly contains no selected model
+    # or GUI-selected config, so replaying sys.argv alone reopens model selection.
+    state_path = _device_loss_recovery_save_launch_state()
+    os.environ[DEVICE_RECOVERY_LAUNCH_STATE_ENV] = state_path
+    os.environ["KCPP_DEVICE_LOSS_RECOVERY"] = "1"
+    os.environ["KCPP_DEVICE_LOSS_RECOVERY_RETRY"] = "1"
+
     # KoboldCpp sets this variable itself for explicit device selections. Clear
     # that stale enumeration so the next process can reapply the configured GPU
     # IDs against the newly enumerated Vulkan device list. User launch options
@@ -486,9 +636,10 @@ def _device_loss_recovery_restart_backend():
         os.environ.pop("GGML_VK_VISIBLE_DEVICES", None)
     executable = sys.executable
     if getattr(sys, "frozen", False):
-        command = [executable] + list(sys.argv[1:])
+        command = [executable]
     else:
-        command = [executable] + list(sys.argv)
+        script_path = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else os.path.abspath(__file__)
+        command = [executable, script_path]
     with device_loss_recovery_lock:
         device_loss_recovery_state.update({
             "status": "restarting",
@@ -497,6 +648,7 @@ def _device_loss_recovery_restart_backend():
             "next_attempt_at": None,
         })
     print("[Device Recovery] Replacing KoboldCpp process to recreate the Vulkan context and reload the model.", flush=True)
+    print("[Device Recovery] The replacement will restore the saved effective model/configuration and suppress model-selection UI.", flush=True)
     os.execv(executable, command)
 
 def _device_loss_recovery_worker():
@@ -15494,8 +15646,12 @@ def main(launch_args, default_args):
         save_config_cli(args.exporttemplate,True)
         return
 
-    # show the GUI launcher if a model was not provided
+    # show the GUI launcher if a model was not provided. A recovery launch must
+    # never fall through to interactive model selection: the saved effective
+    # config is authoritative, and a missing model should fail visibly instead.
     if args.showgui or not has_valid_model():
+        if getattr(args, "device_recovery_restored", False):
+            exit_with_error(2, "Device recovery restored its launch state, but no valid model/configuration was found. The model-selection GUI was suppressed to avoid silently starting a different configuration.", title="Device Recovery Configuration Error")
         #give them a chance to pick a file
         print("For command line arguments, please run --help in the terminal.")
         print("Note: The GUI mode is not accessible to screen readers.")
@@ -17266,4 +17422,17 @@ if __name__ == '__main__':
 
     launch_args = parser.parse_args()
     cli_arg_overrides = get_cli_arg_overrides(parser)
+    recovery_state_path = os.environ.get(DEVICE_RECOVERY_LAUNCH_STATE_ENV)
+    if recovery_state_path:
+        try:
+            launch_args = _device_loss_recovery_restore_launch_state(launch_args, recovery_state_path)
+        except Exception as recovery_state_error:
+            # Do not silently fall back to the GUI/model picker after a recovery
+            # handoff failure: that can leave the API offline or load another model.
+            print(
+                "[Device Recovery] FATAL: could not restore the saved launch configuration: "
+                f"{type(recovery_state_error).__name__}: {recovery_state_error}",
+                flush=True,
+            )
+            raise SystemExit(2)
     main(launch_args=launch_args,default_args=parser.parse_args([]))
