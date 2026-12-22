@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 import re
 import threading
 import time
@@ -648,9 +649,16 @@ def make_native_compaction_generator(
         # A native generation failure (stopreason=-2) can be transient on the
         # Vulkan path: e.g. vk::CommandBuffer::begin fails while the backend is
         # recovering. Do not fail the entire durable compaction job immediately.
-        # Retry only this generation, with a short bounded backoff; do not retry
-        # user aborts (stopreason=-1), malformed results, or arbitrary exceptions.
+        # Retry only this generation, with a short backoff; do not retry user
+        # aborts (stopreason=-1), malformed results, or arbitrary exceptions.
+        # KOBOLDCPP_CONTEXT_VULKAN_RETRY_MAX_ATTEMPTS controls the retry ceiling.
+        # Unset keeps the conservative default; <= 0 means unlimited retries.
         retry_delays = (0.5, 1.0, 2.0)
+        retry_limit_raw = os.environ.get("KOBOLDCPP_CONTEXT_VULKAN_RETRY_MAX_ATTEMPTS")
+        try:
+            retry_limit = 3 if retry_limit_raw is None or not retry_limit_raw.strip() else int(retry_limit_raw.strip())
+        except (TypeError, ValueError):
+            retry_limit = 3
         native_retry_count = 0
         native_retry_wait_seconds = 0.0
         while True:
@@ -659,14 +667,15 @@ def make_native_compaction_generator(
             except Exception as exc:
                 normalized_error = str(exc).lower().replace(" ", "")
                 is_command_buffer_begin = "vk::commandbuffer::begin" in normalized_error
-                if not is_command_buffer_begin or native_retry_count >= len(retry_delays):
+                if not is_command_buffer_begin or (retry_limit > 0 and native_retry_count >= retry_limit):
                     raise
-                delay = retry_delays[native_retry_count]
+                delay = retry_delays[min(native_retry_count, len(retry_delays) - 1)]
                 native_retry_count += 1
                 native_retry_wait_seconds += delay
                 print(
                     "[Compaction] Transient Vulkan command-buffer initialization error; "
-                    f"retrying native generation {native_retry_count}/{len(retry_delays)} "
+                    f"retrying native generation {native_retry_count}/"
+                    f"{'unlimited' if retry_limit <= 0 else retry_limit} "
                     f"after {delay:.1f}s: {exc}",
                     flush=True,
                 )

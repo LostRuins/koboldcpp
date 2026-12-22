@@ -64,6 +64,39 @@ class ContextArtifactLimitTests(unittest.TestCase):
             self._save("single", "map:00001", artifact)
         self.assertEqual(raised.exception.code, "artifact_too_large")
 
+    def test_zero_and_negative_artifact_limits_disable_each_ceiling(self):
+        artifact = {"payload": "x" * (8 * 1024 * 1024 + 1)}
+        settings = {
+            "KOBOLDCPP_CONTEXT_ARTIFACT_MAX_BYTES": "0",
+            "KOBOLDCPP_CONTEXT_ARTIFACT_MAX_NAMESPACE_BYTES": "-1",
+            "KOBOLDCPP_CONTEXT_ARTIFACT_MAX_TOTAL_BYTES": "0",
+        }
+        with patch.dict(os.environ, settings):
+            saved = self._save("unlimited", "map:00001", artifact)
+        self.assertTrue(saved["artifact_sha256"])
+        self.assertEqual(self.manager.artifact_stats("unlimited")["total"], 1)
+
+    def test_storage_limit_parser_preserves_arbitrary_positive_and_disabled_values(self):
+        with patch.dict(os.environ, {"TEST_LIMIT": "10995116277760"}):
+            self.assertEqual(self.manager._configured_storage_limit("TEST_LIMIT", 7), 10995116277760)
+        with patch.dict(os.environ, {"TEST_LIMIT": "0"}):
+            self.assertEqual(self.manager._configured_storage_limit("TEST_LIMIT", 7), 0)
+        with patch.dict(os.environ, {"TEST_LIMIT": "-4096"}):
+            self.assertEqual(self.manager._configured_storage_limit("TEST_LIMIT", 7), -4096)
+
+    def test_artifact_search_zero_or_negative_limit_returns_all_matches(self):
+        self._save("search", "map:00001", {"n": 1})
+        self._save("search", "map:00002", {"n": 2})
+        unlimited = self.manager.list_artifacts(namespace="search", limit=0)
+        negative = self.manager.list_artifacts(namespace="search", limit=-1)
+        limited = self.manager.list_artifacts(namespace="search", limit=1)
+        self.assertEqual(len(unlimited["items"]), 2)
+        self.assertTrue(unlimited["unlimited"])
+        self.assertEqual(len(negative["items"]), 2)
+        self.assertTrue(negative["unlimited"])
+        self.assertEqual(len(limited["items"]), 1)
+        self.assertFalse(limited["unlimited"])
+
     def test_acknowledgement_runs_non_destructive_artifact_lifecycle(self):
         def runner(cancel_event, report):
             return {"compacted_state": {"messages": ["preserved"]}}
@@ -105,6 +138,42 @@ class TransientVulkanRetryTests(unittest.TestCase):
         self.assertEqual(result["native_retry_count"], 2)
         self.assertEqual(result["native_retry_wait_seconds"], 1.5)
         self.assertEqual(result["status"], 1)
+
+    def test_zero_or_negative_retry_limit_means_unlimited_retries(self):
+        for configured_limit in ("0", "-1"):
+            with self.subTest(configured_limit=configured_limit):
+                calls = []
+
+                def native_generate(request, stream_flag=False):
+                    calls.append(request)
+                    if len(calls) < 6:
+                        raise RuntimeError("Generation encountered an exception: vk::CommandBuffer::begin")
+                    return {"status": 1, "text": '{"summary":"recovered"}', "stopreason": 1}
+
+                generate = make_native_compaction_generator(native_generate, context_limit=8192)
+                with patch.dict(os.environ, {"KOBOLDCPP_CONTEXT_VULKAN_RETRY_MAX_ATTEMPTS": configured_limit}):
+                    with patch("context_management_koboldcpp.time.sleep") as sleep:
+                        result = generate("Return only this compact JSON object", 128)
+                self.assertEqual(len(calls), 6)
+                self.assertEqual(result["native_retry_count"], 5)
+                self.assertEqual(sleep.call_count, 5)
+
+    def test_positive_retry_limit_is_honored_without_a_three_attempt_cap(self):
+        calls = []
+
+        def native_generate(request, stream_flag=False):
+            calls.append(request)
+            if len(calls) < 5:
+                raise RuntimeError("Generation encountered an exception: vk::CommandBuffer::begin")
+            return {"status": 1, "text": '{"summary":"recovered"}', "stopreason": 1}
+
+        generate = make_native_compaction_generator(native_generate, context_limit=8192)
+        with patch.dict(os.environ, {"KOBOLDCPP_CONTEXT_VULKAN_RETRY_MAX_ATTEMPTS": "4"}):
+            with patch("context_management_koboldcpp.time.sleep") as sleep:
+                result = generate("Return only this compact JSON object", 128)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(result["native_retry_count"], 4)
+        self.assertEqual(sleep.call_count, 4)
 
     def test_unrelated_native_exception_is_not_retried(self):
         calls = []

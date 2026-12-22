@@ -262,12 +262,21 @@ class ContextManagementJobs:
 
     @staticmethod
     def _configured_storage_limit(name: str, default: int) -> int:
+        """Return a configured byte ceiling without imposing another ceiling.
+
+        An unset or malformed environment variable keeps the documented
+        default.  An explicit value <= 0 disables this particular ceiling.
+        Python integers are used directly; there is no implementation-defined
+        minimum or maximum imposed on a positive configuration value.
+        """
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            return default
         try:
-            value = int(os.environ.get(name, str(default)))
+            value = int(raw.strip())
         except (TypeError, ValueError):
             value = default
-        # Ignore accidental zero/negative settings and unreasonable values.
-        return max(8 * 1024 * 1024, min(value, 16 * 1024 * 1024 * 1024))
+        return value
 
     @staticmethod
     def _artifact_json(row: sqlite3.Row, *, include_content: bool = False) -> dict[str, Any]:
@@ -292,7 +301,9 @@ class ContextManagementJobs:
         self, *, stale: Optional[bool] = None, namespace: str = "", stage: str = "",
         query: str = "", limit: int = 100
     ) -> dict[str, Any]:
-        limit = max(1, min(500, int(limit)))
+        # The caller controls the result-page size.  Zero/negative means no
+        # LIMIT clause; positive values are honored without an upper clamp.
+        limit = int(limit)
         clauses: list[str] = []
         args: list[Any] = []
         if stale is not None:
@@ -311,12 +322,18 @@ class ContextManagementJobs:
             args.extend([query, query])
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._db() as conn:
-            rows = conn.execute(
-                "SELECT * FROM maintenance_artifacts" + where + " ORDER BY updated_at DESC LIMIT ?",
-                (*args, limit),
-            ).fetchall()
+            statement = "SELECT * FROM maintenance_artifacts" + where + " ORDER BY updated_at DESC"
+            if limit > 0:
+                rows = conn.execute(statement + " LIMIT ?", (*args, limit)).fetchall()
+            else:
+                rows = conn.execute(statement, tuple(args)).fetchall()
             total = conn.execute("SELECT COUNT(*) FROM maintenance_artifacts" + where, tuple(args)).fetchone()[0]
-        return {"items": [self._artifact_json(row) for row in rows], "total": int(total), "limit": limit}
+        return {
+            "items": [self._artifact_json(row) for row in rows],
+            "total": int(total),
+            "limit": limit,
+            "unlimited": limit <= 0,
+        }
 
     def read_artifact_record(self, artifact_namespace: str, artifact_key: str, input_sha256: str) -> dict[str, Any]:
         if not isinstance(input_sha256, str) or len(input_sha256) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in input_sha256):
@@ -762,9 +779,9 @@ class ContextManagementJobs:
         max_total = self._configured_storage_limit(
             "KOBOLDCPP_CONTEXT_ARTIFACT_MAX_TOTAL_BYTES", self.MAX_TOTAL_ARTIFACT_BYTES
         )
-        if artifact_size > max_artifact:
+        if max_artifact > 0 and artifact_size > max_artifact:
             raise JobError(
-                f"Compaction artifact exceeds the configured {max_artifact // (1024 * 1024)} MiB per-artifact limit",
+                f"Compaction artifact exceeds the configured per-artifact limit ({max_artifact:,} bytes)",
                 "artifact_too_large", 413,
             )
         import hashlib
@@ -791,17 +808,17 @@ class ContextManagementJobs:
             ).fetchone()
             namespace_bytes = max(0, int(namespace_row["bytes"] or 0) - replaced_bytes)
             total_bytes = max(0, int(total_row["bytes"] or 0) - replaced_bytes)
-            if namespace_bytes + artifact_size > max_namespace:
+            if max_namespace > 0 and namespace_bytes + artifact_size > max_namespace:
                 raise JobError(
                     "Compaction checkpoint namespace is at its storage limit "
-                    f"({max_namespace // (1024 * 1024)} MiB). Existing recovery artifacts were retained; "
+                    f"({max_namespace:,} bytes). Existing recovery artifacts were retained; "
                     "start a new maintenance ticket or adjust KOBOLDCPP_CONTEXT_ARTIFACT_MAX_NAMESPACE_BYTES.",
                     "artifact_namespace_quota_exceeded", 413,
                 )
-            if total_bytes + artifact_size > max_total:
+            if max_total > 0 and total_bytes + artifact_size > max_total:
                 raise JobError(
                     "Compaction checkpoint store is at its global storage limit "
-                    f"({max_total // (1024 * 1024)} MiB). Existing recovery artifacts were retained; "
+                    f"({max_total:,} bytes). Existing recovery artifacts were retained; "
                     "review artifact retention or adjust KOBOLDCPP_CONTEXT_ARTIFACT_MAX_TOTAL_BYTES.",
                     "artifact_store_quota_exceeded", 413,
                 )
