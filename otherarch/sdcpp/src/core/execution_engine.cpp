@@ -444,7 +444,8 @@ namespace sd {
             }
             requests.push_back({size.backend, session_.owner_id(), pending,
                                 retained, limit});
-            requests.back().recoverable = task_.capacity_failure_recoverable;
+            requests.back().recoverable              = task_.capacity_failure_recoverable;
+            requests.back().can_retry_with_less_work = task_.capacity_failure_recoverable;
         }
         return requests;
     }
@@ -563,8 +564,11 @@ namespace sd {
         auto manager            = manager_;
         const bool can_segment  = session_.can_segment_graph() && !sd_backend_is_cpu(session_.backend_) &&
                                   cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
-        // An empty workspace request is a lower bound on the full graph's memory demand.
-        bool segmented = can_segment && !fits(memory_requests({{session_.backend_, 0}}, 0), params, DeviceMemoryCheck::Reclaimable);
+        // Skip the whole-graph probe when the same layout still exceeds the budget.
+        // A fit always needs a fresh measurement with the current tensor bindings.
+        const bool use_hint = can_segment && !is_multi_device();
+        const size_t hint   = use_hint ? cached_plan.full_graph_bytes_hint : 0;
+        bool segmented      = can_segment && !fits(memory_requests({{session_.backend_, hint}}, 0), params, DeviceMemoryCheck::Reclaimable);
         ComputeWorkspace::Measurement full_measurement;
         if (!segmented) {
             full_measurement = measure(graph);
@@ -584,6 +588,8 @@ namespace sd {
                     }
                 }
                 segmented = !fits(requests, params, DeviceMemoryCheck::Reclaimable);
+                if (use_hint)
+                    cached_plan.full_graph_bytes_hint = segmented ? full_measurement.buffers.front().bytes : 0;
             }
         }
         ggml_graph_cut::Plan monolithic_plan;

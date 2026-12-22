@@ -93,8 +93,7 @@ namespace media_view {
         return count;
     }
 
-    static HANDLE create_relative(const FileHandle& parent, const fs::path& part, ACCESS_MASK access, ULONG share,
-                                  ULONG disposition, ULONG options) {
+    static HANDLE create_relative(const FileHandle& parent, const fs::path& part, ACCESS_MASK access, ULONG share, ULONG disposition, ULONG options) {
         static const auto create_file = reinterpret_cast<decltype(&NtCreateFile)>(
             GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
         if (!create_file)
@@ -142,7 +141,7 @@ namespace media_view {
     }
 
     static bool replace_child(const FileHandle& parent, const FileHandle& file, const fs::path&, const fs::path& to) {
-        using SetInformationFile  = LONG(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+        using SetInformationFile   = LONG(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
         static const auto set_info = reinterpret_cast<SetInformationFile>(
             GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile"));
         if (!set_info)

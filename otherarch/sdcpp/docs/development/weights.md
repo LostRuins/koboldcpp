@@ -421,6 +421,12 @@ request can release the request's own weights when the plan counts their reload
 bytes, so loading and staging repeat until a pass leaves every weight in place.
 During a merge, only compute copies and in-place targets are pinned.
 
+On a single device, the graph-cut plan remembers the measured workspace
+size when the full graph exceeds the budget. On later steps with the same
+layout, the engine can go straight to segmented execution if that estimate
+still exceeds the current budget. Before running the full graph, the engine
+checks its workspace against the current tensor bindings.
+
 For a single scheduler split that writes all outputs directly into the
 graph-cut cache, the CPU can submit the next segment before the GPU
 finishes the current one. The backend must explicitly support ordered
@@ -439,7 +445,12 @@ During a merge or on a version mismatch the runner keeps the leases until
 the segment finishes. Replacing or freeing storage waits for the last reader.
 On devices with separate host and device buffer types, an evicted compute
 copy can hand its buffer and any last-reader event to a pending upload of
-the same size and buffer type.
+the same size and buffer type. When a CUDA upload needs almost the entire
+segment, the planner reserves the full segment size if the extra space is
+at most 1/64 of the upload. This lets layers reuse the same buffer even
+when different small tensors are already resident. The device budget and
+the Windows host commit check include the padding. Only missing weights
+are transferred.
 
 Device-side event waits are a separate capability. The upload queue waits
 for the last reader before overwriting a buffer. For uploads from persistent

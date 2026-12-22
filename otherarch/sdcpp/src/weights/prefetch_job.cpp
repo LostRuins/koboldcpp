@@ -292,11 +292,17 @@ namespace sd::weights {
         const auto max_size = ggml_backend_buft_get_max_size(type);
         const size_t limit = host ? max_size : std::min(max_size ? max_size : SIZE_MAX, MAX_WEIGHT_BLOCK_BYTES);
         const auto bytes = allocation_bytes(type, states.begin(), states.end(), [](auto* state) { return state->tensor; });
-        if (buffer.buffer && (buffer.type != type || buffer.bytes != bytes || bytes > limit))
+        const bool padded = buffer.bytes > plan.reusable_bytes;
+        if ((buffer.buffer || padded) && (buffer.type != type || plan.reusable_bytes != bytes || buffer.bytes > limit))
             return false;
-        const auto commit = host || buffer.buffer ? 0 : device_commit(backend, bytes);
+        const auto commit = host || buffer.buffer ? 0 : device_commit(backend, padded ? buffer.bytes : bytes);
         if ((host || commit) && !policy.admit_host(host ? bytes : 0, commit, &states))
             return false;
+        if (padded && !buffer.buffer) {
+            buffer.buffer.reset(ggml_backend_buft_alloc_buffer(type, buffer.bytes));
+            if (!buffer.buffer)
+                return false;
+        }
 
         auto group = std::make_unique<UploadGroup>(PrefetchSource::Resident, backend, queue);
         if (buffer.last_use) {

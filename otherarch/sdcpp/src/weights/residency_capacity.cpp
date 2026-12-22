@@ -116,7 +116,8 @@ namespace sd::weights {
                                              ggml_backend_name(request.compute_backend),
                                              available.required_device_bytes / (1024.0 * 1024.0),
                                              available.required_budget_bytes / (1024.0 * 1024.0), device_bytes.c_str(), budget_bytes.c_str());
-        if (budget_allows) {
+        // Retry before execution, when an in-place LoRA merge has not yet written any weights.
+        if (budget_allows && !request.can_retry_with_less_work) {
             LOG_WARN("%s. Continuing with the backend allocation", message.c_str());
             return AllocStatus::Success;
         }
@@ -638,8 +639,9 @@ namespace sd::weights {
                 DeviceMemoryRequest peer{backend, request.owner_id,
                                          pending > SIZE_MAX - missing ? SIZE_MAX : pending + missing,
                                          request.runtime_resident_bytes, limit};
-                peer.quiet       = request.quiet;
-                peer.recoverable = request.recoverable;
+                peer.quiet                    = request.quiet;
+                peer.recoverable              = request.recoverable;
+                peer.can_retry_with_less_work = request.can_retry_with_less_work;
                 const auto status = reserve_device_capacity(peer, {}, preferred_eviction_order, protected_weights, device_memory_error);
                 if (status != AllocStatus::Success) {
                     return status;
