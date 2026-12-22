@@ -13,7 +13,7 @@ Current version indicated by LITEVER below.
 <head>
 	<script id="init-config">
 	/* split: src/config/init-config.js */
-	const LITEVER = 362;
+	const LITEVER = 363;
 	const urlParams = new URLSearchParams(window.location.search);
 	var localflag = urlParams.get('local'); //this will be replaced automatically in embedded kcpp
 	const STORAGE_PREFIX = (localflag?"e_":"")+"kaihordewebui_";
@@ -5351,29 +5351,6 @@ Current version indicated by LITEVER below.
 		.replace(/\\r/g, "\r")
 		.replace(/\[temp_rr_seq\]/g, "\\\\");
 	}
-	/* split: src/utils/misc.js */
-	function replaceStringsInObject(obj, src, tgt) { //recursively traverse an object, replacing all strings with another string
-		if (obj === null || obj === undefined) {
-			return obj;
-		}
-		if (typeof obj === 'string') {
-			return obj.replace(new RegExp(src, 'g'), tgt);
-		}
-		if (Array.isArray(obj)) {
-			return obj.map(item => replaceStringsInObject(item, src, tgt));
-		}
-		if (typeof obj === 'object') {
-			const result = {};
-			for (let key in obj) {
-				if (obj.hasOwnProperty(key)) {
-					result[key] = replaceStringsInObject(obj[key], src, tgt);
-				}
-			}
-			return result;
-		}
-		return obj;
-	}
-
 	/* split: src/utils/dom.js */
 	function get_cursor_position() { //get the caret position in a text
 		let editor = document.getElementById("gametext");
@@ -6712,6 +6689,34 @@ Current version indicated by LITEVER below.
 		}
 		});
 	}
+	function is_named_save_key(objkey)
+	{
+		return /^slot_\d+_(meta|data)$/.test(objkey);
+	}
+	// Both save menus request all slot labels synchronously. Collect missing
+	// markers until the next microtask so each refresh uses one recovery transaction.
+	let pending_save_recovery = [];
+	function flush_save_recovery()
+	{
+		const batch = pending_save_recovery;
+		pending_save_recovery = [];
+		return open_browser_backup_db().then(db => {
+			try {
+				const transaction = db.transaction(STORAGE_PREFIX, "readonly");
+				const store = transaction.objectStore(STORAGE_PREFIX);
+				transaction.onabort = () => batch.forEach(item => item.fallback());
+				batch.forEach(item => {
+					const request = store.get(item.key);
+					request.onsuccess = () => item.complete(request.result);
+				});
+			} finally {
+				db.close();
+			}
+		}).catch(error => {
+			console.warn("Could not read missing save slots", error);
+			batch.forEach(item => item.fallback());
+		});
+	}
 	function indexeddb_load(objkey, defaultvalue) //returns a promise that does not reject, and retrieves key value on resolve
 	{
 		return new Promise((resolve, reject) => {
@@ -6750,6 +6755,33 @@ Current version indicated by LITEVER below.
 			resolve(defaultvalue);
 			return;
 		}
+		// A missing marker may leave a named save in IndexedDB. An empty string
+		// is an explicit local fallback (including deletion) and takes precedence.
+		if(testval === null && is_named_save_key(objkey))
+		{
+			const complete = res => {
+				const value = res && res.value;
+				try {
+					// Another tab may have saved or deleted the slot during the read.
+					const current = localStorage.getItem(STORAGE_PREFIX + objkey);
+					if(current !== null && current !== "offload_to_indexeddb")
+					{
+						resolve(current || defaultvalue);
+						return;
+					}
+					if(current === null && value)
+						localStorage.setItem(STORAGE_PREFIX + objkey, "offload_to_indexeddb");
+				} catch(error) {
+					console.warn("Could not restore local save marker", objkey, error);
+				}
+				if(value)
+					console.log("Recovered save record from IndexedDB after missing localStorage marker:", objkey);
+				resolve(value || defaultvalue);
+			};
+			pending_save_recovery.push({key:objkey, complete, fallback:fallbackResolveLoad});
+			if(pending_save_recovery.length === 1) Promise.resolve().then(flush_save_recovery);
+			return;
+		}
 		if(testval!="offload_to_indexeddb")
 		{
 			console.log(`Value not offloaded to indexeddb! Fallback to localstorage.`);
@@ -6764,6 +6796,7 @@ Current version indicated by LITEVER below.
 			const transaction = db.transaction(STORAGE_PREFIX, "readonly");
 			const store = transaction.objectStore(STORAGE_PREFIX);
 			const getRequest = store.get(objkey);
+			db.close(); // Existing transactions finish before the connection closes.
 			getRequest.onsuccess = () => {
 				let res = getRequest.result;
 				if(res){
@@ -6845,7 +6878,7 @@ Current version indicated by LITEVER below.
 		const backup = { format: "koboldai-lite-browser-backup", version: 1, created: new Date().toISOString(), data: {} };
 		const offloadedKeys = new Set();
 		try {
-			// Match indexeddb_load: only read IndexedDB values for localStorage offload markers.
+			// Local values, including explicit deletions, take precedence over IndexedDB.
 			for(let i = 0; i < localStorage.length; i++)
 			{
 				const key = localStorage.key(i);
@@ -6874,7 +6907,12 @@ Current version indicated by LITEVER below.
 				request.onsuccess = () => {
 					const entries = request.result || [];
 					for(let i = 0; i < entries.length; i++)
-						if(entries[i] && offloadedKeys.has(entries[i].key) && typeof entries[i].value === "string") backup.data[entries[i].key] = entries[i].value;
+					{
+						const entry = entries[i];
+						if(!entry || typeof entry.value !== "string") continue;
+						const orphan = is_named_save_key(entry.key) && entry.value && !Object.prototype.hasOwnProperty.call(backup.data, entry.key);
+						if(offloadedKeys.has(entry.key) || orphan) backup.data[entry.key] = entry.value;
+					}
 					db.close();
 					save_backup_file();
 				};
@@ -7996,14 +8034,63 @@ Current version indicated by LITEVER below.
 			on_error_feedback();
 		});
 	}
+	function create_tool_call_stream()
+	{
+		let entries = [];
+		let active = new Map();
+		let last = null;
+
+		function append(item)
+		{
+			// An explicit ID always wins. Otherwise continue the indicated call.
+			let entry = item.id && entries.find(e => e.call.id === item.id);
+			if(!entry)
+			{
+				entry = item.index == null ? last : active.get(item.index);
+				// Some providers omit indices on the initial batch of calls.
+				if(!entry && item.index != null)
+				{
+					let initial = entries[item.index];
+					if(initial && initial.index == null) entry = initial;
+				}
+				if(!entry || (item.id && entry.call.id))
+				{
+					entry = {call:{type:"function", function:{name:"", arguments:""}}};
+					entries.push(entry);
+				}
+			}
+			last = entry;
+			if(item.index != null) entry.index = item.index;
+			if(entry.index != null) active.set(entry.index, entry);
+
+			let call = entry.call;
+			if(item.id) call.id = item.id;
+			if(item.function)
+			{
+				let name = item.function.name;
+				if(name && name !== call.function.name) call.function.name += name;
+				call.function.arguments += item.function.arguments || "";
+			}
+		}
+
+		function finish()
+		{
+			// Only sort when every call has its own index. Otherwise keep arrival order.
+			if(entries.every(e => active.get(e.index) === e))
+			{
+				entries.sort((a,b) => a.index - b.index);
+			}
+			return entries.map(e => e.call).filter(call => call.id);
+		}
+		return {append, finish};
+	}
 	function oai_api_stream_sse(sub_endpt,submit_payload,submit_headers)
 	{
 		synchro_pending_stream = "";
 		streaming_was_thinking = false;
 		let logprobs_content_arr = [];
 		let stream_usage = null;
-		let pending_toolcall_objs = [];
-		let pending_toolcall_last_obj = null;
+		let tool_stream = create_tool_call_stream();
 		let responses_output_items = [];
 		let responses_stream_error = "";
 		let responses_stream_active = false;
@@ -8266,50 +8353,19 @@ Current version indicated by LITEVER below.
 									streaming_was_thinking = true;
 									synchro_pending_stream += event.data.choices[0].delta.reasoning;
 								}
-								else if(event.data.choices[0].delta && !event.data.choices[0].delta.content && event.data.choices[0].delta.tool_calls && event.data.choices[0].delta.tool_calls.length>0)
-								{
-									//handle tool calls
-									if(pending_toolcall_last_obj==null)
-									{
-										pending_toolcall_last_obj = {};
-									}
-
-									for(let x=0;x<event.data.choices[0].delta.tool_calls.length;++x)
-									{
-										let itm = event.data.choices[0].delta.tool_calls[x];
-
-										//if the incoming tool chunk has a different id, it's the next tool. stash current tool and proceed
-										if ((pending_toolcall_last_obj.id && itm.id && pending_toolcall_last_obj.id != itm.id)) {
-											pending_toolcall_objs.push(pending_toolcall_last_obj);
-											pending_toolcall_last_obj = {};
-										}
-										if (itm.id) {
-											pending_toolcall_last_obj.id = itm.id;
-										}
-										if (itm.function) {
-											if (itm.function.name) {
-												if (!pending_toolcall_last_obj.name) {
-													pending_toolcall_last_obj.name = itm.function.name;
-												}
-												else if (pending_toolcall_last_obj.name != itm.function.name) {
-													pending_toolcall_last_obj.name += itm.function.name;
-												}
-											}
-											if (itm.function.arguments) {
-												if (!pending_toolcall_last_obj.arguments) {
-													pending_toolcall_last_obj.arguments = itm.function.arguments;
-												}
-												else {
-													pending_toolcall_last_obj.arguments += itm.function.arguments;
-												}
-											}
-										}
-									}
-								}
 								else if(event.data.choices[0].reasoning!=null && event.data.choices[0].reasoning!="")
 								{
 									streaming_was_thinking = true;
 									synchro_pending_stream += event.data.choices[0].reasoning;
+								}
+
+								let delta = event.data.choices[0].delta;
+								if(delta && delta.tool_calls)
+								{
+									for(let item of delta.tool_calls)
+									{
+										tool_stream.append(item);
+									}
 								}
 
 								//collect logprobs if detected
@@ -8390,31 +8446,9 @@ Current version indicated by LITEVER below.
 					{
 						synchro_polled_response = cleanup_story_completion(synchro_polled_response);
 					}
-					//cleanup incomplete tool
-					if(pending_toolcall_last_obj && pending_toolcall_last_obj.id)
+					if(last_stop_reason=="tool_calls")
 					{
-						pending_toolcall_objs.push(pending_toolcall_last_obj);
-						pending_toolcall_last_obj = null;
-					}
-					if(last_stop_reason=="tool_calls" && pending_toolcall_objs!=null && pending_toolcall_objs.length>0)
-					{
-						//a tool call was triggered instead
-						synchro_polled_resptoolcalls = [];
-						for(let i=0;i<pending_toolcall_objs.length;++i)
-						{
-							let item = pending_toolcall_objs[i];
-							let tool =
-							{
-								"id": item.id,
-								"type": "function",
-								"function": {
-									"name": item.name,
-									"arguments": item.arguments
-								}
-							};
-							synchro_polled_resptoolcalls.push(tool);
-
-						}
+						synchro_polled_resptoolcalls = tool_stream.finish();
 					}
 					synchro_pending_stream = "";
 					if (last_response_obj==null && (stream_usage || logprobs_content_arr.length>0)) {
@@ -9701,29 +9735,25 @@ Current version indicated by LITEVER below.
 			throw err;
 		})
 	}
-	function mcp_content_has_media(content)
+	function mcp_result_content(response)
 	{
-		if(!Array.isArray(content))
+		let content = response.content;
+		if(Array.isArray(content)) content = content.filter(item => item!=null);
+		if(!content || content.length===0)
 		{
-			return false;
+			return response.structuredContent === undefined ? "" : JSON.stringify(response.structuredContent);
 		}
-		for(let i=0;i<content.length;++i)
+		if(!Array.isArray(content)) return typeof content==="string" ? content : JSON.stringify(content);
+		if(content.some(item => item.type==="image_url" || item.type==="input_audio" ||
+			(item.type==="text" && typeof item.text==="string" && item.text.includes("data:image"))))
 		{
-			let item = content[i];
-			if(!item || typeof item!=="object")
-			{
-				continue;
-			}
-			if(item.type==="image_url" || item.type==="input_audio")
-			{
-				return true;
-			}
-			if(item.type==="text" && typeof item.text==="string" && item.text.indexOf("data:image")!==-1)
-			{
-				return true;
-			}
+			return content;
 		}
-		return false;
+		if(content.every(item => item.type==="text" && typeof item.text==="string"))
+		{
+			return content.map(item => item.text).join("\n");
+		}
+		return JSON.stringify(content);
 	}
 
 	/* split: src/tools/mcp/client.js */
@@ -10096,20 +10126,15 @@ Current version indicated by LITEVER below.
 					// Simulate the tool call in Javascript
 					return TrustedCustomToolCallPromise(customtools[idx],callargs);
 				}).then((result) => {
-					let restype = typeof(result);
-					if(restype==="string" && result.startsWith("data:image"))
+					if(typeof result==="string" && result.startsWith("data:image"))
 					{
-						restype = "image_url";
-						result = {url:result};
+						return [{type:"image_url", image_url:{url:result}}];
 					}
-					if(restype==="undefined") //if the function has no return value, we add one
+					if(result===undefined)
 					{
-						restype = "string";
 						result = "Operation completed successfully";
 					}
-					let content = {type: restype};
-					content[restype] = result;
-					return {"content":[content]};
+					return typeof result==="string" ? result : JSON.stringify(result);
 				});
 			}
 			else
@@ -10123,20 +10148,11 @@ Current version indicated by LITEVER below.
 				MCPToolCallPromise = MCPInit(mcpurl, customHeaders)
 				.then(mcp_client => {
 					return MCPToolCallInternal(mcp_client,callresp.name,callargs);
-				});
+				}).then(mcp_result_content);
 			}
-			MCPToolCallPromise.then(function (response) {
-				if(response.content && response.content.length>0)
-				{
-					let outitems = [];
-					for(let i=0;i<response.content.length;++i)
-					{
-						let tgt = replaceStringsInObject(response.content[i], "&quot;", "\""); //we must remove existing escaped quotes or things break later
-						outitems.push(tgt);
-					}
-					callresp.content = mcp_content_has_media(outitems) ? outitems : JSON.stringify(outitems);
-				}
-				console.log(response);
+			MCPToolCallPromise.then(function (content) {
+				callresp.content = content;
+				console.log(content);
 				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			}).catch(function (error) {
 				// Handle errors
@@ -24083,6 +24099,34 @@ Current version indicated by LITEVER below.
 		}));
 	}
 
+	function oai_append_history(messages, history, responses=false)
+	{
+		for(let turn of history)
+		{
+			if(!turn.myturn && turn.tool_calls)
+			{
+				let prev = messages[messages.length-1];
+				let calls = responses ? turn.tool_calls : oai_clean_chat_tool_calls(turn.tool_calls);
+				if(turn.has_assistant_text && prev && prev.role==="assistant" && !prev.tool_calls)
+				{
+					prev.tool_calls = calls;
+				}
+				else
+				{
+					messages.push({role:"assistant", content:null, tool_calls:calls});
+				}
+			}
+			else if(!turn.myturn && turn.tool_results)
+			{
+				messages.push(turn.tool_results);
+			}
+			else
+			{
+				messages.push({role:turn.myturn ? "user" : (turn.issystem ? "system" : "assistant"), content:turn.msg});
+			}
+		}
+	}
+
 	function oai_clean_chat_tool_calls(tool_calls)
 	{
 		return tool_calls.map(tool_call => ({
@@ -24170,20 +24214,7 @@ Current version indicated by LITEVER below.
 					submit_payload.continue_assistant_turn = true;
 					let mhistory = repack_instruct_history(combinedprompt);
 
-					for(let i=0;i<mhistory.length;++i)
-					{
-						let cturn = { "role": (mhistory[i].myturn?"user":(mhistory[i].issystem?"system":"assistant")), "content": mhistory[i].msg };
-						if(!mhistory[i].myturn && mhistory[i].tool_calls)
-						{
-							cturn.content = null;
-							cturn.tool_calls = oai_clean_chat_tool_calls(mhistory[i].tool_calls);
-						}
-						else if(!mhistory[i].myturn && mhistory[i].tool_results)
-						{
-							cturn = mhistory[i].tool_results;
-						}
-						submit_payload.messages.push(cturn);
-					}
+					oai_append_history(submit_payload.messages, mhistory);
 
 					submit_payload.messages = oai_append_media(submit_payload.messages);
 
@@ -24389,20 +24420,7 @@ Current version indicated by LITEVER below.
 							}
 						}
 
-						for(let i=0;i<mhistory.length;++i)
-						{
-							let cturn = { "role": (mhistory[i].myturn?"user":(mhistory[i].issystem?"system":"assistant")), "content": mhistory[i].msg };
-							if(!mhistory[i].myturn && mhistory[i].tool_calls)
-							{
-								cturn.content = null;
-								cturn.tool_calls = is_oai_responses_selected() ? mhistory[i].tool_calls : oai_clean_chat_tool_calls(mhistory[i].tool_calls);
-							}
-							else if(!mhistory[i].myturn && mhistory[i].tool_results)
-							{
-								cturn = mhistory[i].tool_results;
-							}
-							oai_payload.messages.push(cturn);
-						}
+						oai_append_history(oai_payload.messages, mhistory, is_oai_responses_selected());
 					}
 
 					oai_payload.messages = oai_append_media(oai_payload.messages);
@@ -27384,6 +27402,7 @@ Current version indicated by LITEVER below.
 							poll_in_progress = false;
 						}
 					}
+					let has_assistant_text = false;
 					if (synchro_polled_response != null)
 					{
 						console.log("sync request: handle recv reply");
@@ -27405,7 +27424,9 @@ Current version indicated by LITEVER below.
 							}
 							else
 							{
+								let previous_length = gametext_arr.length;
 								handle_incoming_text(gentxt, genworker, genmdl, genkudos);
+								has_assistant_text = gametext_arr.length > previous_length;
 							}
 						}else{
 							restore_retried_text();
@@ -27422,6 +27443,7 @@ Current version indicated by LITEVER below.
 					{
 						//if valid, execute the tool call and get the result
 						let savedcallobj = {"tool_calls": synchro_polled_resptoolcalls};
+						if(has_assistant_text) savedcallobj.has_assistant_text = true;
 
 						let calltxt = "";
 						if(!(gametext_arr.length>0 && gametext_arr[gametext_arr.length-1].trim().endsWith("{{[OUTPUT]}}")))
@@ -29101,11 +29123,17 @@ Current version indicated by LITEVER below.
 			if(!chatunits[i].myturn && !chatunits[i].issystem && (chatunits[i].msg.includes("tool_call_id") || chatunits[i].msg.includes("tool_calls")))
 			{
 				try {
-					let unsc = unescape_html(chatunits[i].msg);
-					let parsed_payload = JSON.parse(unsc);
-					if(parsed_payload.tool_calls && parsed_payload.tool_calls.length>0)
+					// Only display history is HTML-escaped. Preserve literal entities in raw tool JSON.
+					let msg = chatunits[i].msg;
+					if(/^\s*\{\s*&quot;/.test(msg))
+					{
+						msg = msg.replace(/&(?:amp|lt|gt|quot|#039);/g, unescape_html);
+					}
+					let parsed_payload = JSON.parse(msg);
+					if(Array.isArray(parsed_payload.tool_calls) && parsed_payload.tool_calls.length>0)
 					{
 						chatunits[i].tool_calls = parsed_payload.tool_calls;
+						chatunits[i].has_assistant_text = parsed_payload.has_assistant_text;
 					}
 					else if(parsed_payload.role=="tool")
 					{
@@ -29120,6 +29148,7 @@ Current version indicated by LITEVER below.
 
 	/* split: src/tools/tool-calls.js */
 	var toolcall_waiting_approve = null;
+	var rendered_tool_turns = [];
 	/* split: src/ui/aesthetic/repack.js */
 	function get_trailing_vision_media_start(text, includePendingUploads=false)
 	{
@@ -29143,9 +29172,8 @@ Current version indicated by LITEVER below.
 		return shiftStart;
 	}
 
-	function repact_instruct_turns_beautify_render(chatunits) //display-only formatting; preserve original turns for editing
+	function repact_instruct_turns_beautify_render(chatunits, isPreview=false) //display-only formatting; preserve original turns for editing
 	{
-		toolcall_waiting_approve = null;
 		for(let i=1;i<chatunits.length;++i)
 		{
 			let prev = chatunits[i-1];
@@ -29167,35 +29195,61 @@ Current version indicated by LITEVER below.
 				prev.hide_for_display = prev.msg.trim()=="";
 			}
 		}
+		// The settings preview must leave the live chat's buttons and approval intact.
+		if(isPreview) return chatunits;
+		toolcall_waiting_approve = null;
+		rendered_tool_turns = [];
 		for(let i=0;i<chatunits.length;++i)
 		{
-			if(chatunits[i].tool_calls)
+			let turn = chatunits[i];
+			if(!turn.tool_calls && !turn.tool_results) continue;
+			rendered_tool_turns[i] = turn;
+
+			turn.origmsg = turn.msg;
+			let label = "Received tool call results for ";
+			let name = turn.tool_results && turn.tool_results.name;
+			if(typeof name !== "string") name = "tool";
+			let buttons = `<button type="button" title="View tool details" class="btn btn-primary" style="font-size:12px;padding:2px 4px;margin-left:4px;" onclick="event.stopPropagation();inspect_tool_turn(rendered_tool_turns[${i}])">Info</button>`;
+			if(turn.tool_calls)
 			{
-				chatunits[i].origmsg = chatunits[i].msg;
-				chatunits[i].msg = `<span class="color_lightgreen" style="font-weight:bold;">Made a tool call to ${chatunits[i].tool_calls[0].function.name}</span>`;
+				label = "Made a tool call to ";
+				let first = turn.tool_calls[0];
+				name = (first && first.function && first.function.name) || "Unknown tool";
+				let others = turn.tool_calls.length - 1;
+				if(others > 0) name += ` and ${others} ${others === 1 ? "other" : "others"}`;
 				if(!localsettings.tools_auto_exec && (i==chatunits.length-1 || (i==chatunits.length-2 && chatunits[chatunits.length-1].msg=="")))
 				{
-					toolcall_waiting_approve = {"tool_calls":chatunits[i].tool_calls};
-					let approvebtns = "";
+					label = "Requesting a tool call to ";
+					toolcall_waiting_approve = {tool_calls:turn.tool_calls};
 					if(pending_response_id == "")
 					{
-						approvebtns = `<button type="button" title="Inspect Tool Call" class="btn btn-primary" style="font-size:12px;padding:2px 2px; margin-left:4px;" onclick="inspect_waiting_toolcall()">Inspect</button><button type="button" title="Approve Tool Call" class="btn btn-primary" style="font-size:12px;padding:2px 2px; margin-left:4px;" onclick="execute_waiting_toolcall()">Approve</button>`;
+						buttons += `<button type="button" title="Approve Tool Call" class="btn btn-primary" style="font-size:12px;padding:2px 4px;margin-left:4px;" onclick="execute_waiting_toolcall()">Approve</button>`;
 					}
-					chatunits[i].msg = `<span class="color_lightgreen" style="font-weight:bold;">Requesting a tool call to ${chatunits[i].tool_calls[0].function.name}</span>${approvebtns}`;
 				}
 			}
-			if(chatunits[i].tool_results)
-			{
-				chatunits[i].origmsg = chatunits[i].msg;
-				chatunits[i].msg = `<span class="color_lightgreen" style="font-weight:bold;">Received tool call results for ${chatunits[i].tool_results.name}</span>`;
-			}
+			turn.msg = `<span class="color_lightgreen" style="font-weight:bold;">${label}${escape_html(String(name || "tool"))}</span>${buttons}`;
 		}
 		return chatunits;
 	}
 	/* split: src/tools/tool-calls.js */
-	function inspect_waiting_toolcall()
+	function inspect_tool_turn(turn)
 	{
-		msgbox(toolcall_waiting_approve?JSON.stringify(toolcall_waiting_approve):"No Pending Tool Call","Pending Tool Call");
+		if(turn && turn.tool_calls)
+		{
+			let details = turn.tool_calls.map(call => {
+				if(!call || !call.function) return "Unknown tool\n" + JSON.stringify(call, null, 2);
+				let args = call.function.arguments;
+				try { args = JSON.stringify(JSON.parse(args), null, 2); } catch(e) {}
+				return (call.function.name || "Unknown tool") + (call.id ? " (" + call.id + ")" : "") + "\n" + args;
+			});
+			msgbox(details.join("\n\n"), "Tool Call");
+		}
+		else if(turn && turn.tool_results)
+		{
+			let result = turn.tool_results;
+			let text = typeof result.content==="string" ? result.content : JSON.stringify(result.content, null, 2);
+			msgbox(text, "Tool Result: " + result.name + " (" + result.tool_call_id + ")");
+		}
 	}
 	function execute_waiting_toolcall()
 	{
@@ -29218,12 +29272,12 @@ Current version indicated by LITEVER below.
 		if(processed_msg && processed_msg!="")
 		{
 			processed_msg = replace_noninstruct_placeholders(processed_msg,true,true,countmap);
-			if(localsettings.instruct_has_markdown && has_unmatched_markdown_code_fence(processed_msg))
+			if(localsettings.instruct_has_markdown && !currchatunit.tool_calls && !currchatunit.tool_results)
 			{
-				processed_msg += "```"; //force end code block
-			}
-			if(localsettings.instruct_has_markdown)
-			{
+				if(has_unmatched_markdown_code_fence(processed_msg))
+				{
+					processed_msg += "```"; //force end code block
+				}
 				processed_msg = simpleMarkdown(processed_msg,localsettings.instruct_has_latex);
 			}
 
@@ -32323,7 +32377,7 @@ Current version indicated by LITEVER below.
 		else
 		{
 			chatunits = repack_instruct_history(input);
-			repact_instruct_turns_beautify_render(chatunits);
+			repact_instruct_turns_beautify_render(chatunits, isPreview);
 		}
 
 		let newbodystr = "";
