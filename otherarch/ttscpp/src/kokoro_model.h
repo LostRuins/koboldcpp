@@ -313,6 +313,9 @@ struct kokoro_ubatch {
 };
 
 // ggml grows each scheduler to fit the actual graph. The larger metadata buffers are only needed during graph construction.
+// The kokoro graph is huge with few splits: the scheduler keeps only a quarter of the split allocation (see ggml-backend.cpp).
+extern bool kcpp_kokoro_alloc_hack;
+
 struct kokoro_duration_context : runner_context {
     kokoro_duration_context(kokoro_model * model, int n_threads): runner_context(n_threads), model(model) {};
     ~kokoro_duration_context() {
@@ -333,7 +336,9 @@ struct kokoro_duration_context : runner_context {
     struct ggml_tensor * token_types = nullptr;
 
     void build_schedule() {
+        kcpp_kokoro_alloc_hack = true;
         runner_context::build_schedule(model->max_duration_nodes());
+        kcpp_kokoro_alloc_hack = false;
     }
 };
 
@@ -411,7 +416,9 @@ struct kokoro_context : runner_context {
     struct ggml_tensor * uv_noise_data;
 
     void build_schedule() {
+        kcpp_kokoro_alloc_hack = true;
         runner_context::build_schedule(model->max_gen_nodes());
+        kcpp_kokoro_alloc_hack = false;
     }
 };
 
