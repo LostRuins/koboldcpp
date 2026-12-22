@@ -318,7 +318,7 @@
       {"name": "dit_model_path", "type": "enum", "values": ["acestep-v15-turbo", "acestep-v15-base", "acestep-v15-xl-turbo", "acestep-v15-xl-sft"], "description": "DiT variant in the package; must be installed. Omitted selects from the model filename, falling back to acestep-v15-turbo.", "required": false, "default": "acestep-v15-turbo"}
     ]
   },
-  "ui": {
+)AUDIOCPP_SPEC" R"AUDIOCPP_SPEC(  "ui": {
     "recommended_package": "ace_step_turbo_bf16",
     "tags": [
       "Music",
