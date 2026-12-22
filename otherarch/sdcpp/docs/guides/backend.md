@@ -187,10 +187,11 @@ accepted, subject to the byte checks and configured budgets. Other backends use
 the cap instead of treating such reports as zero free memory. These estimates
 can trigger segmentation, buffer reclamation, or a switch to synchronous loading.
 Multi-GPU layer splitting can plan using the devices' total capacities when
-their current free memory does not leave room for the layout. Required
-allocations within the configured VRAM limit are attempted if the
-estimate still falls short. The warning includes the estimated budget and the
-tracked weight and runtime allocations.
+their current free memory does not leave room for the layout. If the estimate
+still falls short after reclamation, LoRA merging retries with fewer targets
+per graph or fewer weights held on the device. For ordinary weight loads and
+the final attempt to merge a single target and its optional scale, the runtime
+logs a warning and tries the allocation if it fits the configured VRAM limit.
 With `--mmap`, device-backed mappings count toward these budgets at their full
 mapped-file size, once per device buffer even when multiple parameter blocks
 share it. Mappings retained in the loader cache continue to count.
@@ -288,9 +289,9 @@ to `auto`:
 | --- | --- |
 | `auto` | Flash attention when the backend supports it (see probing below), otherwise ordinary attention. Never selects quantized attention. |
 | `flash` | Request flash attention. Unsupported attention operations still fall back to ordinary attention. |
-| `sage` | Automatically select the highest supported CUDA [SageAttention](sage_attention.md) version per diffusion device. |
+| `sage` | Automatically select the highest supported [SageAttention](sage_attention.md) version per CUDA or HIP diffusion device. |
 | `sage1`, `sage2`, `sage2++`, `sage3` | Require a specific [SageAttention version](sage_attention.md) on every diffusion device. |
-| `int8` (alias `i8`) | CUDA [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
+| `int8` (alias `i8`) | CUDA or HIP [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
 | `sol` | CUDA Sol-Attn for compatible diffusion attention layers, with flash attention fallback. |
 | `spark` | CUDA [Spark-Attn](performance.md#spark-attn) for long video sequences. |
 | `off` | Ordinary attention. |
@@ -312,8 +313,7 @@ last setting for the same module or default wins. All SageAttention modes, `int8
 diffusion-only settings. A bare default applies to the diffusion model,
 including the high-noise model, and other modules use `auto`. Assignments such
 as `te=sol` are rejected. Layers that SageAttention or `int8` cannot handle use flash
-attention. Both require CUDA devices on which `auto`
-selects flash attention anyway. The local window attention of the RelayVSR
+attention. Both require a supported CUDA or HIP device. The local window attention of the RelayVSR
 diffusion model keeps its dedicated CUDA window kernel under all SageAttention modes and `int8`,
 because it is faster than quantized attention over gathered, masked tiles. Context creation does not load models, so it
 succeeds even if the selected quantized attention is unavailable on the device

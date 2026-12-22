@@ -145,11 +145,11 @@ namespace sd::dgl::models {
             case SDAttentionType::SAGE:
             case SDAttentionType::SAGE1:
                 name        = type == SDAttentionType::SAGE ? "SageAttention" : "SageAttention1";
-                requirement = "CUDA 12.0+ and SM80 or newer kernels";
+                requirement = "CUDA 12.0+ and SM80 or newer kernels, or HIP RDNA3/3.5/4 WMMA kernels";
                 break;
             case SDAttentionType::SAGE2:
                 name        = "SageAttention2";
-                requirement = "CUDA 12.4+ and SM89 or newer kernels";
+                requirement = "CUDA 12.4+ and SM89 or newer kernels, or HIP RDNA4 FP8 WMMA kernels";
                 break;
             case SDAttentionType::SAGE2_PLUS_PLUS:
                 name        = "SageAttention2++";
@@ -161,7 +161,7 @@ namespace sd::dgl::models {
                 break;
             case SDAttentionType::INT8:
                 name        = "INT8 attention";
-                requirement = "CUDA 12.0+ and SM75 or newer kernels";
+                requirement = "CUDA 12.0+ and SM75 or newer kernels, or HIP RDNA3/3.5/4 WMMA kernels";
                 break;
             default:
                 return true;
@@ -195,7 +195,7 @@ namespace sd::dgl::models {
         if (type != SDAttentionType::SAGE) {
             LOG_INFO("Using %s in the diffusion model; unsupported layers use flash attention", name);
         } else {
-            LOG_INFO("Using SageAttention in the diffusion model; CUDA selects the supported kernel, unsupported layers use flash attention");
+            LOG_INFO("Using SageAttention in the diffusion model; each device selects the supported kernel, unsupported layers use flash attention");
         }
         return true;
     }
@@ -412,7 +412,7 @@ namespace sd::dgl::models {
         } else if (version() == VERSION_FLUX3) {
             params.extra = Flux3DiffusionExtra{present(target_time)};
         } else if (version() == VERSION_QWEN_IMAGE_2_1) {
-            params.extra = QwenImage21DiffusionExtra{&condition.c_token_types, step.qwen_prefix_id};
+            params.extra = QwenImage21DiffusionExtra{&condition.c_token_types, step.prefix_id};
         } else if (sd_version_is_anima(version())) {
             params.extra = AnimaDiffusionExtra{present(condition.c_t5_ids), present(condition.c_t5_weights)};
         } else if (sd_version_is_wan(version())) {
@@ -430,7 +430,7 @@ namespace sd::dgl::models {
         } else if (sd_version_is_minimax_h3(version())) {
             params.extra = MiniMaxH3DiffusionExtra{present(condition.c_token_types), present(condition.c_position_ids),
                                                    present(condition.c_ref_audios), present(condition.c_reference_blocks),
-                                                   options.audio_length, options.video_sigma_shift, options.audio_sigma_shift, step.target_sigma};
+                                                   options.audio_length, options.video_sigma_shift, options.audio_sigma_shift, step.target_sigma, step.prefix_id};
         } else if (sd_version_is_ltxav(version())) {
             params.extra = LTXAVDiffusionExtra{nullptr, present(audio_time), options.audio_length, options.fps,
                                                present(options.video_positions), first(condition.extra_c_crossattns), present(step.mask)};

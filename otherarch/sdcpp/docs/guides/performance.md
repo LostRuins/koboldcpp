@@ -37,8 +37,10 @@ Start with `--attn-type flash` as a baseline. Select one of the following
 modes explicitly to compare it with flash attention. The default `auto` mode
 never selects these kernels.
 
-These modes currently support only the CUDA backend. They require patched
-GGML, CUDA Toolkit 12 or newer and kernels compiled for your GPU.
+These modes require patched GGML and kernels compiled for your GPU. CUDA
+requires Toolkit 12 or newer. HIP supports `sage` and `int8` on RDNA3, RDNA3.5
+and RDNA4 for unmasked attention with head dimensions up to 128. See the
+[HIP support table](sage_attention.md#hip) for version requirements.
 
 | CLI option | Minimum NVIDIA GPU | When to try it |
 | --- | --- | --- |
@@ -63,7 +65,7 @@ Attention quantization is independent of weight quantization. Use `sage1`,
 for both matrix products on supported Blackwell GPUs. Earlier versions use
 INT8 queries and keys with FP16 or FP8 probabilities and values.
 INT8 attention uses 8-bit probabilities and values with INT32 accumulation.
-It can skip fully masked blocks of 64 keys. See the
+On CUDA it can skip fully masked blocks of 64 keys. See the
 [SageAttention guide](sage_attention.md) for kernel selection, mask layouts
 and build instructions.
 

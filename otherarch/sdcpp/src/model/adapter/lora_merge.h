@@ -33,6 +33,8 @@ namespace sd::lora {
         const std::set<std::string>* model_tensor_names = nullptr;
         // Registers a temporary adapter's weights with the residency layer.
         std::function<std::shared_ptr<ModelManager::ResourceHandle>()> adapter_weights;
+        // Residency can retry with fewer weights leased, even for a single-target graph.
+        bool can_reduce_residency = false;
     };
 
     // A weight the residency layer offers for merging: the copy to write and where it computes.

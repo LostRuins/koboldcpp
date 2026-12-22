@@ -38,8 +38,8 @@ namespace sd::weights {
         virtual ~LoraMerge() = default;
         // Commits the copies of each finished group before merging the next, so a reclaim the next
         // merge makes keeps them; reports whether device memory stopped it, and why.
-        virtual bool merge(const std::vector<MergeUnit>& units, const CommitMerged& commit, bool& capacity_failure,
-                           std::string& capacity_error) = 0;
+        virtual bool merge(const std::vector<MergeUnit>& units, const CommitMerged& commit, bool can_reduce_residency,
+                           bool& capacity_failure, std::string& capacity_error) = 0;
         // Later merges start again from the originals.
         virtual void restart() = 0;
         // F32 update bytes one merge graph takes by default; batched merges start from it.

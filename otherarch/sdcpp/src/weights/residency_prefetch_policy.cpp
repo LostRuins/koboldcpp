@@ -315,7 +315,21 @@ namespace sd::weights {
     bool Residency::admit_device(const DeviceAdmission& device) {
         // A speculative upload only reserves space. First-load placement waits until the segment
         // runs, so a rejected upload leaves the weights' home locations unchanged.
-        return reserve_device_capacity(device.request, device.tensors, device.eviction_order, device.protected_params,
+        auto request = device.request;
+        auto* buffer = request.prefetch_buffer;
+        // Small auxiliary tensors can otherwise force a synchronous CUDA free and
+        // allocation when handing a large staging block to the next layer.
+        std::vector<TensorState*> states;
+        if (buffer && sd_backend_is(request.compute_backend, "CUDA") && resolve(device.protected_params, states)) {
+            const size_t padded = compute_backend_alloc_size(states, false);
+            const size_t extra  = padded - std::min(padded, buffer->bytes);
+            if (extra && extra <= buffer->bytes / 64 && extra <= SIZE_MAX - request.pending_allocation_bytes &&
+                padded <= std::min(MAX_WEIGHT_BLOCK_BYTES, ggml_backend_buft_get_max_size(buffer->type))) {
+                request.pending_allocation_bytes += extra;
+                buffer->bytes = padded;
+            }
+        }
+        return reserve_device_capacity(request, device.tensors, device.eviction_order, device.protected_params,
                                        nullptr) == AllocStatus::Success;
     }
 

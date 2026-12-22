@@ -44,6 +44,8 @@ namespace sd::ggml_graph_cut {
         std::vector<std::string> leaf_names;
         std::vector<std::pair<int, std::string>> cut_markers;
         std::vector<Segment> segments;
+        // A scheduling hint only. Bindings may differ on the next execution.
+        mutable size_t full_graph_bytes_hint = 0;
     };
 
     struct PlanCache {

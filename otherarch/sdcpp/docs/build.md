@@ -165,6 +165,8 @@ takes precedence. Non-CUDA builds do not require CUTLASS.
 ## Build with HIPBLAS
 
 Use `-DSD_HIPBLAS=ON` for AMD GPU acceleration through HIP and hipBLAS.
+With patched GGML, compatible RDNA3, RDNA3.5 and RDNA4 targets also include
+[SageAttention and INT8 attention](guides/sage_attention.md#hip).
 Install a compatible AMD GPU driver and the ROCm SDK, including the HIP compiler,
 hipBLAS, rocBLAS, and their development files. See
 [AMD's ROCm installation guide](https://rocm.docs.amd.com/en/latest/install/rocm.html)

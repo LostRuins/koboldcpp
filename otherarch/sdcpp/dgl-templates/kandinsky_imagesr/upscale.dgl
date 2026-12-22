@@ -1,16 +1,32 @@
 # version: 0.0.0
+# model-source: path: "models/diffusion_models/Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors", url: "https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-INT8-ConvRot/resolve/5e70a96166b13154cad9f773d1fc3d66a27f3946/Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors", sha256: 0235bdb16fa3c6c1169975b247f70f52127ceecae76b58399955a2172ddaf084
+# model-source: path: "models/vae/ae.sft", url: "https://huggingface.co/Comfy-Org/Z-Image-Turbo/resolve/6fc90a3b1b653e935a0d175e260736de25b84df5/split_files/vae/ae.safetensors", sha256: afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38
 # docs/models/kandinsky_imagesr.md
+
 var {
-    # @input {"type":"text","label":"Diffusion model"}
-    dit_path = "models/Kandinsky-ImageSR-2.0/transformer/diffusion_pytorch_model.safetensors"
-    # @input {"type":"text","label":"VAE"}
-    vae_path = "models/Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    dit_path = "models/diffusion_models/Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors"
+    # @input {"type":"model","label":"FLUX.1 VAE","category":"vae"}
+    vae_path = "models/vae/ae.sft"
     # @input {"type":"image","label":"Input image"}
-    input_path = "input/input.png"
+    input_path = "assets/ernie_image/turbo_example.png"
     # @output {"label":"Output image","compare":"input_path"}
     output_path = "output/upscale_%05d.png"
-    # @input {"type":"checkbox","label":"Upscale 4x"}
+    # @input {"type":"integer","label":"Scale (1, 2 or 4)","min":1,"max":4}
+    upscale_factor = 2
+    # @input {"type":"integer","label":"Creativity","min":0,"max":8}
+    creativity = 4
+    # Keep existing --dgl-arg upscale_4x=true invocations working.
     upscale_4x = false
+}
+
+fn calibrated_timestep(factor, level) {
+    x1 = tensor::vector([0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.10, 0.118])
+    x2 = tensor::vector([0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.30])
+    x4 = tensor::vector([0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38])
+    levels = [x1, x2, tensor::vector([]), x4][factor - 1]
+    # index_select rejects negative levels instead of counting from the end.
+    return tensor::index_select(levels, axis = 0, indices = [level])[0]
 }
 
 fn double_angle(weight, step) {
@@ -65,13 +81,13 @@ fn upscale_tile(state, index, pixels, geometry, predict, vae, rng, sigmas, windo
 }
 
 fn main() {
+    factor = if upscale_4x { 4 } else { upscale_factor }
+    side = math::ceil_div(1024, factor)
+    timestep = calibrated_timestep(factor, creativity)
     dit = load_dit(dit_path, attn_type = "flash")
     vae = load_vae(vae_path, family = "flux")
-    factor = if upscale_4x { 4 } else { 2 }
-    timestep = if upscale_4x { 0.244 } else { 0.15 }
     input = image::to_f32(image::load(input_path), channels = 3)
     shape = tensor::shape(input)
-    side = math::floor(1024 / factor)
     stride = math::floor(3 * side / 4)
     padded_x = tensor::index_select(input, axis = 0, indices = pad_indices(shape[0], side))
     pixels = tensor::index_select(padded_x, axis = 1, indices = pad_indices(shape[1], side))
