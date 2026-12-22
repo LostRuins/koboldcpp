@@ -66,6 +66,13 @@ class ContextManagementJobs:
     successful result is durable until explicit acknowledgement.
     """
 
+    # Storage ceilings bound growth without evicting checkpoints that may still
+    # be needed to resume a failed/interrupted operation. When a quota is full,
+    # a new artifact is rejected rather than deleting a recovery point.
+    MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+    MAX_NAMESPACE_ARTIFACT_BYTES = 128 * 1024 * 1024
+    MAX_TOTAL_ARTIFACT_BYTES = 512 * 1024 * 1024
+
     ACTIVE_STATES = {"queued", "running", "cancel_requested"}
     TERMINAL_STATES = {"succeeded", "failed", "cancelled", "interrupted", "acknowledged"}
 
@@ -204,7 +211,7 @@ class ContextManagementJobs:
         row = conn.execute(
             "SELECT COUNT(*) AS total, SUM(CASE WHEN stale=0 THEN 1 ELSE 0 END) AS fresh, "
             "SUM(CASE WHEN stale=1 THEN 1 ELSE 0 END) AS stale, "
-            "COALESCE(SUM(LENGTH(artifact_json)),0) AS bytes FROM maintenance_artifacts"
+            "COALESCE(SUM(LENGTH(CAST(artifact_json AS BLOB))),0) AS bytes FROM maintenance_artifacts"
         ).fetchone()
         return {
             "total": int(row["total"] or 0),
@@ -243,6 +250,24 @@ class ContextManagementJobs:
             )
             deleted = int(cursor.rowcount or 0)
         return {"mode": mode, "marked_stale": marked, "deleted": deleted}
+
+    def _prune_expired_artifacts(self, conn: sqlite3.Connection) -> dict[str, int | str]:
+        """Run age retention without bypassing the configured deletion policy.
+
+        The default lifecycle only marks stale artifacts; physical deletion is
+        still opt-in. Acknowledgement may release the operation result, but it
+        must not delete a recovery point that a recent sibling operation can use.
+        """
+        return self._apply_artifact_lifecycle(conn)
+
+    @staticmethod
+    def _configured_storage_limit(name: str, default: int) -> int:
+        try:
+            value = int(os.environ.get(name, str(default)))
+        except (TypeError, ValueError):
+            value = default
+        # Ignore accidental zero/negative settings and unreasonable values.
+        return max(8 * 1024 * 1024, min(value, 16 * 1024 * 1024 * 1024))
 
     @staticmethod
     def _artifact_json(row: sqlite3.Row, *, include_content: bool = False) -> dict[str, Any]:
@@ -726,12 +751,60 @@ class ContextManagementJobs:
         if not isinstance(artifact, dict):
             raise JobError("Compaction artifact must be a JSON object", "artifact_schema_invalid", 400)
         raw = json.dumps(artifact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        if len(raw.encode("utf-8")) > 8 * 1024 * 1024:
-            raise JobError("Compaction artifact exceeds the 8 MiB safety limit", "artifact_too_large", 413)
+        raw_bytes = raw.encode("utf-8")
+        artifact_size = len(raw_bytes)
+        max_artifact = self._configured_storage_limit(
+            "KOBOLDCPP_CONTEXT_ARTIFACT_MAX_BYTES", self.MAX_ARTIFACT_BYTES
+        )
+        max_namespace = self._configured_storage_limit(
+            "KOBOLDCPP_CONTEXT_ARTIFACT_MAX_NAMESPACE_BYTES", self.MAX_NAMESPACE_ARTIFACT_BYTES
+        )
+        max_total = self._configured_storage_limit(
+            "KOBOLDCPP_CONTEXT_ARTIFACT_MAX_TOTAL_BYTES", self.MAX_TOTAL_ARTIFACT_BYTES
+        )
+        if artifact_size > max_artifact:
+            raise JobError(
+                f"Compaction artifact exceeds the configured {max_artifact // (1024 * 1024)} MiB per-artifact limit",
+                "artifact_too_large", 413,
+            )
         import hashlib
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(raw_bytes).hexdigest()
         now = time.time()
         with self._db() as conn:
+            # Apply the configured age policy before checking storage ceilings.
+            # In default mark_stale mode this never physically deletes data.
+            self._apply_artifact_lifecycle(conn)
+            existing = conn.execute(
+                "SELECT LENGTH(CAST(artifact_json AS BLOB)) AS bytes FROM maintenance_artifacts "
+                "WHERE artifact_namespace=? AND artifact_key=? AND input_sha256=?",
+                (artifact_namespace, artifact_key, input_sha256),
+            ).fetchone()
+            replaced_bytes = int(existing["bytes"] or 0) if existing else 0
+            namespace_row = conn.execute(
+                "SELECT COALESCE(SUM(LENGTH(CAST(artifact_json AS BLOB))),0) AS bytes "
+                "FROM maintenance_artifacts WHERE artifact_namespace=?",
+                (artifact_namespace,),
+            ).fetchone()
+            total_row = conn.execute(
+                "SELECT COALESCE(SUM(LENGTH(CAST(artifact_json AS BLOB))),0) AS bytes "
+                "FROM maintenance_artifacts"
+            ).fetchone()
+            namespace_bytes = max(0, int(namespace_row["bytes"] or 0) - replaced_bytes)
+            total_bytes = max(0, int(total_row["bytes"] or 0) - replaced_bytes)
+            if namespace_bytes + artifact_size > max_namespace:
+                raise JobError(
+                    "Compaction checkpoint namespace is at its storage limit "
+                    f"({max_namespace // (1024 * 1024)} MiB). Existing recovery artifacts were retained; "
+                    "start a new maintenance ticket or adjust KOBOLDCPP_CONTEXT_ARTIFACT_MAX_NAMESPACE_BYTES.",
+                    "artifact_namespace_quota_exceeded", 413,
+                )
+            if total_bytes + artifact_size > max_total:
+                raise JobError(
+                    "Compaction checkpoint store is at its global storage limit "
+                    f"({max_total // (1024 * 1024)} MiB). Existing recovery artifacts were retained; "
+                    "review artifact retention or adjust KOBOLDCPP_CONTEXT_ARTIFACT_MAX_TOTAL_BYTES.",
+                    "artifact_store_quota_exceeded", 413,
+                )
             # Any prior version with this logical key becomes stale but remains
             # available by its original input hash for model extraction.
             conn.execute(
@@ -758,13 +831,16 @@ class ContextManagementJobs:
     def artifact_stats(self, artifact_namespace: str) -> dict[str, int]:
         with self._db() as conn:
             rows = conn.execute(
-                "SELECT stage,stale,COUNT(*) AS count FROM maintenance_artifacts WHERE artifact_namespace=? GROUP BY stage,stale",
+                "SELECT stage,stale,COUNT(*) AS count, "
+                "COALESCE(SUM(LENGTH(CAST(artifact_json AS BLOB))),0) AS bytes "
+                "FROM maintenance_artifacts WHERE artifact_namespace=? GROUP BY stage,stale",
                 (artifact_namespace,),
             ).fetchall()
-        result = {"map": 0, "reduce": 0, "continuity": 0, "total": 0, "stale": 0, "fresh": 0}
+        result = {"map": 0, "reduce": 0, "continuity": 0, "total": 0, "stale": 0, "fresh": 0, "bytes": 0}
         for row in rows:
             stage = str(row["stage"])
             count = int(row["count"])
+            result["bytes"] += int(row["bytes"] or 0)
             if stage in {"map", "reduce", "continuity"} and not bool(row["stale"]):
                 result[stage] += count
             result["total"] += count
@@ -878,10 +954,9 @@ class ContextManagementJobs:
                 "UPDATE maintenance_jobs SET status='acknowledged', result_json=NULL, acknowledged_at=?, updated_at=? WHERE operation_id=? AND status='succeeded'",
                 (time.time(), time.time(), operation_id),
             )
-            # Keep the artifact cache while any recent job can still be resumed,
-            # including failed/interrupted siblings that share the same snapshot.
-            # A bounded retention sweep performs eventual cleanup without making
-            # an acknowledgement destroy another job's recovery point.
+            # Apply age retention after acknowledging the verified checkpoint.
+            # The default mark_stale mode is non-destructive; physical deletion
+            # occurs only when the operator explicitly selected delete mode.
             self._prune_expired_artifacts(conn)
         return {"operation_id": operation_id, "status": "acknowledged", "already_acknowledged": False}
 

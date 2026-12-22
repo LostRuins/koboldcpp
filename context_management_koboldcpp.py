@@ -15,6 +15,7 @@ import inspect
 import json
 import re
 import threading
+import time
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import unquote
 
@@ -631,22 +632,50 @@ def make_native_compaction_generator(
             (0.45, 100, 0.98),
         )[min(attempt, 3)]
         temperature, top_k, top_p = sampling
-        result = native_generate(
-            {
-                "prompt": prompt,
-                "memory": "",
-                "max_context_length": int(context_limit),
-                "max_length": int(max_output_tokens),
-                "temperature": temperature,
-                "top_k": top_k,
-                "top_p": top_p,
-                "rep_pen": 1.0,
-                "stop_sequence": [],
-                "ban_eos_token": False,
-                "grammar": grammar,
-            },
-            stream_flag=False,
-        )
+        generation_request = {
+            "prompt": prompt,
+            "memory": "",
+            "max_context_length": int(context_limit),
+            "max_length": int(max_output_tokens),
+            "temperature": temperature,
+            "top_k": top_k,
+            "top_p": top_p,
+            "rep_pen": 1.0,
+            "stop_sequence": [],
+            "ban_eos_token": False,
+            "grammar": grammar,
+        }
+        # A native generation failure (stopreason=-2) can be transient on the
+        # Vulkan path: e.g. vk::CommandBuffer::begin fails while the backend is
+        # recovering. Do not fail the entire durable compaction job immediately.
+        # Retry only this generation, with a short bounded backoff; do not retry
+        # user aborts (stopreason=-1), malformed results, or arbitrary exceptions.
+        retry_delays = (0.5, 1.0, 2.0)
+        native_retry_count = 0
+        native_retry_wait_seconds = 0.0
+        while True:
+            try:
+                result = native_generate(generation_request, stream_flag=False)
+            except Exception as exc:
+                normalized_error = str(exc).lower().replace(" ", "")
+                is_command_buffer_begin = "vk::commandbuffer::begin" in normalized_error
+                if not is_command_buffer_begin or native_retry_count >= len(retry_delays):
+                    raise
+                delay = retry_delays[native_retry_count]
+                native_retry_count += 1
+                native_retry_wait_seconds += delay
+                print(
+                    "[Compaction] Transient Vulkan command-buffer initialization error; "
+                    f"retrying native generation {native_retry_count}/{len(retry_delays)} "
+                    f"after {delay:.1f}s: {exc}",
+                    flush=True,
+                )
+                time.sleep(delay)
+                continue
+            # Native stopreason=-2 is generic and does not identify Vulkan; do
+            # not retry it blindly. Retry only when the Python/native exception
+            # explicitly identifies vk::CommandBuffer::begin above.
+            break
         if not isinstance(result, dict):
             raise RuntimeError("Native generator returned an invalid result")
         return {
@@ -656,6 +685,8 @@ def make_native_compaction_generator(
             "stopreason": result.get("stopreason"),
             "prompt_tokens": result.get("prompt_tokens"),
             "attempt": attempt,
+            "native_retry_count": native_retry_count,
+            "native_retry_wait_seconds": round(native_retry_wait_seconds, 3),
             "max_output_tokens": int(max_output_tokens),
             "temperature": temperature,
             "top_k": top_k,

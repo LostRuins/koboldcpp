@@ -846,7 +846,8 @@ def _result_text(
             for key in (
                 "status", "stopreason", "prompt_tokens", "completion_tokens",
                 "attempt", "max_output_tokens", "temperature", "top_k", "top_p",
-                "grammar_enforced", "grammar_schema",
+                "grammar_enforced", "grammar_schema", "native_retry_count",
+                "native_retry_wait_seconds",
             )
             if key in result
         }
