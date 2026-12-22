@@ -559,9 +559,29 @@ SageAttention2/2++ toolkit and architecture requirements; the INT8 mode needs
 SM75. Capability checks use
 the application's compiled CUDA target as well as the physical device.
 
-CPU, HIP, MUSA, and Vulkan do not implement this NVIDIA-specific kernel. Existing
-model-level capability checks use flash attention for unsupported
-layers; a custom Sage node itself does not silently change algorithms.
+The HIP adapter in `src/core/cuda/hip_sage_attention.cu` registers the same
+operator for wave32 RDNA3, RDNA3.5 and RDNA4 devices. It checks the compiled
+device image for WMMA support at registration. `hip_sage_kernels.cuh` packs
+strided Q/K/V into scheduler workspace, runs online softmax and writes F32
+output directly on the backend stream. The launch sequence is graph capture
+safe. HIP accepts unmasked layers up to head dimension 128 in SageAttention1,
+SageAttention2 (RDNA4 only) and INT8 modes.
+
+For RDNA4 SageAttention2, the HIP scheduler can fuse two single-use
+`RMSNorm -> Mul -> split-half RoPE -> View` chains with the attention node.
+This path handles 128-channel F32 heads. It packs Q directly and recomputes
+rotated K after reducing its channel means, avoiding both rotated F32 buffers.
+The reduction uses the existing 512-token chunks and K workspace. The ordinary
+path remains available when a chain has another consumer, the layout is
+unsupported, or `GGML_CUDA_DISABLE_FUSION` is set to 1.
+
+The FP8 value packer reduces, transposes and quantizes F32 V in one pass for
+eligible grids. For strided sequences above 8192 and up to 16384 padded
+tokens, it processes eight channels per block when there are at least 2048
+channels across all KV heads and batches.
+
+Model-level capability checks use flash attention for unsupported layers.
+A custom Sage node itself does not silently change algorithms.
 
 ## Sol-Attn
 

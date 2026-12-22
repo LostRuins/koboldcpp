@@ -4,18 +4,38 @@ DGL versions of the generation examples are linked below. Edit each script's
 `var` block and follow the [DGL run instructions](../dgl/README.md).
 
 
-`--attn-type sage` (alias `--sage-attn`) enables native CUDA SageAttention in the
+`--attn-type sage` (alias `--sage-attn`) enables native CUDA or HIP SageAttention in the
 diffusion model, including the high-noise diffusion model when present.
 `--attn-type int8` (alias `i8`) enables the [INT8 attention](#int8-attention)
 kernel instead. Python, PyTorch, and Triton are not
 required at build time or runtime.
 
-The sd.cpp CUDA extension registers SageAttention through GGML's generic
-operator API. With `--attn-type sage`, each diffusion device uses the first
-supported row in the table. Specify the version in the first column to force
-that kernel, for example `--attn-type sage2++` or `--attn-type diffusion=sage3`.
+With `--attn-type sage`, each diffusion device selects its highest supported
+version. Specify a version to force that kernel, for example `--attn-type sage2`
+or `--attn-type diffusion=sage3`.
 An unavailable forced version fails at diffusion model load time. Unsupported
 layers on a supported device still fall back to flash attention.
+
+## HIP
+
+Use a [HIP build](../build.md#build-with-hipblas) with patched GGML and a
+matching wave32 GPU target. The compiler must support the corresponding WMMA
+instructions. SageAttention2 also requires FP8 conversion and FP8 WMMA support.
+
+| Option | RDNA3 and RDNA3.5 | RDNA4 (gfx1200, gfx1201) |
+| --- | --- | --- |
+| `sage` | SageAttention1 | SageAttention2 when compiled with FP8 support, otherwise SageAttention1 |
+| `sage1` | INT8 QK, FP16 PV | INT8 QK, FP16 PV |
+| `sage2` | Unavailable | INT8 QK, FP8 PV |
+| `int8` | INT8 QK, INT8 PV | INT8 QK, INT8 PV |
+| `sage2++`, `sage3` | Unavailable | Unavailable |
+
+All HIP modes support unmasked layers with head dimensions 1 through 128.
+They smooth K and quantize Q and K per token. SageAttention2 and INT8
+attention quantize V per channel. INT8 attention also centers V.
+The default `--attn-type auto` keeps the usual flash attention selection.
+
+## CUDA
 
 | Version | GPU and build requirements | Implementation |
 | --- | --- | --- |
@@ -38,7 +58,7 @@ variant and Hopper-specific WGMMA kernel are not implemented here.
 
 ## Build
 
-Use the bundled patched GGML, CUDA Toolkit 12.0 or newer, and an NVIDIA GPU with
+For CUDA, use the bundled patched GGML, CUDA Toolkit 12.0 or newer, and an NVIDIA GPU with
 compute capability 8.0 or newer. Compile kernels for the GPU being used.
 
 ```sh
@@ -47,7 +67,7 @@ cmake --build build --config Release
 ```
 
 No separate SageAttention build option is needed. Upstream GGML builds do not
-support it. A system GGML must include the matching patched API and CUDA
+support it. A system GGML must include the matching patched API and GPU
 backend. Requesting a SageAttention version or `int8` with an unavailable build or diffusion
 device reports an error when the diffusion model loads. Building with CUDA 12.4 selects SageAttention2 on an RTX 4090;
 rebuild with CUDA 12.8 or newer to use SageAttention2++.
@@ -92,9 +112,10 @@ unset.
 
 ## INT8 attention
 
-`--attn-type int8` uses INT8 for both matrix products: per-thread INT8 Q/K as in
-SageAttention, and unsigned 8-bit probabilities times signed INT8 V with INT32
-accumulation. It is selected explicitly; `sage` never chooses it automatically.
+`--attn-type int8` uses signed INT8 queries and keys, then multiplies unsigned
+8-bit probabilities by signed INT8 values with INT32 accumulation. Select it
+explicitly. `sage` never chooses it automatically. See [HIP](#hip) for AMD
+support. The following requirements and features apply to CUDA.
 
 | Property | INT8 attention |
 | --- | --- |

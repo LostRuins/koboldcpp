@@ -40,8 +40,10 @@ struct DeviceMemoryRequest {
     PrefetchBuffer* prefetch_buffer = nullptr;
     // The caller has another fallback; a failure is not reported.
     bool quiet = false;
-    // The caller retries a failure with less work: it is still reported, but not logged as a warning.
+    // Report a failure without logging a warning.
     bool recoverable = false;
+    // A smaller retry is available before execution writes any results.
+    bool can_retry_with_less_work = false;
     // Making room for a demotion releases victims instead of copying them further.
     bool release_only = false;
     // Protected weights a reclaim may release because the caller loads them again; not counted as missing.

@@ -107,10 +107,7 @@ namespace sd::weights {
     }
 
     AllocStatus Residency::merge_loras(const std::vector<TensorState*>& states, LoraMerge& merger) {
-        const auto commit   = [this](const std::vector<TensorState*>& written) { commit_merged(written); };
-        const MergeFn merge = [&](const std::vector<TensorState*>& request, bool& capacity_failure, std::string& capacity_error) {
-            return merger.merge(pending_merges(request), commit, capacity_failure, capacity_error);
-        };
+        const auto commit = [this](const std::vector<TensorState*>& written) { commit_merged(written); };
 
         // Merge pending LoRA versions, then commit them on the copies written. The merge leases the
         // request's weights, so its own reclaim cannot release them. The leases pass to the caller only
@@ -134,7 +131,10 @@ namespace sd::weights {
 #endif
         bool capacity_failure = false;
         std::string capacity_error;
-        bool merged = merge(states, capacity_failure, capacity_error);
+        const auto merge = [&] {
+            return merger.merge(pending_merges(states), commit, true, capacity_failure, capacity_error);
+        };
+        bool merged = merge();
 #ifndef NDEBUG
         // Leased weights survive the merge's own reclaim.
         for (size_t i = 0; merged && i < states.size(); ++i)
@@ -156,7 +156,7 @@ namespace sd::weights {
                 } restore{*this, yielding, use_epoch};
                 capacity_failure = false;
                 capacity_error.clear();
-                merged = merge(states, capacity_failure, capacity_error);
+                merged = merge();
                 if (merged) {
                     const auto restored = ensure_copies(states);
                     if (restored != AllocStatus::Success) {
@@ -173,7 +173,8 @@ namespace sd::weights {
             abandon_merge(states);
             const MergeFn merge_fresh = [&](const auto& batch, bool& failed, std::string& error) {
                 merger.restart();
-                return merge(batch, failed, error);
+                const auto units = pending_merges(batch);
+                return merger.merge(units, commit, units.size() > 1, failed, error);
             };
             const auto status = merge_in_batches(states, merge_fresh, merger.batch_bytes());
             if (status != AllocStatus::Success)

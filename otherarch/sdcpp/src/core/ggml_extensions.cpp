@@ -24,9 +24,11 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group) {
 
 #ifndef SD_USE_UPSTREAM_GGML
 #include "core/cpu/registration.h"
+#include "core/indexed_modulation.h"
 #include "ggml-ext.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
@@ -65,6 +67,35 @@ ggml_ext_op_t sd_ggml_modulate_op() {
         return result;
     }();
     return op;
+}
+
+template <bool Residual>
+static bool indexed_modulation_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 4 || !inputs[0] || !inputs[1] || !inputs[2] || !inputs[3])
+        return false;
+    const auto* x     = inputs[0];
+    const auto* table = inputs[1];
+    const auto* other = inputs[2];
+    const auto* ids   = inputs[3];
+    if (x->type != GGML_TYPE_F32 || !ggml_is_matrix(x) || !ggml_is_contiguous(x) || x->ne[1] > INT_MAX ||
+        table->type != GGML_TYPE_F32 || !ggml_is_matrix(table) || table->ne[0] != x->ne[0] ||
+        table->nb[0] != sizeof(float) || table->nb[1] % sizeof(float) ||
+        ids->type != GGML_TYPE_I32 || !ggml_is_vector(ids) || !ggml_is_contiguous(ids) || ids->ne[0] != x->ne[1] ||
+        other->type != GGML_TYPE_F32 || !ggml_are_same_shape(other, Residual ? x : table) ||
+        (Residual ? !ggml_is_contiguous(other) : (other->nb[0] != sizeof(float) || other->nb[1] != table->nb[1])))
+        return false;
+    out->type = GGML_TYPE_F32;
+    std::memcpy(out->ne, x->ne, sizeof(out->ne));
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_indexed_modulation_op(bool residual) {
+    static const ggml_ext_op_desc mod  = {GGML_EXT_ABI_VERSION, "sd.indexed_modulate.v1", 0, indexed_modulation_infer<false>};
+    static const ggml_ext_op_desc gate = {GGML_EXT_ABI_VERSION, "sd.indexed_residual.v1", 0, indexed_modulation_infer<true>};
+    static const auto mod_op           = ggml_ext_register_op(&mod);
+    static const auto gate_op          = ggml_ext_register_op(&gate);
+    GGML_ASSERT(mod_op && gate_op);
+    return residual ? gate_op : mod_op;
 }
 
 bool sd_ggml_modulate_describe(const ggml_tensor* node) {
