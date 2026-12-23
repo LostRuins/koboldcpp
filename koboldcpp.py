@@ -294,8 +294,9 @@ address_header_formats = [
     {
         "required": ["<|start|>assistant", " to=", "<|message|>", "<|eom|>"],
         "pattern": r'(?s)(?:^|<\|start\|>assistant)\s*to=[^\s<]+<\|message\|>',
-        "tail_start_pattern": r'(?:^|<\|start\|>assistant)\s*to=[^\s<]*$',
-        "tail_message_pattern": r'(?:^|<\|start\|>assistant)\s*to=[^\s<]*',
+        # Keep Muse's full reasoning terminator together while buffering a partial recipient.
+        "tail_start_pattern": r'(?:^|(?:<\|eom\|>)?<\|start\|>assistant)\s*to=[^\s<]*$',
+        "tail_message_pattern": r'(?:^|(?:<\|eom\|>)?<\|start\|>assistant)\s*to=[^\s<]*',
         "tail_message_tag": "<|message|>",
     },
     {
