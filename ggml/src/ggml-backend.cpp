@@ -1272,6 +1272,9 @@ struct ggml_backend_sched {
 
     size_t nodes_capacity; // size of node_backend_ids, leaf_backend_ids and their prev_ copies
 
+    // kcpp: divisor for the split-related allocations, taken from kcpp_kokoro_alloc_hack when the scheduler is created
+    size_t split_alloc_div;
+
     int debug_realloc;
 
     // inputs of the next split read from the backend of the current split before it computes, see ggml_backend_sched_prefetch_inputs
@@ -2474,6 +2477,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     return GGML_STATUS_SUCCESS;
 }
 
+// kcpp: set around the creation of a kokoro scheduler. The kokoro graph is huge but has few splits,
+// so the split-related allocations (node ids and context buffer) are reduced to a quarter, as in 1.126.2.
+// The divisor is stored in the scheduler so later growth in ggml_backend_sched_fit_graph keeps it.
+bool kcpp_kokoro_alloc_hack = false;
+
 // the tensors already in the hash table keep their backend assignment (e.g. ggml_backend_sched_set_tensor_backend) and the backend ids of the previous graph are kept
 // the tensor copies are not kept, the ones created by the split live in the context buffer freed below
 static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t graph_size) {
@@ -2510,7 +2518,7 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
     sched->hv_tensor_requires_copy = requires_copy;
 
     const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
-    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
+    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2/sched->split_alloc_div;
     int ** ids[] = { &sched->node_backend_ids, &sched->leaf_backend_ids, &sched->prev_node_backend_ids, &sched->prev_leaf_backend_ids };
     for (int ** p : ids) {
         *p = (int *) realloc(*p, nodes_size * sizeof(int));
@@ -2520,7 +2528,7 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
     sched->nodes_capacity = nodes_size;
 
     free(sched->context_buffer);
-    sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
+    sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor)/sched->split_alloc_div + ggml_graph_overhead_custom(graph_size, false);
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
     GGML_ASSERT(sched->context_buffer != NULL);
 }
@@ -2565,6 +2573,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
 
+    sched->split_alloc_div = kcpp_kokoro_alloc_hack ? 4 : 1;
     ggml_backend_sched_set_graph_size(sched, graph_size);
 
     sched->graph_size      = 0;
