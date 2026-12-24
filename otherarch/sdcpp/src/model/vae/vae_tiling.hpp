@@ -118,6 +118,19 @@ inline sd::Tensor<float> process_vae_temporal_tiles(const sd::Tensor<float>& inp
     return output;
 }
 
+inline float vae_temporal_weight(const VAETemporalTile& tile, int64_t frame, int64_t tile_frames, int64_t overlap_frames) {
+    auto smootherstep = [](float value) {
+        return value * value * value * (value * (value * 6.f - 15.f) + 10.f);
+    };
+
+    float weight = 1.f;
+    if (!tile.first && frame < overlap_frames)
+        weight *= smootherstep(static_cast<float>(frame + 1) / static_cast<float>(overlap_frames + 1));
+    if (!tile.last && frame >= tile_frames - overlap_frames)
+        weight *= smootherstep(static_cast<float>(tile_frames - frame) / static_cast<float>(overlap_frames + 1));
+    return weight;
+}
+
 template <typename FrameCount, typename FrameOffset, typename Fn>
 inline sd::Tensor<float> process_vae_temporal_tiles_blended(const sd::Tensor<float>& input,
                                                             const VAETemporalTilePlan& plan,
@@ -128,10 +141,6 @@ inline sd::Tensor<float> process_vae_temporal_tiles_blended(const sd::Tensor<flo
     const int64_t overlap_frames = frame_count(plan.overlap);
     std::vector<float> weights(static_cast<size_t>(output_frames), 0.f);
     sd::Tensor<float> output;
-
-    auto smootherstep = [](float value) {
-        return value * value * value * (value * (value * 6.f - 15.f) + 10.f);
-    };
 
     for (const auto& tile : plan.tiles) {
         auto input_tile  = sd::ops::slice(input, 2, tile.start, tile.end);
@@ -172,16 +181,7 @@ inline sd::Tensor<float> process_vae_temporal_tiles_blended(const sd::Tensor<flo
         const int64_t outer        = output.numel() / (inner * output.shape()[2]);
         const int64_t tile_frames  = output_tile.shape()[2];
         for (int64_t frame = 0; frame < tile_frames; ++frame) {
-            float weight = 1.f;
-            if (!tile.first && overlap_frames > 0 && frame < overlap_frames) {
-                weight *= smootherstep(static_cast<float>(frame + 1) /
-                                       static_cast<float>(overlap_frames + 1));
-            }
-            if (!tile.last && overlap_frames > 0 && frame >= tile_frames - overlap_frames) {
-                weight *= smootherstep(static_cast<float>(tile_frames - frame) /
-                                       static_cast<float>(overlap_frames + 1));
-            }
-
+            const float weight         = vae_temporal_weight(tile, frame, tile_frames, overlap_frames);
             const int64_t output_frame = output_start + frame;
             GGML_ASSERT(output_frame >= 0 && output_frame < output_frames);
             weights[static_cast<size_t>(output_frame)] += weight;

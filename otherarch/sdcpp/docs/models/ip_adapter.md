@@ -30,26 +30,26 @@ inside its `output/` directory. See the [Web UI guide](../../examples/server/REA
 
 | Example | Description |
 | --- | --- |
-| [SD 1.5 Classic](../dgl/ip_adapter/ip-adapter-sd1-5.dgl) | Use a reference image with SD 1.5. |
-| [SDXL Classic](../dgl/ip_adapter/ip-adapter-sdxl.dgl) | Use a reference image with SDXL. |
-| [SD 1.5 Plus](../dgl/ip_adapter/ip-adapter-plus-sd1-5.dgl) | Use unpooled CLIP Vision features. |
-| [SDXL with ControlNet](../dgl/ip_adapter/ip-adapter-sdxl-controlnet.dgl) | Combine appearance and pose conditions. |
+| [SD 1.5 Classic](../../dgl-templates/ip_adapter/ip-adapter-sd1-5.dgl) | Use a reference image with SD 1.5. |
+| [SDXL Classic](../../dgl-templates/ip_adapter/ip-adapter-sdxl.dgl) | Use a reference image with SDXL. |
+| [SD 1.5 Plus](../../dgl-templates/ip_adapter/ip-adapter-plus-sd1-5.dgl) | Use unpooled CLIP Vision features. |
+| [SDXL with ControlNet](../../dgl-templates/ip_adapter/ip-adapter-sdxl-controlnet.dgl) | Combine appearance and pose conditions. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\ip_adapter\ip-adapter-sd1-5.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\ip_adapter\ip-adapter-sd1-5.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/ip_adapter/ip-adapter-sd1-5.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/ip_adapter/ip-adapter-sd1-5.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -57,7 +57,7 @@ to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
 
-The [SD 1.5 Classic example](../dgl/ip_adapter/ip-adapter-sd1-5.dgl) loads the
+The [SD 1.5 Classic example](../../dgl-templates/ip_adapter/ip-adapter-sd1-5.dgl) loads the
 image and attention projections from one checkpoint with `ip_adapter::load`.
 `ip_adapter::project` returns the projected image tokens as a tensor.
 `ip_adapter::apply` binds those tokens to one text condition, so the positive

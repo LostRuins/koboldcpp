@@ -48,7 +48,7 @@ namespace sd::dgl::models {
         Tensor<float> encode_vae_latents(const Tensor<float>& input, bool posterior_mode, const std::shared_ptr<RNG>& rng);
         Tensor<float> vae_to_dit_latents(const Tensor<float>& latent);
         Tensor<float> dit_to_vae_latents(const Tensor<float>& latent);
-        Tensor<float> decode_vae_latents(const Tensor<float>& latent, bool decode_video);
+        Tensor<float> decode_vae_latents(const Tensor<float>& latent, bool decode_video, Tensor<uint8_t>* packed = nullptr);
     };
 }
 

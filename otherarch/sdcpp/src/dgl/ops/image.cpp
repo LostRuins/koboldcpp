@@ -269,6 +269,31 @@ namespace sd::dgl::ops {
         return result;
     }
 
+#ifdef SD_USE_WEBP
+    static std::vector<uint8_t> encode_lossless_webp(const uint8_t* pixels, int width, int height, bool alpha) {
+        WebPConfig config{};
+        WebPPicture picture{};
+        if (!WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, 70.f) || !WebPPictureInit(&picture))
+            throw std::runtime_error("cannot initialize WebP encoder");
+        config.lossless = 1;
+        config.exact    = 1;
+        WebPMemoryWriter writer{};
+        WebPMemoryWriterInit(&writer);
+        std::unique_ptr<WebPMemoryWriter, decltype(&WebPMemoryWriterClear)> output(&writer, WebPMemoryWriterClear);
+        std::unique_ptr<WebPPicture, decltype(&WebPPictureFree)> frame(&picture, WebPPictureFree);
+        picture.use_argb    = 1;
+        picture.width       = width;
+        picture.height      = height;
+        picture.writer      = WebPMemoryWrite;
+        picture.custom_ptr  = &writer;
+        const bool imported = alpha ? WebPPictureImportRGBA(&picture, pixels, width * 4)
+                                    : WebPPictureImportRGB(&picture, pixels, width * 3);
+        if (!imported || !WebPEncode(&config, &picture))
+            throw std::runtime_error("cannot encode WebP image");
+        return {writer.mem, writer.mem + writer.size};
+    }
+#endif
+
     std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata, const std::string& format, int quality) {
         const auto image = image_view(input);
         std::vector<uint8_t> bytes;
@@ -284,6 +309,11 @@ namespace sd::dgl::ops {
                 rgb.resize(size_t(image.width) * image.height * 3);
                 for (size_t i = 0; i < rgb.size(); ++i)
                     rgb[i] = image.data[i / 3];
+            }
+            if (quality >= 100) {
+                bytes = encode_lossless_webp(rgb.empty() ? image.data : rgb.data(), image.width, image.height, image.channel == 4);
+                embed_webp_metadata(bytes, metadata);
+                return bytes;
             }
             uint8_t* raw       = nullptr;
             const size_t count = image.channel == 4 ? WebPEncodeRGBA(image.data, image.width, image.height, image.width * 4, float(quality), &raw)

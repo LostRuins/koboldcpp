@@ -1323,6 +1323,7 @@ namespace WAN {
                      SDVersion version                                   = VERSION_WAN2,
                      std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
             : VAE(version, backend, prefix, weight_manager), decode_only(decode_only) {
+            tile_decoder       = TileDecoder::Streaming;
             const auto conv_in = tensor_storage_map.find((prefix.empty() ? "" : prefix + ".") + "decoder.conv1.weight");
             const bool is_2D   = conv_in != tensor_storage_map.end() && conv_in->second.ne[2] > 3;
             LOG_VERBOSE("Wan VAE convolution type: %s", is_2D ? "2D" : "3D");
@@ -1432,9 +1433,8 @@ namespace WAN {
             return static_cast<int>(ae.z_dim);
         }
 
-        ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
-            ggml_cgraph* gf = new_graph_custom(10240 * z_tensor.shape()[2]);
-            ggml_tensor* z  = make_input(z_tensor);
+        ggml_cgraph* build_graph(ggml_tensor* z, bool decode_graph) override {
+            ggml_cgraph* gf = new_graph_custom(10240 * z->ne[2]);
 
             auto runner_ctx = get_context();
 
@@ -1445,8 +1445,8 @@ namespace WAN {
             return gf;
         }
 
-        ggml_cgraph* build_temporal_tile_graph(const sd::Tensor<float>& z_tensor, int chunk_idx, int decode_frames) {
-            ggml_cgraph* gf = new_graph_custom(std::max<size_t>(20480, 10240 * z_tensor.shape()[2]));
+        ggml_cgraph* build_temporal_tile_graph(ggml_tensor* z, const VAETemporalTile& tile, int decode_frames) override {
+            ggml_cgraph* gf = new_graph_custom(std::max<size_t>(20480, 10240 * z->ne[2]));
 
             ae.clear_cache();
 
@@ -1455,11 +1455,9 @@ namespace WAN {
                 ae._feat_map[feat_idx] = feat_cache;
             }
 
-            ggml_tensor* z = make_input(z_tensor);
-
             auto runner_ctx = get_context(gf);
 
-            ggml_tensor* out = ae.decode_tiled_chunk(&runner_ctx, z, chunk_idx, 1,
+            ggml_tensor* out = ae.decode_tiled_chunk(&runner_ctx, z, static_cast<int>(tile.start), 1,
                                                      version == VERSION_WAN2_2_TI2V ? decode_frames : 1);
 
             for (size_t feat_idx = 0; feat_idx < ae._feat_map.size(); feat_idx++) {
@@ -1474,14 +1472,10 @@ namespace WAN {
             return gf;
         }
 
-        sd::Tensor<float> _compute_temporal_tiled(const int n_threads,
-                                                  const sd::Tensor<float>& input,
-                                                  VAETemporalDirection direction,
-                                                  const VAETemporalTilingConfig& config) override {
-            GGML_ASSERT(direction == VAETemporalDirection::DECODE);
+        VAETemporalTilePlan make_decode_plan(int64_t frames, const VAETemporalTilingConfig& config) override {
             VAETemporalTilingConfig stateful_config = config;
             stateful_config.overlap                 = 0;
-            auto plan                               = make_vae_temporal_tile_plan(input.shape()[2], stateful_config);
+            auto plan                               = make_vae_temporal_tile_plan(frames, stateful_config);
 
             if (sd_version_is_wan(version) && !ae.is_2D && plan.tiles.size() > 1 &&
                 plan.tiles.size() <= 3 && plan.tile_frames > 2 &&
@@ -1492,7 +1486,15 @@ namespace WAN {
                 --previous.end;
                 --last.start;
             }
+            return plan;
+        }
 
+        sd::Tensor<float> _compute_temporal_tiled(const int n_threads,
+                                                  const sd::Tensor<float>& input,
+                                                  VAETemporalDirection direction,
+                                                  const VAETemporalTilingConfig& config) override {
+            GGML_ASSERT(direction == VAETemporalDirection::DECODE);
+            auto plan = make_decode_plan(input.shape()[2], config);
             LOG_VERBOSE("Wan VAE stateful temporal tiling: tile_frames=%d, decode_frames=%d, total latent frames=%lld, tiles=%d",
                         plan.tile_frames,
                         version == VERSION_WAN2_2_TI2V && !ae.is_2D ? config.decode_frames : 1,
@@ -1509,7 +1511,7 @@ namespace WAN {
                             (long long)tile.start,
                             (long long)tile.end);
                 auto get_graph = [&]() -> ggml_cgraph* {
-                    return build_temporal_tile_graph(input_tile, static_cast<int>(tile.start), config.decode_frames);
+                    return build_temporal_tile_graph(make_input(input_tile), tile, config.decode_frames);
                 };
                 return restore_trailing_singleton_dims(
                     GGMLRunner::compute(get_graph, n_threads, false),
@@ -1529,7 +1531,7 @@ namespace WAN {
                 input = z.unsqueeze(2);
             }
             auto get_graph = [&]() -> ggml_cgraph* {
-                return build_graph(input.empty() ? z : input, decode_graph);
+                return build_graph(make_input(input.empty() ? z : input), decode_graph);
             };
             auto result = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false),
                                                           input.empty() ? z.dim() : input.dim());

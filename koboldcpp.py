@@ -2964,8 +2964,7 @@ def sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filenam
     lora_apply_mode = 0 # auto
     if imglora_bypath:
         lora_dynamic = 1 << 3 # accept changes at runtime
-        lora_cache   = 1 << 4 if imglora_cached else 0 # cache the preloaded LoRAs
-        lora_apply_mode = lora_dynamic | lora_cache
+        lora_apply_mode = lora_dynamic
 
     max_vram = str((args.sdvramlimit/1024.0) if args.sdvramlimit > 0 else '')
 
@@ -3396,6 +3395,7 @@ def sd_build_gen_payload(genparams):
     kcpp_params = kcpp_params.get("params", {}) if isinstance(kcpp_params, dict) else {}
     kcpp_params = kcpp_params if isinstance(kcpp_params, dict) else {}
     flow_shift = tryparsefloat(kcpp_params.get("flow_shift", genparams.get("flow_shift", None)), None)
+    style_strength = tryparsefloat(kcpp_params.get("style_strength", genparams.get("style_strength", None)), None)
     sample_steps = tryparseint(genparams.get("steps", 20),20)
     width = tryparseint(genparams.get("width", 512),512)
     height = tryparseint(genparams.get("height", 512),512)
@@ -3436,6 +3436,8 @@ def sd_build_gen_payload(genparams):
         distilled_guidance = None # fall back to the default
     if shifted_timestep is not None and (shifted_timestep < 0 or shifted_timestep > 1000):
         shifted_timestep = None # fall back to the default
+    if style_strength is not None and (style_strength < 0 or style_strength > 100):
+        style_strength = None # fall back to the default
     if flow_shift is not None and flow_shift <= 0: # work around sdcpp bug
         flow_shift = None # fall back to the default
     sample_steps = (1 if sample_steps < 1 else (forced_steplimit if sample_steps > forced_steplimit else sample_steps))
@@ -3469,7 +3471,9 @@ def sd_build_gen_payload(genparams):
         "cfg_scale": cfg_scale,
         "distilled_guidance": distilled_guidance,
         "shifted_timestep": shifted_timestep,
+        "force_dgl": bool(tryparseint(genparams.get("force_dgl", 0), 0)) or None,
         "flow_shift": flow_shift,
+        "style_strength": style_strength,
         "sample_steps": sample_steps,
         "width": width,
         "height": height,

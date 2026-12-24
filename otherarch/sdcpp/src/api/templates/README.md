@@ -7,6 +7,7 @@ during configuration.
 
 | Template | Flow |
 | --- | --- |
+| [preload.dgl](preload.dgl) | Load configured generation components into the context cache without inference |
 | [image.dgl](image.dgl) | Text-to-image and ordinary image-to-image |
 | [image_inpaint.dgl](image_inpaint.dgl) | Masked sampling and native inpaint conditioning |
 | [image_edit.dgl](image_edit.dgl) | Native reference-image editing |

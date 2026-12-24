@@ -128,8 +128,8 @@ namespace sd::dgl::models {
         return !has_loras() || attach_loras();
     }
 
-    bool Model::prepare_loras(SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool immediately) {
-        if (!lora_execution_.prepare(*loras_, model_weights, version, backends, module, n_threads, immediately))
+    bool Model::prepare_loras(SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool merge_weights) {
+        if (!lora_execution_.prepare(*loras_, model_weights, version, backends, module, n_threads, merge_weights))
             return false;
         set_weight_adapter(lora_execution_.adapter());
         return true;

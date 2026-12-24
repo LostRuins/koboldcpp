@@ -25,5 +25,5 @@ Prepare an input that already satisfies those constraints to avoid automatic
 alignment. Different encoders may receive different prepared tensors.
 
 See the [editing guide](edit.md), the
-[ControlNet example](../dgl/sd/sd1-5-controlnet.dgl), and the
+[ControlNet example](../../dgl-templates/sd/sd1-5-controlnet.dgl), and the
 [built-in catalog](../dgl-builtins.md) for complete interfaces.

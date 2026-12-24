@@ -210,7 +210,7 @@ EncodeResult T5UniGramTokenizer::EncodeOptimized(const std::string& normalized) 
     return results;
 }
 
-T5UniGramTokenizer::T5UniGramTokenizer(bool is_umt5) {
+T5UniGramTokenizer::T5UniGramTokenizer(bool is_umt5, const std::string& json) {
     add_bos_token = false;
     add_eos_token = true;
 
@@ -244,7 +244,9 @@ T5UniGramTokenizer::T5UniGramTokenizer(bool is_umt5) {
         special_tokens.push_back("<s>");
     }
 
-    if (is_umt5) {
+    if (!json.empty()) {
+        InitializePieces(json);
+    } else if (is_umt5) {
         InitializePieces(load_umt5_tokenizer_json());
     } else {
         InitializePieces(load_t5_tokenizer_json());
