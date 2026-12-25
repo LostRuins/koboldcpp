@@ -7274,7 +7274,8 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                 for n in range(1, len(tag)):
                                     if tokenStr.endswith(tag[:n]) and len(tag[:n]) > len(tail):
                                         tail = tag[:n]
-                        if tail:
+                        # Keep the complete Muse terminator intact even though its suffix starts a GPT-OSS header.
+                        if tail and not any(tokenStr.endswith(pair["end"]) for pair in thinkpairs):
                             think_tag_buf = tail
                             tokenStr = tokenStr[:-len(tail)]
                     # end split think tag handling
