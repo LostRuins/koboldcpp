@@ -81,6 +81,7 @@ std::string mmproj_filename = "";
 std::string draftmodel_filename = "";
 int speculative_chunk_amt = 4; //do it in chunks of this many tokens
 std::atomic<bool> generation_finished;
+std::atomic<int> legacy_stream_id{0}; //stream_id of the legacy generation that last reset the shared stream state
 bool audio_multimodal_supported = false;
 bool vision_multimodal_supported = false;
 float last_process_time = 0;
@@ -7599,6 +7600,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
         top_picks_history.clear();
     }
     early_abort = false;
+    legacy_stream_id = inputs.stream_id; //the stream reader of this request can trust the shared stream state from here on
 
     double init_time = 0, process_time = 0, gen_time = 0;
     timer_start();

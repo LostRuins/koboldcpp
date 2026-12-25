@@ -42,6 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 import shutil
+import itertools
 import subprocess
 import gzip
 import zlib
@@ -253,6 +254,7 @@ start_time = time.time()
 last_req_time = time.time()
 last_non_horde_req_time = time.time()
 currfinishreason = None
+stream_id_counter = itertools.count() # ids that tie a streamed request to its legacy generation
 zenity_recent_dir = os.getcwd()
 zenity_permitted = True
 default_rpc_port = 5551
@@ -531,7 +533,8 @@ class generation_inputs(ctypes.Structure):
                 ("logit_biases", ctypes.POINTER(logit_bias)),
                 ("banned_tokens_len", ctypes.c_int),
                 ("banned_tokens", ctypes.POINTER(ctypes.c_char_p)),
-                ("reasoning_budget", ctypes.c_int)]
+                ("reasoning_budget", ctypes.c_int),
+                ("stream_id", ctypes.c_int)]
 
 class generation_outputs(ctypes.Structure):
     _fields_ = [("status", ctypes.c_int),
@@ -1091,6 +1094,7 @@ def init_library():
     handle.new_token.argtypes = [ctypes.c_int]
     handle.get_stream_count.restype = ctypes.c_int
     handle.has_finished.restype = ctypes.c_bool
+    handle.get_legacy_stream_id.restype = ctypes.c_int
     handle.batch_generate_enabled.restype = ctypes.c_bool
     handle.batch_generate_submit.argtypes = [generation_inputs]
     handle.batch_generate_submit.restype = ctypes.c_int
@@ -2708,6 +2712,7 @@ def generate(genparams, stream_flag=False):
         inputs.banned_tokens[n] = tok.encode("UTF-8")
 
     inputs.reasoning_budget = reasoning_budget
+    inputs.stream_id = genparams.get('_stream_id', 0)
 
     currentusergenkey = genkey
     totalgens += 1
@@ -7210,7 +7215,8 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         incomplete_token_buffer = bytearray()
         async_sleep_short = 0.02
         await asyncio.sleep(0.05) #anti race condition, prevent check from overtaking generate
-        legacy_ready_at = time.monotonic() + 0.3 #the legacy one waits a bit longer
+        legacy_ready_at = time.monotonic() + 0.3 #upper bound for the legacy wait, see below
+        legacy_ready = False
         batch_request_id = genparams.get('_batch_request_id', -1)
         batch_final_result = None
         stopseq_hit = None
@@ -7226,12 +7232,15 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                     await asyncio.sleep(async_sleep_short)
                     continue
                 using_batch_stream = batch_request_id >= 0
-                if not using_batch_stream:
+                if not using_batch_stream and not legacy_ready:
                     # The legacy stream uses a shared buffer that generate has to reset first.
-                    remaining = legacy_ready_at - time.monotonic()
-                    if remaining > 0:
-                        await asyncio.sleep(remaining)
+                    # The native side publishes this request's stream id right after that reset, so start
+                    # reading as soon as it shows up; the fixed delay stays as the upper bound for
+                    # generations that return before resetting anything.
+                    if handle.get_legacy_stream_id() != genparams.get('_stream_id') and time.monotonic() < legacy_ready_at:
+                        await asyncio.sleep(async_sleep_short)
                         continue
+                    legacy_ready = True
                 streamDone = handle.batch_generate_has_finished(batch_request_id) if using_batch_stream else handle.has_finished() #exit next loop on done
                 if streamDone and api_format in (3, 4) and genparams.get('_oai_generation_pending', False):
                     await asyncio.sleep(async_sleep_short) # wait for the request's success/error result
@@ -7726,6 +7735,8 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         try:
             if stream_flag:
+                # lets the legacy stream reader see when this request's own generation has reset the stream state
+                genparams['_stream_id'] = next(stream_id_counter) % 2147483647 + 1
                 tasks.append(self.handle_sse_stream(genparams, api_format))
             generate_task = asyncio.create_task(run_generation())
             tasks.append(generate_task)
