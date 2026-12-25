@@ -102,10 +102,10 @@ ifdef USE_LLGUIDANCE
 CFLAGS += -DLLAMA_USE_LLGUIDANCE
 CXXFLAGS += -DLLAMA_USE_LLGUIDANCE
 LDFLAGS  += -Lllguidance/target/release -lllguidance
-OBJS_FULL += llguidance.o
+OBJS_FULL += common/llguidance.o
 llguidance:
 	git clone --depth=1 --branch v1.2.0 https://github.com/guidance-ai/llguidance.git
-llguidance.o: common/llguidance.cpp llguidance
+common/llguidance.o: common/llguidance.cpp llguidance
 	cd llguidance && cargo build --release
 	$(CXX) $(CXXFLAGS) -Illguidance/target/release -c $< -o $@
 endif
@@ -131,12 +131,12 @@ endif
 CUBLASLD_FLAGS =
 CUBLAS_OBJS =
 
-OBJS_FULL += ggml-alloc.o ggml-cpu-traits.o ggml-quants.o ggml-cpu-quants.o kcpp-quantmapper.o kcpp-repackmapper.o unicode.o unicode-common.o unicode-data.o ggml-threading.o ggml-cpu-cpp.o gguf.o sgemm.o common.o common-json.o speculative.o llama-impl.o sampling.o budget.o kcpputils.o kcppllmutils.o mtmdaudio.o ggml-rpc.o transport.o hash.o
-OBJS_SIMPLE += ggml-alloc.o ggml-cpu-traits.o ggml-quants_noavx2.o ggml-cpu-quants.o kcpp-quantmapper_noavx2.o kcpp-repackmapper_noavx2.o unicode.o unicode-common.o unicode-data.o ggml-threading.o ggml-cpu-cpp.o gguf.o sgemm_noavx2.o common.o common-json.o speculative.o llama-impl.o sampling.o budget.o kcpputils.o kcppllmutils.o mtmdaudio.o ggml-rpc.o transport.o hash.o
-OBJS_SIMPLER += ggml-alloc.o ggml-cpu-traits.o ggml-quants_noavx1.o ggml-cpu-quants.o kcpp-quantmapper_noavx1.o kcpp-repackmapper_noavx1.o unicode.o unicode-common.o unicode-data.o ggml-threading.o ggml-cpu-cpp.o gguf.o sgemm_noavx1.o common.o common-json.o speculative.o llama-impl.o sampling.o budget.o kcpputils.o kcppllmutils.o mtmdaudio.o ggml-rpc.o transport.o hash.o
-OBJS_FAILSAFE += ggml-alloc.o ggml-cpu-traits.o ggml-quants_failsafe.o ggml-cpu-quants.o kcpp-quantmapper_failsafe.o kcpp-repackmapper_failsafe.o unicode.o unicode-common.o unicode-data.o ggml-threading.o ggml-cpu-cpp.o gguf.o sgemm_failsafe.o common.o common-json.o speculative.o llama-impl.o sampling.o budget.o kcpputils.o kcppllmutils.o mtmdaudio.o ggml-rpc.o transport.o hash.o
+OBJS_FULL += ggml/src/ggml-alloc.o ggml/src/ggml-cpu/ggml-cpu-traits.o ggml/src/ggml-quants.o ggml/src/ggml-cpu/ggml-cpu-quants.o ggml/src/ggml-cpu/kcpp-quantmapper.o ggml/src/ggml-cpu/kcpp-repackmapper.o src/unicode.o common/unicode-common.o src/unicode-data.o ggml/src/ggml-threading.o ggml/src/ggml-cpu/ggml-cpu-cpp.o ggml/src/gguf.o ggml/src/ggml-cpu/llamafile/sgemm.o common/common.o common/common-json.o common/speculative.o src/llama-impl.o common/sampling.o common/budget.o otherarch/kcpputils.o otherarch/kcppllmutils.o tools/mtmd/mtmdaudio.o ggml/src/ggml-rpc/ggml-rpc.o ggml/src/ggml-rpc/transport.o kcpp_src/hash.o
+OBJS_SIMPLE += ggml/src/ggml-alloc.o ggml/src/ggml-cpu/ggml-cpu-traits.o ggml/src/ggml-quants_noavx2.o ggml/src/ggml-cpu/ggml-cpu-quants.o ggml/src/ggml-cpu/kcpp-quantmapper_noavx2.o ggml/src/ggml-cpu/kcpp-repackmapper_noavx2.o src/unicode.o common/unicode-common.o src/unicode-data.o ggml/src/ggml-threading.o ggml/src/ggml-cpu/ggml-cpu-cpp.o ggml/src/gguf.o ggml/src/ggml-cpu/llamafile/sgemm_noavx2.o common/common.o common/common-json.o common/speculative.o src/llama-impl.o common/sampling.o common/budget.o otherarch/kcpputils.o otherarch/kcppllmutils.o tools/mtmd/mtmdaudio.o ggml/src/ggml-rpc/ggml-rpc.o ggml/src/ggml-rpc/transport.o kcpp_src/hash.o
+OBJS_SIMPLER += ggml/src/ggml-alloc.o ggml/src/ggml-cpu/ggml-cpu-traits.o ggml/src/ggml-quants_noavx1.o ggml/src/ggml-cpu/ggml-cpu-quants.o ggml/src/ggml-cpu/kcpp-quantmapper_noavx1.o ggml/src/ggml-cpu/kcpp-repackmapper_noavx1.o src/unicode.o common/unicode-common.o src/unicode-data.o ggml/src/ggml-threading.o ggml/src/ggml-cpu/ggml-cpu-cpp.o ggml/src/gguf.o ggml/src/ggml-cpu/llamafile/sgemm_noavx1.o common/common.o common/common-json.o common/speculative.o src/llama-impl.o common/sampling.o common/budget.o otherarch/kcpputils.o otherarch/kcppllmutils.o tools/mtmd/mtmdaudio.o ggml/src/ggml-rpc/ggml-rpc.o ggml/src/ggml-rpc/transport.o kcpp_src/hash.o
+OBJS_FAILSAFE += ggml/src/ggml-alloc.o ggml/src/ggml-cpu/ggml-cpu-traits.o ggml/src/ggml-quants_failsafe.o ggml/src/ggml-cpu/ggml-cpu-quants.o ggml/src/ggml-cpu/kcpp-quantmapper_failsafe.o ggml/src/ggml-cpu/kcpp-repackmapper_failsafe.o src/unicode.o common/unicode-common.o src/unicode-data.o ggml/src/ggml-threading.o ggml/src/ggml-cpu/ggml-cpu-cpp.o ggml/src/gguf.o ggml/src/ggml-cpu/llamafile/sgemm_failsafe.o common/common.o common/common-json.o common/speculative.o src/llama-impl.o common/sampling.o common/budget.o otherarch/kcpputils.o otherarch/kcppllmutils.o tools/mtmd/mtmdaudio.o ggml/src/ggml-rpc/ggml-rpc.o ggml/src/ggml-rpc/transport.o kcpp_src/hash.o
 
-MTMD_CORE_OBJS = mtmd-model.o mtmd-subcontext.o mtmd-graph.o wuffs-image.o
+MTMD_CORE_OBJS = tools/mtmd/mtmd-model.o tools/mtmd/mtmd-subcontext.o tools/mtmd/mtmd-graph.o vendor/wuffs/wuffs-image.o
 
 # OS specific
 ifeq ($(UNAME_S),Linux)
@@ -223,7 +223,7 @@ ifeq ($(UNAME_S),Darwin)
 CFLAGS  += -DGGML_USE_ACCELERATE -DGGML_USE_BLAS -DGGML_BLAS_USE_ACCELERATE
 CXXFLAGS  += -DGGML_USE_ACCELERATE -DGGML_USE_BLAS -DGGML_BLAS_USE_ACCELERATE
 LDFLAGS += -framework Accelerate
-OBJS += ggml-blas.o
+OBJS += ggml/src/ggml-blas/ggml-blas.o
 endif
 endif
 
@@ -242,7 +242,7 @@ OBJS_CUDA_TEMP_INST += \
 ifdef LLAMA_CUBLAS
 CUBLAS_FLAGS = -DGGML_USE_CUDA -I/usr/local/cuda/include -I/opt/cuda/include -I$(CUDA_PATH)/targets/x86_64-linux/include
 CUBLASLD_FLAGS = -lcuda -lcublas -lcudart -lcublasLt -lpthread -ldl -lrt -L/usr/local/cuda/lib64 -L/opt/cuda/lib64 -L$(CUDA_PATH)/targets/x86_64-linux/lib -L$(CUDA_PATH)/lib64/stubs -L/usr/local/cuda/targets/aarch64-linux/lib -L/usr/local/cuda/targets/sbsa-linux/lib -L/usr/lib/wsl/lib
-CUBLAS_OBJS = ggml-cuda.o ggml_v3-cuda.o ggml_v2-cuda.o ggml_v2-cuda-legacy.o
+CUBLAS_OBJS = ggml/src/ggml-cuda/ggml-cuda.o otherarch/ggml_v3-cuda.o otherarch/ggml_v2-cuda.o otherarch/ggml_v2-cuda-legacy.o
 CUBLAS_OBJS += $(patsubst %.cu,%.o,$(filter-out ggml/src/ggml-cuda/ggml-cuda.cu, $(wildcard ggml/src/ggml-cuda/*.cu)))
 CUBLAS_OBJS += $(OBJS_CUDA_TEMP_INST)
 NVCC      = nvcc
@@ -300,13 +300,13 @@ endif
 
 ggml/src/ggml-cuda/%.o: ggml/src/ggml-cuda/%.cu ggml/include/ggml.h ggml/src/ggml-common.h ggml/src/ggml-cuda/common.cuh $(CUDA_GLIBC_COMPAT)
 	$(NVCC) $(NVCCFLAGS) $(subst -Ofast,-O3,$(CXXFLAGS)) $(CUBLAS_FLAGS) $(HIPFLAGS) $(CUBLAS_CXXFLAGS) -Wno-pedantic -c $< -o $@
-ggml-cuda.o: ggml/src/ggml-cuda/ggml-cuda.cu ggml/include/ggml-cuda.h ggml/include/ggml.h ggml/include/ggml-backend.h ggml/src/ggml-backend-impl.h ggml/src/ggml-common.h $(wildcard ggml/src/ggml-cuda/*.cuh) $(CUDA_GLIBC_COMPAT)
+ggml/src/ggml-cuda/ggml-cuda.o: ggml/src/ggml-cuda/ggml-cuda.cu ggml/include/ggml-cuda.h ggml/include/ggml.h ggml/include/ggml-backend.h ggml/src/ggml-backend-impl.h ggml/src/ggml-common.h $(wildcard ggml/src/ggml-cuda/*.cuh) $(CUDA_GLIBC_COMPAT)
 	$(NVCC) $(NVCCFLAGS) $(subst -Ofast,-O3,$(CXXFLAGS)) $(CUBLAS_FLAGS) $(HIPFLAGS) $(CUBLAS_CXXFLAGS) -Wno-pedantic -c $< -o $@
-ggml_v2-cuda.o: otherarch/ggml_v2-cuda.cu otherarch/ggml_v2-cuda.h $(CUDA_GLIBC_COMPAT)
+otherarch/ggml_v2-cuda.o: otherarch/ggml_v2-cuda.cu otherarch/ggml_v2-cuda.h $(CUDA_GLIBC_COMPAT)
 	$(NVCC) $(NVCCFLAGS) $(subst -Ofast,-O3,$(CXXFLAGS)) $(CUBLAS_FLAGS) $(HIPFLAGS) $(CUBLAS_CXXFLAGS) -Wno-pedantic -c $< -o $@
-ggml_v2-cuda-legacy.o: otherarch/ggml_v2-cuda-legacy.cu otherarch/ggml_v2-cuda-legacy.h $(CUDA_GLIBC_COMPAT)
+otherarch/ggml_v2-cuda-legacy.o: otherarch/ggml_v2-cuda-legacy.cu otherarch/ggml_v2-cuda-legacy.h $(CUDA_GLIBC_COMPAT)
 	$(NVCC) $(NVCCFLAGS) $(subst -Ofast,-O3,$(CXXFLAGS)) $(CUBLAS_FLAGS) $(HIPFLAGS) $(CUBLAS_CXXFLAGS) -Wno-pedantic -c $< -o $@
-ggml_v3-cuda.o: otherarch/ggml_v3-cuda.cu otherarch/ggml_v3-cuda.h $(CUDA_GLIBC_COMPAT)
+otherarch/ggml_v3-cuda.o: otherarch/ggml_v3-cuda.cu otherarch/ggml_v3-cuda.h $(CUDA_GLIBC_COMPAT)
 	$(NVCC) $(NVCCFLAGS) $(subst -Ofast,-O3,$(CXXFLAGS)) $(CUBLAS_FLAGS) $(HIPFLAGS) $(CUBLAS_CXXFLAGS) -Wno-pedantic -c $< -o $@
 endif # LLAMA_CUBLAS
 
@@ -369,7 +369,7 @@ ROCM_LIB_DIRS += $(addprefix /usr/lib/,$(ROCM_MULTIARCH))
 endif
 endif
 HIPLDFLAGS  += $(foreach dir,$(ROCM_LIB_DIRS),-L$(dir) -Wl,-rpath=$(dir)) -lhipblas -lamdhip64 -lrocblas
-HIP_OBJS      += ggml-cuda.o ggml_v3-cuda.o ggml_v2-cuda.o ggml_v2-cuda-legacy.o
+HIP_OBJS      += ggml/src/ggml-cuda/ggml-cuda.o otherarch/ggml_v3-cuda.o otherarch/ggml_v2-cuda.o otherarch/ggml_v2-cuda-legacy.o
 HIP_OBJS      += $(patsubst %.cu,%.o,$(filter-out ggml/src/ggml-cuda/ggml-cuda.cu, $(wildcard ggml/src/ggml-cuda/*.cu)))
 HIP_OBJS      += $(OBJS_CUDA_TEMP_INST)
 
@@ -388,17 +388,17 @@ rocm-check:
 	@test -n "$(strip $(GPU_TARGETS))" || { echo "Error: no AMD GPU targets detected. Set GPU_TARGETS (for example gfx1100), or set AMDGPU_ARCH to the matching LLVM amdgpu-arch tool." >&2; exit 1; }
 	@printf '#include <rocblas/rocblas.h>\n#include <hipblas/hipblas.h>\n' | $(CXX) $(CXXFLAGS) $(HIPFLAGS) -x c++ -E - >/dev/null || { echo "Error: ROCm headers are unavailable to $(CXX). Install the matching rocBLAS/hipBLAS development packages, or set ROCM_INCLUDE_PATH to the directory containing rocblas/ and hipblas/." >&2; exit 1; }
 
-$(HIP_OBJS) kcpp_backend_cublas.o: | rocm-check
+$(HIP_OBJS) kcpp_src/kcpp_backend_cublas.o: | rocm-check
 
 ggml/src/ggml-cuda/%.o: ggml/src/ggml-cuda/%.cu ggml/include/ggml.h ggml/src/ggml-common.h ggml/src/ggml-cuda/common.cuh
 	$(HCXX) $(CXXFLAGS) $(HIPFLAGS) $(HIPFLAGS2) -x hip -c -o $@ $<
-ggml-cuda.o: ggml/src/ggml-cuda/ggml-cuda.cu ggml/include/ggml-cuda.h ggml/include/ggml.h ggml/include/ggml-backend.h ggml/src/ggml-backend-impl.h ggml/src/ggml-common.h $(wildcard ggml/src/ggml-cuda/*.cuh)
+ggml/src/ggml-cuda/ggml-cuda.o: ggml/src/ggml-cuda/ggml-cuda.cu ggml/include/ggml-cuda.h ggml/include/ggml.h ggml/include/ggml-backend.h ggml/src/ggml-backend-impl.h ggml/src/ggml-common.h $(wildcard ggml/src/ggml-cuda/*.cuh)
 	$(HCXX) $(CXXFLAGS) $(HIPFLAGS) $(HIPFLAGS2) -x hip -c -o $@ $<
-ggml_v2-cuda.o: otherarch/ggml_v2-cuda.cu otherarch/ggml_v2-cuda.h
+otherarch/ggml_v2-cuda.o: otherarch/ggml_v2-cuda.cu otherarch/ggml_v2-cuda.h
 	$(HCXX) $(CXXFLAGS) $(HIPFLAGS) $(HIPFLAGS2) -x hip -c -o $@ $<
-ggml_v2-cuda-legacy.o: otherarch/ggml_v2-cuda-legacy.cu otherarch/ggml_v2-cuda-legacy.h
+otherarch/ggml_v2-cuda-legacy.o: otherarch/ggml_v2-cuda-legacy.cu otherarch/ggml_v2-cuda-legacy.h
 	$(HCXX) $(CXXFLAGS) $(HIPFLAGS) $(HIPFLAGS2) -x hip -c -o $@ $<
-ggml_v3-cuda.o: otherarch/ggml_v3-cuda.cu otherarch/ggml_v3-cuda.h
+otherarch/ggml_v3-cuda.o: otherarch/ggml_v3-cuda.cu otherarch/ggml_v3-cuda.h
 	$(HCXX) $(CXXFLAGS) $(HIPFLAGS) $(HIPFLAGS2) -x hip -c -o $@ $<
 endif # LLAMA_HIPBLAS
 
@@ -407,34 +407,34 @@ ifdef LLAMA_METAL
 CFLAGS   += -DGGML_USE_METAL -DGGML_METAL_NDEBUG
 CXXFLAGS += -DGGML_USE_METAL
 LDFLAGS  += -framework Foundation -framework Metal -framework MetalKit -framework MetalPerformanceShaders
-OBJS     += ggml-metal.o ggml-metal-device.o ggml-metal-device-m.o ggml-metal-context-m.o ggml-metal-common.o ggml-metal-ops.o ggml-metal-tuning.o ggml-metal-fusion.o
+OBJS     += ggml/src/ggml-metal/ggml-metal.o ggml/src/ggml-metal/ggml-metal-device.o ggml/src/ggml-metal/ggml-metal-device-m.o ggml/src/ggml-metal/ggml-metal-context-m.o ggml/src/ggml-metal/ggml-metal-common.o ggml/src/ggml-metal/ggml-metal-ops.o ggml/src/ggml-metal/ggml-metal-tuning.o ggml/src/ggml-metal/ggml-metal-fusion.o
 
-ggml-metal-common.o: ggml/src/ggml-metal/ggml-metal-common.cpp ggml/src/ggml-metal/ggml-metal-common.h
+ggml/src/ggml-metal/ggml-metal-common.o: ggml/src/ggml-metal/ggml-metal-common.cpp ggml/src/ggml-metal/ggml-metal-common.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-ggml-metal-ops.o: ggml/src/ggml-metal/ggml-metal-ops.cpp ggml/src/ggml-metal/ggml-metal-ops.h
+ggml/src/ggml-metal/ggml-metal-ops.o: ggml/src/ggml-metal/ggml-metal-ops.cpp ggml/src/ggml-metal/ggml-metal-ops.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-ggml-metal-tuning.o: ggml/src/ggml-metal/ggml-metal-tuning.cpp ggml/src/ggml-metal/ggml-metal-tuning.h
+ggml/src/ggml-metal/ggml-metal-tuning.o: ggml/src/ggml-metal/ggml-metal-tuning.cpp ggml/src/ggml-metal/ggml-metal-tuning.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-ggml-metal-fusion.o: ggml/src/ggml-metal/ggml-metal-fusion.cpp ggml/src/ggml-metal/ggml-metal-fusion.h
+ggml/src/ggml-metal/ggml-metal-fusion.o: ggml/src/ggml-metal/ggml-metal-fusion.cpp ggml/src/ggml-metal/ggml-metal-fusion.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-ggml-metal.o: ggml/src/ggml-metal/ggml-metal.cpp
+ggml/src/ggml-metal/ggml-metal.o: ggml/src/ggml-metal/ggml-metal.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-ggml-metal-device.o: ggml/src/ggml-metal/ggml-metal-device.cpp
+ggml/src/ggml-metal/ggml-metal-device.o: ggml/src/ggml-metal/ggml-metal-device.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-ggml-metal-device-m.o: ggml/src/ggml-metal/ggml-metal-device.m ggml/src/ggml-metal/ggml-metal-impl.h ggml/include/ggml-metal.h ggml/src/ggml-common.h
+ggml/src/ggml-metal/ggml-metal-device-m.o: ggml/src/ggml-metal/ggml-metal-device.m ggml/src/ggml-metal/ggml-metal-impl.h ggml/include/ggml-metal.h ggml/src/ggml-common.h
 	@echo "== Preparing Metal kernel resources =="
 	@mkdir -p kernels
 	@cp ggml/src/ggml-metal/kernels/*.metal ggml/src/ggml-metal/kernels/*.h kernels/
 	@cp ggml/src/ggml-common.h ggml/src/ggml-metal/ggml-metal-impl.h kernels/
 	$(CC) $(CFLAGS) -c $< -o $@
 
-ggml-metal-context-m.o: ggml/src/ggml-metal/ggml-metal-context.m ggml/src/ggml-metal/ggml-metal-impl.h ggml/include/ggml-metal.h
+ggml/src/ggml-metal/ggml-metal-context-m.o: ggml/src/ggml-metal/ggml-metal-context.m ggml/src/ggml-metal/ggml-metal-impl.h ggml/include/ggml-metal.h
 	$(CC) $(CFLAGS) -c $< -o $@
 endif # LLAMA_METAL
 
@@ -548,7 +548,7 @@ endif
 endif
 endif
 
-KCPP_VK_OBJECT = $(if $(NO_VULKAN_EXTENSIONS),ggml-vulkan-noext.o,ggml-vulkan.o)
+KCPP_VK_OBJECT = $(if $(NO_VULKAN_EXTENSIONS),ggml/src/ggml-vulkan/ggml-vulkan-noext.o,ggml/src/ggml-vulkan/ggml-vulkan.o)
 VKGEN_DIR = ggml/src/ggml-vulkan/vulkan-shaders
 VKGEN_HPP = ggml/src/ggml-vulkan-shaders.hpp
 VKGEN_CPP = ggml/src/ggml-vulkan-shaders.cpp
@@ -578,181 +578,181 @@ $(info )
 # Build library
 #
 
-ggml.o: ggml/src/ggml.c ggml/include/ggml.h
+ggml/src/ggml.o: ggml/src/ggml.c ggml/include/ggml.h
 	$(CC)  $(CFLAGS) $(FULLCFLAGS) -c $< -o $@
-ggml_v4_failsafe.o: ggml/src/ggml.c ggml/include/ggml.h
+ggml/src/ggml_v4_failsafe.o: ggml/src/ggml.c ggml/include/ggml.h
 	$(CC)  $(CFLAGS) $(NONECFLAGS) -c $< -o $@
-ggml_v4_noavx2.o: ggml/src/ggml.c ggml/include/ggml.h
+ggml/src/ggml_v4_noavx2.o: ggml/src/ggml.c ggml/include/ggml.h
 	$(CC)  $(CFLAGS) $(SIMPLECFLAGS) -c $< -o $@
-ggml_v4_cublas.o: ggml/src/ggml.c ggml/include/ggml.h
+ggml/src/ggml_v4_cublas.o: ggml/src/ggml.c ggml/include/ggml.h
 	$(CC)  $(CFLAGS) $(FULLCFLAGS) $(CUBLAS_FLAGS) $(HIPFLAGS) -c $< -o $@
-ggml_v4_vulkan.o: ggml/src/ggml.c ggml/include/ggml.h
+ggml/src/ggml_v4_vulkan.o: ggml/src/ggml.c ggml/include/ggml.h
 	$(CC)  $(CFLAGS) $(FULLCFLAGS) $(VULKAN_FLAGS) -c $< -o $@
-ggml_v4_vulkan_noavx2.o: ggml/src/ggml.c ggml/include/ggml.h
+ggml/src/ggml_v4_vulkan_noavx2.o: ggml/src/ggml.c ggml/include/ggml.h
 	$(CC)  $(CFLAGS) $(SIMPLECFLAGS) $(VULKAN_FLAGS) -c $< -o $@
-ggml_v4_vulkan_failsafe.o: ggml/src/ggml.c ggml/include/ggml.h
+ggml/src/ggml_v4_vulkan_failsafe.o: ggml/src/ggml.c ggml/include/ggml.h
 	$(CC)  $(CFLAGS) $(NONECFLAGS) $(VULKAN_FLAGS) -c $< -o $@
 
 # addon cpu files
-ggml-cpu.o: ggml/src/ggml-cpu/ggml-cpu.c ggml/include/ggml-cpu.h
+ggml/src/ggml-cpu/ggml-cpu.o: ggml/src/ggml-cpu/ggml-cpu.c ggml/include/ggml-cpu.h
 	$(CC)  $(CFLAGS) $(FULLCFLAGS) -c $< -o $@
-ggml-cpu_v4_failsafe.o: ggml/src/ggml-cpu/ggml-cpu.c ggml/include/ggml-cpu.h
+ggml/src/ggml-cpu/ggml-cpu_v4_failsafe.o: ggml/src/ggml-cpu/ggml-cpu.c ggml/include/ggml-cpu.h
 	$(CC)  $(CFLAGS) $(NONECFLAGS) -c $< -o $@
-ggml-cpu_v4_noavx2.o: ggml/src/ggml-cpu/ggml-cpu.c ggml/include/ggml-cpu.h
+ggml/src/ggml-cpu/ggml-cpu_v4_noavx2.o: ggml/src/ggml-cpu/ggml-cpu.c ggml/include/ggml-cpu.h
 	$(CC)  $(CFLAGS) $(SIMPLECFLAGS) -c $< -o $@
-ggml-binops.o: ggml/src/ggml-cpu/binary-ops.cpp ggml/src/ggml-cpu/binary-ops.h ggml/src/ggml-cpu/common.h
+ggml/src/ggml-cpu/ggml-binops.o: ggml/src/ggml-cpu/binary-ops.cpp ggml/src/ggml-cpu/binary-ops.h ggml/src/ggml-cpu/common.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-ggml-unops.o: ggml/src/ggml-cpu/unary-ops.cpp ggml/src/ggml-cpu/unary-ops.h ggml/src/ggml-cpu/common.h
+ggml/src/ggml-cpu/ggml-unops.o: ggml/src/ggml-cpu/unary-ops.cpp ggml/src/ggml-cpu/unary-ops.h ggml/src/ggml-cpu/common.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-ggml-ops.o: ggml/src/ggml-cpu/ops.cpp ggml/src/ggml-cpu/ops.h
+ggml/src/ggml-cpu/ggml-ops.o: ggml/src/ggml-cpu/ops.cpp ggml/src/ggml-cpu/ops.h
 	$(CXX) $(CXXFLAGS) $(FULLCFLAGS) -c $< -o $@
-ggml-ops-noavx2.o: ggml/src/ggml-cpu/ops.cpp ggml/src/ggml-cpu/ops.h
+ggml/src/ggml-cpu/ggml-ops-noavx2.o: ggml/src/ggml-cpu/ops.cpp ggml/src/ggml-cpu/ops.h
 	$(CXX) $(CXXFLAGS) $(SIMPLECFLAGS) -c $< -o $@
-ggml-ops-failsafe.o: ggml/src/ggml-cpu/ops.cpp ggml/src/ggml-cpu/ops.h
+ggml/src/ggml-cpu/ggml-ops-failsafe.o: ggml/src/ggml-cpu/ops.cpp ggml/src/ggml-cpu/ops.h
 	$(CXX) $(CXXFLAGS) $(NONECFLAGS) -c $< -o $@
-ggml-vec.o: ggml/src/ggml-cpu/vec.cpp ggml/src/ggml-cpu/vec.h
+ggml/src/ggml-cpu/ggml-vec.o: ggml/src/ggml-cpu/vec.cpp ggml/src/ggml-cpu/vec.h
 	$(CXX) $(CXXFLAGS) $(FULLCFLAGS) -c $< -o $@
-ggml-vec-noavx2.o: ggml/src/ggml-cpu/vec.cpp ggml/src/ggml-cpu/vec.h
+ggml/src/ggml-cpu/ggml-vec-noavx2.o: ggml/src/ggml-cpu/vec.cpp ggml/src/ggml-cpu/vec.h
 	$(CXX) $(CXXFLAGS) $(SIMPLECFLAGS) -c $< -o $@
-ggml-vec-failsafe.o: ggml/src/ggml-cpu/vec.cpp ggml/src/ggml-cpu/vec.h
+ggml/src/ggml-cpu/ggml-vec-failsafe.o: ggml/src/ggml-cpu/vec.cpp ggml/src/ggml-cpu/vec.h
 	$(CXX) $(CXXFLAGS) $(NONECFLAGS) -c $< -o $@
-ggml-tiled.o: ggml/src/ggml-cpu/tiled/tiled.cpp ggml/src/ggml-cpu/tiled/tiled.h ggml/src/ggml-cpu/tiled/tiled-kernel.h
+ggml/src/ggml-cpu/tiled/ggml-tiled.o: ggml/src/ggml-cpu/tiled/tiled.cpp ggml/src/ggml-cpu/tiled/tiled.h ggml/src/ggml-cpu/tiled/tiled-kernel.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-ggml-tiled-kernel.o: ggml/src/ggml-cpu/tiled/tiled-kernel.cpp ggml/src/ggml-cpu/tiled/tiled-kernel.h
+ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o: ggml/src/ggml-cpu/tiled/tiled-kernel.cpp ggml/src/ggml-cpu/tiled/tiled-kernel.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 #quants
-ggml-quants.o: ggml/src/ggml-quants.c ggml/include/ggml.h ggml/src/ggml-quants.h ggml/src/ggml-common.h
+ggml/src/ggml-quants.o: ggml/src/ggml-quants.c ggml/include/ggml.h ggml/src/ggml-quants.h ggml/src/ggml-common.h
 	$(CC)  $(CFLAGS) $(FULLCFLAGS) -c $< -o $@
-ggml-quants_noavx2.o: ggml/src/ggml-quants.c ggml/include/ggml.h ggml/src/ggml-quants.h ggml/src/ggml-common.h
+ggml/src/ggml-quants_noavx2.o: ggml/src/ggml-quants.c ggml/include/ggml.h ggml/src/ggml-quants.h ggml/src/ggml-common.h
 	$(CC)  $(CFLAGS) $(SIMPLECFLAGS) -c $< -o $@
-ggml-quants_noavx1.o: ggml/src/ggml-quants.c ggml/include/ggml.h ggml/src/ggml-quants.h ggml/src/ggml-common.h
+ggml/src/ggml-quants_noavx1.o: ggml/src/ggml-quants.c ggml/include/ggml.h ggml/src/ggml-quants.h ggml/src/ggml-common.h
 	$(CC)  $(CFLAGS) $(SIMPLERCFLAGS) -c $< -o $@
-ggml-quants_failsafe.o: ggml/src/ggml-quants.c ggml/include/ggml.h ggml/src/ggml-quants.h ggml/src/ggml-common.h
+ggml/src/ggml-quants_failsafe.o: ggml/src/ggml-quants.c ggml/include/ggml.h ggml/src/ggml-quants.h ggml/src/ggml-common.h
 	$(CC)  $(CFLAGS) $(NONECFLAGS) -c $< -o $@
 
 #cpu quants
-ggml-cpu-quants.o: ggml/src/ggml-cpu/quants.c ggml/include/ggml.h ggml/src/ggml-cpu/quants.h ggml/src/ggml-common.h
+ggml/src/ggml-cpu/ggml-cpu-quants.o: ggml/src/ggml-cpu/quants.c ggml/include/ggml.h ggml/src/ggml-cpu/quants.h ggml/src/ggml-common.h
 	$(CC)  $(CFLAGS) -c $< -o $@
-kcpp-quantmapper.o: ggml/src/ggml-cpu/kcpp-quantmapper.c
+ggml/src/ggml-cpu/kcpp-quantmapper.o: ggml/src/ggml-cpu/kcpp-quantmapper.c
 	$(CC)  $(CFLAGS) $(FULLCFLAGS) -c $< -o $@
-kcpp-quantmapper_noavx2.o: ggml/src/ggml-cpu/kcpp-quantmapper.c
+ggml/src/ggml-cpu/kcpp-quantmapper_noavx2.o: ggml/src/ggml-cpu/kcpp-quantmapper.c
 	$(CC)  $(CFLAGS) $(SIMPLECFLAGS) -c $< -o $@
-kcpp-quantmapper_noavx1.o: ggml/src/ggml-cpu/kcpp-quantmapper.c
+ggml/src/ggml-cpu/kcpp-quantmapper_noavx1.o: ggml/src/ggml-cpu/kcpp-quantmapper.c
 	$(CC)  $(CFLAGS) $(SIMPLERCFLAGS) -c $< -o $@
-kcpp-quantmapper_failsafe.o: ggml/src/ggml-cpu/kcpp-quantmapper.c
+ggml/src/ggml-cpu/kcpp-quantmapper_failsafe.o: ggml/src/ggml-cpu/kcpp-quantmapper.c
 	$(CC)  $(CFLAGS) $(NONECFLAGS) -c $< -o $@
 
 #aarch64 repack
-ggml-repack.o: ggml/src/ggml-cpu/repack.cpp ggml/include/ggml.h ggml/src/ggml-cpu/repack.h
+ggml/src/ggml-cpu/ggml-repack.o: ggml/src/ggml-cpu/repack.cpp ggml/include/ggml.h ggml/src/ggml-cpu/repack.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-kcpp-repackmapper.o: ggml/src/ggml-cpu/kcpp-repackmapper.cpp
+ggml/src/ggml-cpu/kcpp-repackmapper.o: ggml/src/ggml-cpu/kcpp-repackmapper.cpp
 	$(CXX) $(CXXFLAGS) $(FULLCFLAGS) -c $< -o $@
-kcpp-repackmapper_noavx2.o: ggml/src/ggml-cpu/kcpp-repackmapper.cpp
+ggml/src/ggml-cpu/kcpp-repackmapper_noavx2.o: ggml/src/ggml-cpu/kcpp-repackmapper.cpp
 	$(CXX) $(CXXFLAGS) $(SIMPLECFLAGS) -c $< -o $@
-kcpp-repackmapper_noavx1.o: ggml/src/ggml-cpu/kcpp-repackmapper.cpp
+ggml/src/ggml-cpu/kcpp-repackmapper_noavx1.o: ggml/src/ggml-cpu/kcpp-repackmapper.cpp
 	$(CXX) $(CXXFLAGS) $(SIMPLERCFLAGS) -c $< -o $@
-kcpp-repackmapper_failsafe.o: ggml/src/ggml-cpu/kcpp-repackmapper.cpp
+ggml/src/ggml-cpu/kcpp-repackmapper_failsafe.o: ggml/src/ggml-cpu/kcpp-repackmapper.cpp
 	$(CXX) $(CXXFLAGS) $(NONECFLAGS) -c $< -o $@
 
 #sgemm
-sgemm.o: ggml/src/ggml-cpu/llamafile/sgemm.cpp ggml/src/ggml-cpu/llamafile/sgemm.h ggml/include/ggml.h
+ggml/src/ggml-cpu/llamafile/sgemm.o: ggml/src/ggml-cpu/llamafile/sgemm.cpp ggml/src/ggml-cpu/llamafile/sgemm.h ggml/include/ggml.h
 	$(CXX) $(CXXFLAGS) $(FULLCFLAGS) -c $< -o $@
-sgemm_noavx2.o: ggml/src/ggml-cpu/llamafile/sgemm.cpp ggml/src/ggml-cpu/llamafile/sgemm.h ggml/include/ggml.h
+ggml/src/ggml-cpu/llamafile/sgemm_noavx2.o: ggml/src/ggml-cpu/llamafile/sgemm.cpp ggml/src/ggml-cpu/llamafile/sgemm.h ggml/include/ggml.h
 	$(CXX) $(CXXFLAGS) $(SIMPLECFLAGS) -c $< -o $@
-sgemm_noavx1.o: ggml/src/ggml-cpu/llamafile/sgemm.cpp ggml/src/ggml-cpu/llamafile/sgemm.h ggml/include/ggml.h
+ggml/src/ggml-cpu/llamafile/sgemm_noavx1.o: ggml/src/ggml-cpu/llamafile/sgemm.cpp ggml/src/ggml-cpu/llamafile/sgemm.h ggml/include/ggml.h
 	$(CXX) $(CXXFLAGS) $(SIMPLERCFLAGS) -c $< -o $@
-sgemm_failsafe.o: ggml/src/ggml-cpu/llamafile/sgemm.cpp ggml/src/ggml-cpu/llamafile/sgemm.h ggml/include/ggml.h
+ggml/src/ggml-cpu/llamafile/sgemm_failsafe.o: ggml/src/ggml-cpu/llamafile/sgemm.cpp ggml/src/ggml-cpu/llamafile/sgemm.h ggml/include/ggml.h
 	$(CXX) $(CXXFLAGS) $(NONECFLAGS) -c $< -o $@
 
 #there's no intrinsics or special gpu ops used here, so we can have a universal object
-ggml-alloc.o: ggml/src/ggml-alloc.c ggml/include/ggml.h ggml/include/ggml-alloc.h
+ggml/src/ggml-alloc.o: ggml/src/ggml-alloc.c ggml/include/ggml.h ggml/include/ggml-alloc.h
 	$(CC)  $(CFLAGS) -c $< -o $@
-mtmd.o: tools/mtmd/mtmd.cpp tools/mtmd/mtmd.h
+tools/mtmd/mtmd.o: tools/mtmd/mtmd.cpp tools/mtmd/mtmd.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-wuffs-image.o: vendor/wuffs/wuffs-image.c vendor/wuffs/wuffs-image.h
+vendor/wuffs/wuffs-image.o: vendor/wuffs/wuffs-image.c vendor/wuffs/wuffs-image.h
 	$(CC) $(CFLAGS) -c $< -o $@
-mtmd-helper.o: tools/mtmd/mtmd-helper.cpp tools/mtmd/mtmd-helper.h vendor/wuffs/wuffs-image.h
+tools/mtmd/mtmd-helper.o: tools/mtmd/mtmd-helper.cpp tools/mtmd/mtmd-helper.h vendor/wuffs/wuffs-image.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-mtmd-helper-gen.o: tools/mtmd/mtmd-helper-gen.cpp tools/mtmd/mtmd-helper-common.h
+tools/mtmd/mtmd-helper-gen.o: tools/mtmd/mtmd-helper-gen.cpp tools/mtmd/mtmd-helper-common.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-mtmd-image.o: tools/mtmd/mtmd-image.cpp tools/mtmd/mtmd-image.h
+tools/mtmd/mtmd-image.o: tools/mtmd/mtmd-image.cpp tools/mtmd/mtmd-image.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-hash.o: kcpp_src/hash.cpp vendor/hash/hash.cpp vendor/hash/hash.h vendor/hash/sha256/sha256.c vendor/hash/sha256/sha256.h vendor/hash/rotate-bits/rotate-bits.h
+kcpp_src/hash.o: kcpp_src/hash.cpp vendor/hash/hash.cpp vendor/hash/hash.h vendor/hash/sha256/sha256.c vendor/hash/sha256/sha256.h vendor/hash/rotate-bits/rotate-bits.h
 	$(CXX) $(CXXFLAGS) -I./vendor/hash -c $< -o $@
-unicode-common.o: common/unicode.cpp common/unicode.h
+common/unicode-common.o: common/unicode.cpp common/unicode.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-unicode.o: src/unicode.cpp src/unicode.h
+src/unicode.o: src/unicode.cpp src/unicode.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-unicode-data.o: src/unicode-data.cpp src/unicode-data.h
+src/unicode-data.o: src/unicode-data.cpp src/unicode-data.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-ggml-cpu-traits.o: ggml/src/ggml-cpu/traits.cpp ggml/src/ggml-cpu/traits.h ggml/include/ggml.h
+ggml/src/ggml-cpu/ggml-cpu-traits.o: ggml/src/ggml-cpu/traits.cpp ggml/src/ggml-cpu/traits.h ggml/include/ggml.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-ggml-threading.o: ggml/src/ggml-threading.cpp ggml/include/ggml.h
+ggml/src/ggml-threading.o: ggml/src/ggml-threading.cpp ggml/include/ggml.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-ggml-cpu-cpp.o: ggml/src/ggml-cpu/ggml-cpu.cpp ggml/include/ggml.h ggml/src/ggml-common.h
+ggml/src/ggml-cpu/ggml-cpu-cpp.o: ggml/src/ggml-cpu/ggml-cpu.cpp ggml/include/ggml.h ggml/src/ggml-common.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-gguf.o: ggml/src/gguf.cpp ggml/include/gguf.h
+ggml/src/gguf.o: ggml/src/gguf.cpp ggml/include/gguf.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-kcpputils.o: otherarch/utils.cpp otherarch/utils.h
+otherarch/kcpputils.o: otherarch/utils.cpp otherarch/utils.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-kcppllmutils.o: otherarch/llmutils.cpp otherarch/llmutils.h
+otherarch/kcppllmutils.o: otherarch/llmutils.cpp otherarch/llmutils.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-mtmdaudio.o: tools/mtmd/mtmd-audio.cpp tools/mtmd/mtmd-audio.h
+tools/mtmd/mtmdaudio.o: tools/mtmd/mtmd-audio.cpp tools/mtmd/mtmd-audio.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-ggml-backend.o: ggml/src/ggml-backend.cpp ggml/src/ggml-backend-impl.h ggml/include/ggml.h ggml/include/ggml-backend.h
+ggml/src/ggml-backend.o: ggml/src/ggml-backend.cpp ggml/src/ggml-backend-impl.h ggml/include/ggml.h ggml/include/ggml-backend.h
 	$(CXX)  $(CXXFLAGS) -c $< -o $@
-ggml-backend-meta.o: ggml/src/ggml-backend-meta.cpp ggml/src/ggml-backend-impl.h ggml/include/ggml.h ggml/include/ggml-backend.h
+ggml/src/ggml-backend-meta.o: ggml/src/ggml-backend-meta.cpp ggml/src/ggml-backend-impl.h ggml/include/ggml.h ggml/include/ggml-backend.h
 	$(CXX)  $(CXXFLAGS) -c $< -o $@
 
 #these have special gpu defines
-ggml-backend-reg_default.o: ggml/src/ggml-backend-reg.cpp ggml/src/ggml-backend-impl.h ggml/include/ggml.h ggml/include/ggml-backend.h ggml/include/ggml-cpu.h
+ggml/src/ggml-backend-reg_default.o: ggml/src/ggml-backend-reg.cpp ggml/src/ggml-backend-impl.h ggml/include/ggml.h ggml/include/ggml-backend.h ggml/include/ggml-cpu.h
 	$(CXX)  $(CXXFLAGS) -c $< -o $@
-ggml-backend-reg_vulkan.o: ggml/src/ggml-backend-reg.cpp ggml/src/ggml-backend-impl.h ggml/include/ggml.h ggml/include/ggml-backend.h ggml/include/ggml-cpu.h
+ggml/src/ggml-backend-reg_vulkan.o: ggml/src/ggml-backend-reg.cpp ggml/src/ggml-backend-impl.h ggml/include/ggml.h ggml/include/ggml-backend.h ggml/include/ggml-cpu.h
 	$(CXX)  $(CXXFLAGS) $(VULKAN_FLAGS) -c $< -o $@
-ggml-backend-reg_cublas.o: ggml/src/ggml-backend-reg.cpp ggml/src/ggml-backend-impl.h ggml/include/ggml.h ggml/include/ggml-backend.h ggml/include/ggml-cpu.h
+ggml/src/ggml-backend-reg_cublas.o: ggml/src/ggml-backend-reg.cpp ggml/src/ggml-backend-impl.h ggml/include/ggml.h ggml/include/ggml-backend.h ggml/include/ggml-cpu.h
 	$(CXX)  $(CXXFLAGS) $(CUBLAS_FLAGS) $(HIPFLAGS) -c $< -o $@
-mtmd-model.o: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-impl.h
+tools/mtmd/mtmd-model.o: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-impl.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-mtmd-subcontext.o: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-subcontext.h tools/mtmd/mtmd-graph.h
+tools/mtmd/mtmd-subcontext.o: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-subcontext.h tools/mtmd/mtmd-graph.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-mtmd-graph.o: tools/mtmd/mtmd-graph.cpp tools/mtmd/mtmd-graph.h
+tools/mtmd/mtmd-graph.o: tools/mtmd/mtmd-graph.cpp tools/mtmd/mtmd-graph.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 #rpc
-ggml-rpc.o: ggml/src/ggml-rpc/ggml-rpc.cpp ggml/include/ggml-rpc.h ggml/src/ggml-rpc/transport.h
+ggml/src/ggml-rpc/ggml-rpc.o: ggml/src/ggml-rpc/ggml-rpc.cpp ggml/include/ggml-rpc.h ggml/src/ggml-rpc/transport.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-transport.o: ggml/src/ggml-rpc/transport.cpp ggml/src/ggml-rpc/transport.h
+ggml/src/ggml-rpc/transport.o: ggml/src/ggml-rpc/transport.cpp ggml/src/ggml-rpc/transport.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 #this is only used for accelerate
-ggml-blas.o: ggml/src/ggml-blas/ggml-blas.cpp ggml/include/ggml-blas.h
+ggml/src/ggml-blas/ggml-blas.o: ggml/src/ggml-blas/ggml-blas.cpp ggml/include/ggml-blas.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 #version 3 libs
-ggml_v3.o: otherarch/ggml_v3.c otherarch/ggml_v3.h
+otherarch/ggml_v3.o: otherarch/ggml_v3.c otherarch/ggml_v3.h
 	$(CC)  $(FASTCFLAGS) $(FULLCFLAGS) -c $< -o $@
-ggml_v3_failsafe.o: otherarch/ggml_v3.c otherarch/ggml_v3.h
+otherarch/ggml_v3_failsafe.o: otherarch/ggml_v3.c otherarch/ggml_v3.h
 	$(CC)  $(FASTCFLAGS) $(NONECFLAGS) -c $< -o $@
-ggml_v3_noavx2.o: otherarch/ggml_v3.c otherarch/ggml_v3.h
+otherarch/ggml_v3_noavx2.o: otherarch/ggml_v3.c otherarch/ggml_v3.h
 	$(CC)  $(FASTCFLAGS) $(SIMPLECFLAGS) -c $< -o $@
-ggml_v3_cublas.o: otherarch/ggml_v3.c otherarch/ggml_v3.h
+otherarch/ggml_v3_cublas.o: otherarch/ggml_v3.c otherarch/ggml_v3.h
 	$(CC)  $(FASTCFLAGS) $(FULLCFLAGS) $(CUBLAS_FLAGS) $(HIPFLAGS) -c $< -o $@
 
 #version 2 libs
-ggml_v2.o: otherarch/ggml_v2.c otherarch/ggml_v2.h
+otherarch/ggml_v2.o: otherarch/ggml_v2.c otherarch/ggml_v2.h
 	$(CC)  $(FASTCFLAGS) $(FULLCFLAGS) -c $< -o $@
-ggml_v2_failsafe.o: otherarch/ggml_v2.c otherarch/ggml_v2.h
+otherarch/ggml_v2_failsafe.o: otherarch/ggml_v2.c otherarch/ggml_v2.h
 	$(CC)  $(FASTCFLAGS) $(NONECFLAGS) -c $< -o $@
-ggml_v2_noavx2.o: otherarch/ggml_v2.c otherarch/ggml_v2.h
+otherarch/ggml_v2_noavx2.o: otherarch/ggml_v2.c otherarch/ggml_v2.h
 	$(CC)  $(FASTCFLAGS) $(SIMPLECFLAGS) -c $< -o $@
-ggml_v2_cublas.o: otherarch/ggml_v2.c otherarch/ggml_v2.h
+otherarch/ggml_v2_cublas.o: otherarch/ggml_v2.c otherarch/ggml_v2.h
 	$(CC)  $(FASTCFLAGS) $(FULLCFLAGS) $(CUBLAS_FLAGS) $(HIPFLAGS) -c $< -o $@
 
 #extreme old version compat
-ggml_v1.o: otherarch/ggml_v1.c otherarch/ggml_v1.h
+otherarch/ggml_v1.o: otherarch/ggml_v1.c otherarch/ggml_v1.h
 	$(CC)  $(FASTCFLAGS) $(FULLCFLAGS) -c $< -o $@
-ggml_v1_failsafe.o: otherarch/ggml_v1.c otherarch/ggml_v1.h
+otherarch/ggml_v1_failsafe.o: otherarch/ggml_v1.c otherarch/ggml_v1.h
 	$(CC)  $(FASTCFLAGS) $(NONECFLAGS) -c $< -o $@
 
 #vulkan
@@ -762,37 +762,37 @@ GGML_VULKAN_INCLUDED_SRCS = kcpp_src/vulkan_codegen_disabled.h ggml/src/ggml-vul
 
 # All CPU variants share the same precompiled shaders. The compatibility
 # backend restricts device features before enabling extensions.
-ggml-vulkan.o ggml-vulkan-noext.o: ggml/src/ggml-vulkan/ggml-vulkan.cpp ggml/include/ggml-vulkan.h $(GGML_VULKAN_INCLUDED_SRCS) $(VKGEN_CPP) $(VKGEN_HPP) Makefile
-	$(CXX) $(CXXFLAGS) $(if $(filter ggml-vulkan-noext.o,$@),-DNO_VULKAN_EXTENSIONS) $(VULKAN_FLAGS) -c $< -o $@
-ggml-vulkan-shaders.o: $(VKGEN_CPP) $(VKGEN_HPP)
+ggml/src/ggml-vulkan/ggml-vulkan.o ggml/src/ggml-vulkan/ggml-vulkan-noext.o: ggml/src/ggml-vulkan/ggml-vulkan.cpp ggml/include/ggml-vulkan.h $(GGML_VULKAN_INCLUDED_SRCS) $(VKGEN_CPP) $(VKGEN_HPP) Makefile
+	$(CXX) $(CXXFLAGS) $(if $(filter ggml/src/ggml-vulkan/ggml-vulkan-noext.o,$@),-DNO_VULKAN_EXTENSIONS) $(VULKAN_FLAGS) -c $< -o $@
+ggml/src/ggml-vulkan-shaders.o: $(VKGEN_CPP) $(VKGEN_HPP)
 	$(CXX) $(CXXFLAGS) $(VULKAN_FLAGS) -c $< -o $@
 
 # intermediate objects
-llama.o: src/llama.cpp ggml/include/ggml.h ggml/include/ggml-alloc.h ggml/include/ggml-backend.h ggml/include/ggml-cuda.h ggml/include/ggml-metal.h include/llama.h otherarch/llama-util.h src/llama-chat.cpp src/llama-mmap.cpp src/llama-context.cpp src/llama-adapter.cpp src/llama-arch.cpp src/llama-batch.cpp src/llama-vocab.cpp src/llama-vocab-regex.cpp src/llama-vocab-regex.h src/llama-grammar.cpp src/llama-sampler.cpp src/llama-kv-cache.cpp src/llama-kv-cache-dsa.cpp src/llama-kv-cache-dsv4.cpp src/llama-kv-cache-iswa.cpp src/llama-kv-cache-msa.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp src/llama-memory-recurrent.cpp src/llama-model-loader.cpp src/llama-model-saver.cpp src/llama-quant.cpp src/llama-hparams.cpp src/llama-graph.cpp src/llama-io.cpp src/llama-memory.cpp src/llama-moe-cache.cpp common/fit.cpp ggml/include/ggml.h ggml/include/ggml-cpu.h ggml/include/ggml-cuda.h include/llama.h otherarch/llama-util.h
+src/llama.o: src/llama.cpp ggml/include/ggml.h ggml/include/ggml-alloc.h ggml/include/ggml-backend.h ggml/include/ggml-cuda.h ggml/include/ggml-metal.h include/llama.h otherarch/llama-util.h src/llama-chat.cpp src/llama-mmap.cpp src/llama-context.cpp src/llama-adapter.cpp src/llama-arch.cpp src/llama-batch.cpp src/llama-vocab.cpp src/llama-vocab-regex.cpp src/llama-vocab-regex.h src/llama-grammar.cpp src/llama-sampler.cpp src/llama-kv-cache.cpp src/llama-kv-cache-dsa.cpp src/llama-kv-cache-dsv4.cpp src/llama-kv-cache-iswa.cpp src/llama-kv-cache-msa.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp src/llama-memory-recurrent.cpp src/llama-model-loader.cpp src/llama-model-saver.cpp src/llama-quant.cpp src/llama-hparams.cpp src/llama-graph.cpp src/llama-io.cpp src/llama-memory.cpp src/llama-moe-cache.cpp common/fit.cpp ggml/include/ggml.h ggml/include/ggml-cpu.h ggml/include/ggml-cuda.h include/llama.h otherarch/llama-util.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-llama-model.o: src/llama-model.cpp src/llama-model.h src/models/models.h ggml/include/ggml.h include/llama.h
+src/llama-model.o: src/llama-model.cpp src/llama-model.h src/models/models.h ggml/include/ggml.h include/llama.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-llama.o: common/fit.h
+src/llama.o: common/fit.h
 
-common.o: common/common.cpp common/common.h common/log.h common/fit.h
+common/common.o: common/common.cpp common/common.h common/log.h common/fit.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-common-json.o: common/json.cpp common/json.h
+common/common-json.o: common/json.cpp common/json.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-speculative.o: common/speculative.cpp common/speculative.h
+common/speculative.o: common/speculative.cpp common/speculative.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-sampling.o: common/sampling.cpp common/common.h common/sampling.h common/log.h
+common/sampling.o: common/sampling.cpp common/common.h common/sampling.h common/log.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-console.o: common/console.cpp common/console.h
+common/console.o: common/console.cpp common/console.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-expose.o: kcpp_src/expose.cpp kcpp_src/expose.h kcpp_src/model_adapter.cpp kcpp_src/model_file_probe.h
+kcpp_src/expose.o: kcpp_src/expose.cpp kcpp_src/expose.h kcpp_src/model_adapter.cpp kcpp_src/model_file_probe.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-llama-impl.o: src/llama-impl.cpp src/llama-impl.h
+src/llama-impl.o: src/llama-impl.cpp src/llama-impl.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-budget.o: common/reasoning-budget.cpp common/reasoning-budget.h
+common/budget.o: common/reasoning-budget.cpp common/reasoning-budget.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-chat.o: common/chat.cpp common/chat.h
+common/chat.o: common/chat.cpp common/chat.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-chat-tts-norm.o: common/chat-tts-norm.cpp common/chat-tts-norm.h
+common/chat-tts-norm.o: common/chat-tts-norm.cpp common/chat-tts-norm.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # sdcpp thirdparty is listed explicitly: some of its .c files (utf8proc_data.c
@@ -881,7 +881,7 @@ SDCPP_MEDIA_HEADERS := otherarch/sdcpp/kcpp_media.h otherarch/sdcpp/include/stab
 otherarch/sdcpp/kcpp_media.o: otherarch/sdcpp/kcpp_media.cpp $(if $(wildcard otherarch/sdcpp/kcpp_media.d),,$(SDCPP_MEDIA_HEADERS))
 	$(CXX) -I./otherarch/sdcpp/include -I./otherarch/sdcpp/src -I./vendor/tinylibwebp/src $(CXXFLAGS) -MMD -MP -c $< -o $@
 
-kcpp_sdcpp_tokenizer.o: kcpp_src/sdcpp_gguf_tokenizer.cpp kcpp_src/sdcpp_gguf_tokenizer.h
+kcpp_src/kcpp_sdcpp_tokenizer.o: kcpp_src/sdcpp_gguf_tokenizer.cpp kcpp_src/sdcpp_gguf_tokenizer.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 kcpp_src/model_file_probe.o: kcpp_src/model_file_probe.cpp kcpp_src/model_file_probe.h
@@ -890,7 +890,7 @@ kcpp_src/model_file_probe.o: kcpp_src/model_file_probe.cpp kcpp_src/model_file_p
 otherarch/sdcpp/thirdparty/zip.o: otherarch/sdcpp/thirdparty/zip.c
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-OBJS_SDTYPE := otherarch/sdcpp/sdtype_adapter.o otherarch/sdcpp/kcpp_media.o kcpp_sdcpp_tokenizer.o $(OBJS_SDCOMMON)
+OBJS_SDTYPE := otherarch/sdcpp/sdtype_adapter.o otherarch/sdcpp/kcpp_media.o kcpp_src/kcpp_sdcpp_tokenizer.o $(OBJS_SDCOMMON)
 LDFLAGS += -lm
 
 LLAMASERVER_SRCS := tools/server/main.cpp tools/server/server.cpp tools/server/server-service.cpp tools/server/server-schema.cpp tools/server/server-chat.cpp tools/server/server-common.cpp tools/server/server-context.cpp tools/server/server-slot-sched.cpp  tools/server/server-connect.cpp tools/server/server-realtime.cpp tools/server/server-models-sched.cpp tools/server/server-http.cpp tools/server/server-models.cpp tools/server/server-queue.cpp tools/server/server-task.cpp tools/server/server-tools.cpp tools/server/server-mcp.cpp tools/server/server-decision.cpp tools/server/ui.cpp tools/server/server-stream.cpp common/subproc.cpp
@@ -900,7 +900,7 @@ LLAMASERVER_CXXFLAGS := -I./tools/mtmd
 
 
 #whisper objects
-whispercpp_default.o: otherarch/whispercpp/whisper_adapter.cpp otherarch/whispercpp/whisper.cpp kcpp_src/kcpp_backend.h otherarch/audiocpp/upstream/generated/kcpp_transcription_registry_headers.inc otherarch/audiocpp/upstream/generated/kcpp_transcription_registry_loaders.inc
+otherarch/whispercpp/whispercpp_default.o: otherarch/whispercpp/whisper_adapter.cpp otherarch/whispercpp/whisper.cpp kcpp_src/kcpp_backend.h otherarch/audiocpp/upstream/generated/kcpp_transcription_registry_headers.inc otherarch/audiocpp/upstream/generated/kcpp_transcription_registry_loaders.inc
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # Audio.cpp sources as one integration unit.
@@ -934,34 +934,35 @@ otherarch/audiocpp/upstream/%.o: otherarch/audiocpp/upstream/%.cc
 otherarch/audiocpp/upstream/%.o: otherarch/audiocpp/upstream/%.c
 	$(CC) -DCJSON_HIDE_SYMBOLS $(AUDIOCPP_POSIX_DEFINES) -DYAML_DECLARE_STATIC=1 -DYAML_VERSION_MAJOR=0 -DYAML_VERSION_MINOR=2 -DYAML_VERSION_PATCH=5 -DYAML_VERSION_STRING=\"0.2.5\" $(CFLAGS) -c $< -o $@
 
-tts_default.o: otherarch/tts_adapter.cpp otherarch/audiocpp/upstream/generated/kcpp_tts_registry_headers.inc otherarch/audiocpp/upstream/generated/kcpp_tts_registry_loaders.inc otherarch/ttscpp/src/ttscpp.cpp otherarch/ttscpp/src/ttstokenizer.cpp otherarch/ttscpp/src/ttssampler.cpp otherarch/ttscpp/src/parler_model.cpp otherarch/ttscpp/src/dac_model.cpp otherarch/ttscpp/src/ttsutil.cpp otherarch/ttscpp/src/ttsargs.cpp otherarch/ttscpp/src/ttst5_encoder_model.cpp otherarch/ttscpp/src/phonemizer.cpp otherarch/ttscpp/src/tts_model.cpp otherarch/ttscpp/src/kokoro_model.cpp otherarch/ttscpp/src/dia_model.cpp otherarch/ttscpp/src/orpheus_model.cpp otherarch/ttscpp/src/snac_model.cpp otherarch/ttscpp/src/general_neural_audio_codec.cpp
+otherarch/tts_default.o: otherarch/tts_adapter.cpp otherarch/audiocpp/upstream/generated/kcpp_tts_registry_headers.inc otherarch/audiocpp/upstream/generated/kcpp_tts_registry_loaders.inc otherarch/ttscpp/src/ttscpp.cpp otherarch/ttscpp/src/ttstokenizer.cpp otherarch/ttscpp/src/ttssampler.cpp otherarch/ttscpp/src/parler_model.cpp otherarch/ttscpp/src/dac_model.cpp otherarch/ttscpp/src/ttsutil.cpp otherarch/ttscpp/src/ttsargs.cpp otherarch/ttscpp/src/ttst5_encoder_model.cpp otherarch/ttscpp/src/phonemizer.cpp otherarch/ttscpp/src/tts_model.cpp otherarch/ttscpp/src/kokoro_model.cpp otherarch/ttscpp/src/dia_model.cpp otherarch/ttscpp/src/orpheus_model.cpp otherarch/ttscpp/src/snac_model.cpp otherarch/ttscpp/src/general_neural_audio_codec.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-embeddings_default.o: otherarch/embeddings_adapter.cpp
+otherarch/embeddings_default.o: otherarch/embeddings_adapter.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-music_default.o: otherarch/acestep/music_adapter.cpp
+otherarch/acestep/music_default.o: otherarch/acestep/music_adapter.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # idiotic "for easier compilation"
 GPTTYPE_ADAPTER = kcpp_src/gpttype_adapter.cpp kcpp_src/kcpp_backend.h kcpp_src/model_adapter.h otherarch/otherarch.h include/llama.h otherarch/llama-util.h otherarch/llama_v2-util.h otherarch/llama_v2.cpp otherarch/llama_v3.cpp otherarch/gptj_v1.cpp otherarch/gptj_v2.cpp otherarch/gptj_v3.cpp otherarch/gpt2_v1.cpp otherarch/gpt2_v2.cpp otherarch/gpt2_v3.cpp otherarch/rwkv_v2.cpp otherarch/rwkv_v3.cpp otherarch/neox_v2.cpp otherarch/neox_v3.cpp otherarch/mpt_v3.cpp
-gpttype_adapter_default.o: $(GPTTYPE_ADAPTER) common/fit.h otherarch/webp_image.h vendor/tinylibwebp/src/webp/decode.h
+kcpp_src/gpttype_adapter_default.o: $(GPTTYPE_ADAPTER) common/fit.h otherarch/webp_image.h vendor/tinylibwebp/src/webp/decode.h
 	$(CXX) -I./vendor/tinylibwebp/src $(CXXFLAGS) -c $< -o $@
 
-kcpp_backend_failsafe.o: kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h
+kcpp_src/kcpp_backend_failsafe.o: kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-kcpp_backend_default.o: kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h
+kcpp_src/kcpp_backend_default.o: kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-kcpp_backend_cublas.o: kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h
+kcpp_src/kcpp_backend_cublas.o: kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h
 	$(CXX) $(CXXFLAGS) $(CUBLAS_FLAGS) $(HIPFLAGS) -c $< -o $@
-kcpp_backend_vulkan.o: kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h
+kcpp_src/kcpp_backend_vulkan.o: kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h
 	$(CXX) $(CXXFLAGS) $(VULKAN_FLAGS) -c $< -o $@
-kcpp_backend_vulkan_noavx2.o: kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h
+kcpp_src/kcpp_backend_vulkan_noavx2.o: kcpp_src/kcpp_backend.cpp kcpp_src/kcpp_backend.h
 	$(CXX) $(CXXFLAGS) $(VULKAN_FLAGS) -c $< -o $@
 
 clean:
 	rm -vf $(VKGEN_CPP).tmp $(VKGEN_HPP).tmp $(VKGEN_CPP).*.spv
-	rm -vf *.o main ttsmain sdmain sdmain-vulkan whispermain quantize_gguf quantize_gpt2 quantize_gptj quantize_neox quantize_mpt vulkan-shaders-gen vulkan-shaders-gen-noext gguf-split mtmd-cli mainvk fitparams embedding embeddingvk qwen3tts rpcserver llamaserver llamaservervk rpcserver.exe llamaserver.exe llamaservervk.exe qwen3tts.exe embeddingvk.exe embedding.exe fitparams.exe mainvk.exe mtmd-cli.exe gguf-split.exe vulkan-shaders-gen.exe vulkan-shaders-gen-noext.exe main.exe ttsmain.exe sdmain.exe sdmain-vulkan.exe whispermain.exe quantize_gguf.exe quantize_gptj.exe quantize_gpt2.exe quantize_neox.exe quantize_mpt.exe koboldcpp_common.dll koboldcpp_backend.def koboldcpp_backend.dll.a koboldcpp_default.dll.a koboldcpp_vulkan_shaders.dll.a koboldcpp_vulkan_noext_shaders.dll.a koboldcpp_default.dll koboldcpp_failsafe.dll koboldcpp_noavx2.dll koboldcpp_vulkan_failsafe.dll koboldcpp_cublas.dll koboldcpp_hipblas.dll koboldcpp_vulkan.dll koboldcpp_vulkan_noavx2.dll koboldcpp_vulkan_shaders.dll koboldcpp_vulkan_noext_shaders.dll koboldcpp_common.so koboldcpp_default.so koboldcpp_failsafe.so koboldcpp_macos_failsafe.so koboldcpp_noavx2.so koboldcpp_vulkan_failsafe.so koboldcpp_cublas.so koboldcpp_hipblas.so koboldcpp_vulkan.so koboldcpp_vulkan_noavx2.so koboldcpp_vulkan_shaders.so koboldcpp_vulkan_noext_shaders.so ggml/src/ggml-vulkan-shaders.cpp ggml/src/ggml-vulkan-shaders.hpp ggml/src/ggml-vulkan-shaders-noext.cpp ggml/src/ggml-vulkan-shaders-noext.hpp
+	rm -vf *.o ggml/src/*.o ggml/src/ggml-cpu/*.o ggml/src/ggml-cpu/tiled/*.o ggml/src/ggml-cpu/llamafile/*.o ggml/src/ggml-rpc/*.o ggml/src/ggml-blas/*.o ggml/src/ggml-vulkan/*.o ggml/src/ggml-metal/*.o src/*.o common/*.o kcpp_src/*.o otherarch/*.o otherarch/whispercpp/*.o otherarch/acestep/*.o tools/mtmd/*.o vendor/wuffs/*.o
+	rm -vf main ttsmain sdmain sdmain-vulkan whispermain quantize_gguf quantize_gpt2 quantize_gptj quantize_neox quantize_mpt vulkan-shaders-gen vulkan-shaders-gen-noext gguf-split mtmd-cli mainvk fitparams embedding embeddingvk qwen3tts rpcserver llamaserver llamaservervk rpcserver.exe llamaserver.exe llamaservervk.exe qwen3tts.exe embeddingvk.exe embedding.exe fitparams.exe mainvk.exe mtmd-cli.exe gguf-split.exe vulkan-shaders-gen.exe vulkan-shaders-gen-noext.exe main.exe ttsmain.exe sdmain.exe sdmain-vulkan.exe whispermain.exe quantize_gguf.exe quantize_gptj.exe quantize_gpt2.exe quantize_neox.exe quantize_mpt.exe koboldcpp_common.dll koboldcpp_backend.def koboldcpp_backend.dll.a koboldcpp_default.dll.a koboldcpp_vulkan_shaders.dll.a koboldcpp_vulkan_noext_shaders.dll.a koboldcpp_default.dll koboldcpp_failsafe.dll koboldcpp_noavx2.dll koboldcpp_vulkan_failsafe.dll koboldcpp_cublas.dll koboldcpp_hipblas.dll koboldcpp_vulkan.dll koboldcpp_vulkan_noavx2.dll koboldcpp_vulkan_shaders.dll koboldcpp_vulkan_noext_shaders.dll koboldcpp_common.so koboldcpp_default.so koboldcpp_failsafe.so koboldcpp_macos_failsafe.so koboldcpp_noavx2.so koboldcpp_vulkan_failsafe.so koboldcpp_cublas.so koboldcpp_hipblas.so koboldcpp_vulkan.so koboldcpp_vulkan_noavx2.so koboldcpp_vulkan_shaders.so koboldcpp_vulkan_noext_shaders.so ggml/src/ggml-vulkan-shaders.cpp ggml/src/ggml-vulkan-shaders.hpp ggml/src/ggml-vulkan-shaders-noext.cpp ggml/src/ggml-vulkan-shaders-noext.hpp
 	rm -vrf backend_routes
 	rm -vf $(OBJS_TINYLIBWEBP) $(LIB_TINYLIBWEBP) vendor/tinylibwebp/tests/anim_smoke.exe
 	rm -vrf ggml/src/ggml-cuda/*.o
@@ -993,37 +994,37 @@ install: default
 endif
 
 # useful tools
-main: tools/completion/main.cpp tools/completion/completion.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+main: tools/completion/main.cpp tools/completion/completion.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-mainvk: tools/completion/main.cpp tools/completion/completion.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+mainvk: tools/completion/main.cpp tools/completion/completion.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml/src/ggml_v4_vulkan.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml/src/ggml-vulkan-shaders.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
-fitparams: tools/fit-params/main.cpp tools/fit-params/fit-params.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+fitparams: tools/fit-params/main.cpp tools/fit-params/fit-params.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml/src/ggml_v4_vulkan.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml/src/ggml-vulkan-shaders.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
-sdmain: $(OBJS_SDCOMMON) $(OBJS_SDMAIN) build-info.h ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+sdmain: $(OBJS_SDCOMMON) $(OBJS_SDMAIN) build-info.h ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-sdmain-vulkan: $(OBJS_SDCOMMON) $(OBJS_SDMAIN) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+sdmain-vulkan: $(OBJS_SDCOMMON) $(OBJS_SDMAIN) build-info.h ggml/src/ggml_v4_vulkan.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml/src/ggml-vulkan-shaders.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
-whispermain: otherarch/whispercpp/main.cpp otherarch/whispercpp/whisper.cpp kcpp_src/kcpp_backend.h kcpp_backend_default.o build-info.h ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+whispermain: otherarch/whispercpp/main.cpp otherarch/whispercpp/whisper.cpp kcpp_src/kcpp_backend.h kcpp_src/kcpp_backend_default.o build-info.h ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-ttsmain: tools/tts/tts.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+ttsmain: tools/tts/tts.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-gguf-split: tools/gguf-split/gguf-split.cpp ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o build-info.h $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+gguf-split: tools/gguf-split/gguf-split.cpp ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o build-info.h $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-mtmd-cli: tools/mtmd/mtmd-cli.cpp $(MTMD_CORE_OBJS) common/debug.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+mtmd-cli: tools/mtmd/mtmd-cli.cpp $(MTMD_CORE_OBJS) common/debug.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-embedding: examples/embedding/embedding.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) src/llama-cparams.cpp build-info.h ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+embedding: examples/embedding/embedding.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) src/llama-cparams.cpp build-info.h ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-embeddingvk: examples/embedding/embedding.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) src/llama-cparams.cpp build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+embeddingvk: examples/embedding/embedding.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) src/llama-cparams.cpp build-info.h ggml/src/ggml_v4_vulkan.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml/src/ggml-vulkan-shaders.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
-ttscppmain: otherarch/ttscpp/cli/cli.cpp otherarch/ttscpp/cli/playback.cpp otherarch/ttscpp/cli/playback.h otherarch/ttscpp/cli/write_file.cpp otherarch/ttscpp/cli/write_file.h otherarch/ttscpp/cli/vad.cpp otherarch/ttscpp/cli/vad.h otherarch/ttscpp/src/ttscpp.cpp otherarch/ttscpp/src/ttstokenizer.cpp otherarch/ttscpp/src/ttssampler.cpp otherarch/ttscpp/src/parler_model.cpp otherarch/ttscpp/src/dac_model.cpp otherarch/ttscpp/src/ttsutil.cpp otherarch/ttscpp/src/ttsargs.cpp otherarch/ttscpp/src/ttst5_encoder_model.cpp otherarch/ttscpp/src/phonemizer.cpp otherarch/ttscpp/src/tts_model.cpp otherarch/ttscpp/src/kokoro_model.cpp otherarch/ttscpp/src/dia_model.cpp otherarch/ttscpp/src/orpheus_model.cpp otherarch/ttscpp/src/snac_model.cpp otherarch/ttscpp/src/general_neural_audio_codec.cpp ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+ttscppmain: otherarch/ttscpp/cli/cli.cpp otherarch/ttscpp/cli/playback.cpp otherarch/ttscpp/cli/playback.h otherarch/ttscpp/cli/write_file.cpp otherarch/ttscpp/cli/write_file.h otherarch/ttscpp/cli/vad.cpp otherarch/ttscpp/cli/vad.h otherarch/ttscpp/src/ttscpp.cpp otherarch/ttscpp/src/ttstokenizer.cpp otherarch/ttscpp/src/ttssampler.cpp otherarch/ttscpp/src/parler_model.cpp otherarch/ttscpp/src/dac_model.cpp otherarch/ttscpp/src/ttsutil.cpp otherarch/ttscpp/src/ttsargs.cpp otherarch/ttscpp/src/ttst5_encoder_model.cpp otherarch/ttscpp/src/phonemizer.cpp otherarch/ttscpp/src/tts_model.cpp otherarch/ttscpp/src/kokoro_model.cpp otherarch/ttscpp/src/dia_model.cpp otherarch/ttscpp/src/orpheus_model.cpp otherarch/ttscpp/src/snac_model.cpp otherarch/ttscpp/src/general_neural_audio_codec.cpp ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-qwen3tts: otherarch/qwen3tts/q3ttsmain.cpp otherarch/qwen3tts/qwen3_tts.cpp otherarch/qwen3tts/text_tokenizer.cpp otherarch/qwen3tts/gguf_loader.cpp otherarch/qwen3tts/tts_transformer.cpp otherarch/qwen3tts/audio_tokenizer_decoder.cpp otherarch/qwen3tts/audio_tokenizer_encoder.cpp otherarch/qwen3tts/coreml_code_predictor_stub.cpp ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+qwen3tts: otherarch/qwen3tts/q3ttsmain.cpp otherarch/qwen3tts/qwen3_tts.cpp otherarch/qwen3tts/text_tokenizer.cpp otherarch/qwen3tts/gguf_loader.cpp otherarch/qwen3tts/tts_transformer.cpp otherarch/qwen3tts/audio_tokenizer_decoder.cpp otherarch/qwen3tts/audio_tokenizer_encoder.cpp otherarch/qwen3tts/coreml_code_predictor_stub.cpp ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-rpcserver: tools/rpc/rpc-server.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+rpcserver: tools/rpc/rpc-server.cpp common/arg.cpp common/preset.cpp $(COMMON_DOWNLOAD_SRCS) build-info.h ggml/src/ggml_v4_vulkan.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml/src/ggml-vulkan-shaders.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
-llamaserver: $(LLAMASERVER_SRCS) $(LLAMASERVER_COMMON_SRCS) build-info.h ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+llamaserver: $(LLAMASERVER_SRCS) $(LLAMASERVER_COMMON_SRCS) build-info.h ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(LLAMASERVER_CXXFLAGS) $(filter-out %.h,$^) -o $@ $(LDFLAGS)
-llamaservervk: $(LLAMASERVER_SRCS) $(LLAMASERVER_COMMON_SRCS) build-info.h ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o console.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+llamaservervk: $(LLAMASERVER_SRCS) $(LLAMASERVER_COMMON_SRCS) build-info.h ggml/src/ggml_v4_vulkan.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o common/console.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_vulkan.o $(KCPP_VK_OBJECT) ggml/src/ggml-vulkan-shaders.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $(LLAMASERVER_CXXFLAGS) -DGGML_USE_VULKAN $(filter-out %.h,$^) $(VULKAN_LIB) -o $@ $(LDFLAGS)
 
 # GNU Make 4.2 (Ubuntu 20.04) lacks explicit grouped targets. The two
@@ -1075,32 +1076,32 @@ endif
 # High-level objects are identical for every MinGW/Linux variant.  Keep these in
 # one shared library; the selected low-level variant supplies the GGML, CPU ISA,
 # legacy GGML and GPU symbols used by this code.
-KOBOLDCPP_ENGINE_HIGHLEVEL_OBJS = gpttype_adapter_default.o whispercpp_default.o $(MTMD_CORE_OBJS) expose.o kcpp_src/model_file_probe.o chat.o chat-tts-norm.o llama.o llama-model.o embeddings_default.o music_default.o tts_default.o $(OBJS_AUDIOCPP) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o $(OBJS_SDTYPE) $(LIB_TINYLIBWEBP)
+KOBOLDCPP_ENGINE_HIGHLEVEL_OBJS = kcpp_src/gpttype_adapter_default.o otherarch/whispercpp/whispercpp_default.o $(MTMD_CORE_OBJS) kcpp_src/expose.o kcpp_src/model_file_probe.o common/chat.o common/chat-tts-norm.o src/llama.o src/llama-model.o otherarch/embeddings_default.o otherarch/acestep/music_default.o otherarch/tts_default.o $(OBJS_AUDIOCPP) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o $(OBJS_SDTYPE) $(LIB_TINYLIBWEBP)
 
 # This is the invariant subset that used to be repeated verbatim in OBJS_FULL,
 # OBJS_SIMPLE, OBJS_SIMPLER and OBJS_FAILSAFE.
-KOBOLDCPP_PORTABLE_SUPPORT_OBJS = unicode.o unicode-common.o unicode-data.o common.o common-json.o speculative.o llama-impl.o sampling.o budget.o kcpputils.o kcppllmutils.o mtmdaudio.o hash.o
-KOBOLDCPP_HIGHLEVEL_OBJS = $(KOBOLDCPP_ENGINE_HIGHLEVEL_OBJS) $(KOBOLDCPP_PORTABLE_SUPPORT_OBJS) $(filter llguidance.o,$(OBJS_FULL))
+KOBOLDCPP_PORTABLE_SUPPORT_OBJS = src/unicode.o common/unicode-common.o src/unicode-data.o common/common.o common/common-json.o common/speculative.o src/llama-impl.o common/sampling.o common/budget.o otherarch/kcpputils.o otherarch/kcppllmutils.o tools/mtmd/mtmdaudio.o kcpp_src/hash.o
+KOBOLDCPP_HIGHLEVEL_OBJS = $(KOBOLDCPP_ENGINE_HIGHLEVEL_OBJS) $(KOBOLDCPP_PORTABLE_SUPPORT_OBJS) $(filter common/llguidance.o,$(OBJS_FULL))
 
 # These objects form the invariant part of each low-level runtime.  They remain
 # beside the ISA/backend-specific objects so the variants preserve exactly the
 # same compile flags and code paths as the former monolithic libraries.
-KOBOLDCPP_LOWLEVEL_COMMON_OBJS = ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o ggml-backend.o ggml-backend-meta.o ggml-repack.o ggml-alloc.o ggml-cpu-traits.o ggml-cpu-quants.o ggml-threading.o ggml-cpu-cpp.o gguf.o ggml-rpc.o transport.o $(OBJS)
-KOBOLDCPP_MONOLITH_COMMON_OBJS = $(KOBOLDCPP_ENGINE_HIGHLEVEL_OBJS) ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o ggml-backend.o ggml-backend-meta.o ggml-repack.o $(OBJS)
+KOBOLDCPP_LOWLEVEL_COMMON_OBJS = ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-cpu/ggml-repack.o ggml/src/ggml-alloc.o ggml/src/ggml-cpu/ggml-cpu-traits.o ggml/src/ggml-cpu/ggml-cpu-quants.o ggml/src/ggml-threading.o ggml/src/ggml-cpu/ggml-cpu-cpp.o ggml/src/gguf.o ggml/src/ggml-rpc/ggml-rpc.o ggml/src/ggml-rpc/transport.o $(OBJS)
+KOBOLDCPP_MONOLITH_COMMON_OBJS = $(KOBOLDCPP_ENGINE_HIGHLEVEL_OBJS) ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS)
 
-KOBOLDCPP_DEFAULT_ISA_OBJS = ggml-quants.o kcpp-quantmapper.o kcpp-repackmapper.o sgemm.o
-KOBOLDCPP_FAILSAFE_ISA_OBJS = ggml-quants_failsafe.o kcpp-quantmapper_failsafe.o kcpp-repackmapper_failsafe.o sgemm_failsafe.o
-KOBOLDCPP_NOAVX2_ISA_OBJS = ggml-quants_noavx2.o kcpp-quantmapper_noavx2.o kcpp-repackmapper_noavx2.o sgemm_noavx2.o
-KOBOLDCPP_NOAVX1_ISA_OBJS = ggml-quants_noavx1.o kcpp-quantmapper_noavx1.o kcpp-repackmapper_noavx1.o sgemm_noavx1.o
+KOBOLDCPP_DEFAULT_ISA_OBJS = ggml/src/ggml-quants.o ggml/src/ggml-cpu/kcpp-quantmapper.o ggml/src/ggml-cpu/kcpp-repackmapper.o ggml/src/ggml-cpu/llamafile/sgemm.o
+KOBOLDCPP_FAILSAFE_ISA_OBJS = ggml/src/ggml-quants_failsafe.o ggml/src/ggml-cpu/kcpp-quantmapper_failsafe.o ggml/src/ggml-cpu/kcpp-repackmapper_failsafe.o ggml/src/ggml-cpu/llamafile/sgemm_failsafe.o
+KOBOLDCPP_NOAVX2_ISA_OBJS = ggml/src/ggml-quants_noavx2.o ggml/src/ggml-cpu/kcpp-quantmapper_noavx2.o ggml/src/ggml-cpu/kcpp-repackmapper_noavx2.o ggml/src/ggml-cpu/llamafile/sgemm_noavx2.o
+KOBOLDCPP_NOAVX1_ISA_OBJS = ggml/src/ggml-quants_noavx1.o ggml/src/ggml-cpu/kcpp-quantmapper_noavx1.o ggml/src/ggml-cpu/kcpp-repackmapper_noavx1.o ggml/src/ggml-cpu/llamafile/sgemm_noavx1.o
 
-KOBOLDCPP_DEFAULT_VARIANT_OBJS = ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3.o ggml_v2.o ggml_v1.o kcpp_backend_default.o ggml-backend-reg_default.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_DEFAULT_ISA_OBJS)
-KOBOLDCPP_FAILSAFE_VARIANT_OBJS = ggml_v4_failsafe.o ggml-cpu_v4_failsafe.o ggml-ops-failsafe.o ggml-vec-failsafe.o ggml_v3_failsafe.o ggml_v2_failsafe.o ggml_v1_failsafe.o kcpp_backend_failsafe.o ggml-backend-reg_default.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_FAILSAFE_ISA_OBJS)
-KOBOLDCPP_NOAVX2_VARIANT_OBJS = ggml_v4_noavx2.o ggml-cpu_v4_noavx2.o ggml-ops-noavx2.o ggml-vec-noavx2.o ggml_v3_noavx2.o ggml_v2_noavx2.o ggml_v1_failsafe.o kcpp_backend_failsafe.o ggml-backend-reg_default.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_NOAVX2_ISA_OBJS)
+KOBOLDCPP_DEFAULT_VARIANT_OBJS = ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o otherarch/ggml_v3.o otherarch/ggml_v2.o otherarch/ggml_v1.o kcpp_src/kcpp_backend_default.o ggml/src/ggml-backend-reg_default.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_DEFAULT_ISA_OBJS)
+KOBOLDCPP_FAILSAFE_VARIANT_OBJS = ggml/src/ggml_v4_failsafe.o ggml/src/ggml-cpu/ggml-cpu_v4_failsafe.o ggml/src/ggml-cpu/ggml-ops-failsafe.o ggml/src/ggml-cpu/ggml-vec-failsafe.o otherarch/ggml_v3_failsafe.o otherarch/ggml_v2_failsafe.o otherarch/ggml_v1_failsafe.o kcpp_src/kcpp_backend_failsafe.o ggml/src/ggml-backend-reg_default.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_FAILSAFE_ISA_OBJS)
+KOBOLDCPP_NOAVX2_VARIANT_OBJS = ggml/src/ggml_v4_noavx2.o ggml/src/ggml-cpu/ggml-cpu_v4_noavx2.o ggml/src/ggml-cpu/ggml-ops-noavx2.o ggml/src/ggml-cpu/ggml-vec-noavx2.o otherarch/ggml_v3_noavx2.o otherarch/ggml_v2_noavx2.o otherarch/ggml_v1_failsafe.o kcpp_src/kcpp_backend_failsafe.o ggml/src/ggml-backend-reg_default.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_NOAVX2_ISA_OBJS)
 # Keep the generated shader arrays outside the Vulkan variants.  The standard
 # and no-extension banks differ, but both old-CPU variants can share the latter.
-KOBOLDCPP_VULKAN_VARIANT_OBJS = ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3.o ggml_v2.o ggml_v1.o kcpp_backend_vulkan.o $(KCPP_VK_OBJECT) ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_DEFAULT_ISA_OBJS)
-KOBOLDCPP_VULKAN_NOAVX2_VARIANT_OBJS = ggml_v4_vulkan_noavx2.o ggml-cpu_v4_noavx2.o ggml-ops-noavx2.o ggml-vec-noavx2.o ggml_v3_noavx2.o ggml_v2_noavx2.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_NOAVX2_ISA_OBJS)
-KOBOLDCPP_VULKAN_FAILSAFE_VARIANT_OBJS = ggml_v4_vulkan_failsafe.o ggml-cpu_v4_failsafe.o ggml-ops-failsafe.o ggml-vec-failsafe.o ggml_v3_failsafe.o ggml_v2_failsafe.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_FAILSAFE_ISA_OBJS)
+KOBOLDCPP_VULKAN_VARIANT_OBJS = ggml/src/ggml_v4_vulkan.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o otherarch/ggml_v3.o otherarch/ggml_v2.o otherarch/ggml_v1.o kcpp_src/kcpp_backend_vulkan.o $(KCPP_VK_OBJECT) ggml/src/ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_DEFAULT_ISA_OBJS)
+KOBOLDCPP_VULKAN_NOAVX2_VARIANT_OBJS = ggml/src/ggml_v4_vulkan_noavx2.o ggml/src/ggml-cpu/ggml-cpu_v4_noavx2.o ggml/src/ggml-cpu/ggml-ops-noavx2.o ggml/src/ggml-cpu/ggml-vec-noavx2.o otherarch/ggml_v3_noavx2.o otherarch/ggml_v2_noavx2.o otherarch/ggml_v1_failsafe.o kcpp_src/kcpp_backend_vulkan_noavx2.o ggml/src/ggml-vulkan/ggml-vulkan-noext.o ggml/src/ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_NOAVX2_ISA_OBJS)
+KOBOLDCPP_VULKAN_FAILSAFE_VARIANT_OBJS = ggml/src/ggml_v4_vulkan_failsafe.o ggml/src/ggml-cpu/ggml-cpu_v4_failsafe.o ggml/src/ggml-cpu/ggml-ops-failsafe.o ggml/src/ggml-cpu/ggml-vec-failsafe.o otherarch/ggml_v3_failsafe.o otherarch/ggml_v2_failsafe.o otherarch/ggml_v1_failsafe.o kcpp_src/kcpp_backend_vulkan_noavx2.o ggml/src/ggml-vulkan/ggml-vulkan-noext.o ggml/src/ggml-backend-reg_vulkan.o $(KOBOLDCPP_LOWLEVEL_COMMON_OBJS) $(KOBOLDCPP_FAILSAFE_ISA_OBJS)
 
 # Commonization currently targets the GNU/MinGW release builds.  Keep other
 # platforms on their existing monolithic layout until their loaders/package
@@ -1154,7 +1155,7 @@ koboldcpp_common: koboldcpp_default_backend $(KOBOLDCPP_HIGHLEVEL_OBJS)
 KCPP_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ -shared $(KCPP_VARIANT_EXPORT_FLAGS) -o $@.dll $(LDFLAGS)
 KCPP_VULKAN_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ $(KCPP_VULKAN_SHADER_LINK) $(VULKAN_LIB) -shared $(KCPP_VARIANT_EXPORT_FLAGS) -o $@.dll $(LDFLAGS)
 
-koboldcpp_vulkan_shaders: ggml-vulkan-shaders.o
+koboldcpp_vulkan_shaders: ggml/src/ggml-vulkan-shaders.o
 	$(CXX) $^ -shared -s -Wl,--out-implib,$(KCPP_VULKAN_SHADER_LINK) -o koboldcpp_vulkan_shaders.dll
 
 else
@@ -1169,7 +1170,7 @@ koboldcpp_common: koboldcpp_default_backend $(KOBOLDCPP_HIGHLEVEL_OBJS)
 KCPP_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ -shared -Wl,-soname,$(KCPP_VARIANT_SONAME) -o $@.so $(LDFLAGS)
 KCPP_VULKAN_VARIANT_BUILD = $(CXX) $(CXXFLAGS) $^ $(KCPP_VULKAN_SHADER_LINK) $(VULKAN_LIB) -shared -Wl,-soname,$(KCPP_VARIANT_SONAME) -Wl,-rpath,'$$ORIGIN' -o $@.so $(LDFLAGS)
 
-koboldcpp_vulkan_shaders: ggml-vulkan-shaders.o
+koboldcpp_vulkan_shaders: ggml/src/ggml-vulkan-shaders.o
 	$(CXX) $^ -shared -s -Wl,-soname,koboldcpp_vulkan_shaders.so -o koboldcpp_vulkan_shaders.so
 
 endif
@@ -1204,7 +1205,7 @@ koboldcpp_noavx2:
 endif
 
 ifdef CUBLAS_BUILD
-koboldcpp_cublas: ggml_v4_cublas.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3_cublas.o ggml_v2_cublas.o ggml_v1.o kcpp_backend_cublas.o ggml-backend-reg_cublas.o $(CUBLAS_OBJS) $(KOBOLDCPP_MONOLITH_COMMON_OBJS) $(OBJS_FULL)
+koboldcpp_cublas: ggml/src/ggml_v4_cublas.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o otherarch/ggml_v3_cublas.o otherarch/ggml_v2_cublas.o otherarch/ggml_v1.o kcpp_src/kcpp_backend_cublas.o ggml/src/ggml-backend-reg_cublas.o $(CUBLAS_OBJS) $(KOBOLDCPP_MONOLITH_COMMON_OBJS) $(OBJS_FULL)
 	$(CUBLAS_BUILD)
 else
 koboldcpp_cublas:
@@ -1212,7 +1213,7 @@ koboldcpp_cublas:
 endif
 
 ifdef HIPBLAS_BUILD
-koboldcpp_hipblas: ggml_v4_cublas.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3_cublas.o ggml_v2_cublas.o ggml_v1.o kcpp_backend_cublas.o ggml-backend-reg_cublas.o $(HIP_OBJS) $(KOBOLDCPP_MONOLITH_COMMON_OBJS) $(OBJS_FULL)
+koboldcpp_hipblas: ggml/src/ggml_v4_cublas.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o otherarch/ggml_v3_cublas.o otherarch/ggml_v2_cublas.o otherarch/ggml_v1.o kcpp_src/kcpp_backend_cublas.o ggml/src/ggml-backend-reg_cublas.o $(HIP_OBJS) $(KOBOLDCPP_MONOLITH_COMMON_OBJS) $(OBJS_FULL)
 	$(HIPBLAS_BUILD)
 else
 koboldcpp_hipblas:
@@ -1255,14 +1256,14 @@ else
 
 KOBOLDCPP_COMMON_OBJS = $(KOBOLDCPP_MONOLITH_COMMON_OBJS)
 
-koboldcpp_default: ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3.o ggml_v2.o ggml_v1.o kcpp_backend_default.o ggml-backend-reg_default.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
+koboldcpp_default: ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o otherarch/ggml_v3.o otherarch/ggml_v2.o otherarch/ggml_v1.o kcpp_src/kcpp_backend_default.o ggml/src/ggml-backend-reg_default.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
 	$(DEFAULT_BUILD)
 
-koboldcpp_macos_failsafe: ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3.o ggml_v2.o ggml_v1.o kcpp_backend_default.o ggml-backend-reg_default.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
+koboldcpp_macos_failsafe: ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o otherarch/ggml_v3.o otherarch/ggml_v2.o otherarch/ggml_v1.o kcpp_src/kcpp_backend_default.o ggml/src/ggml-backend-reg_default.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
 	$(DEFAULT_BUILD)
 
 ifdef FAILSAFE_BUILD
-koboldcpp_failsafe: ggml_v4_failsafe.o ggml-cpu_v4_failsafe.o ggml-ops-failsafe.o ggml-vec-failsafe.o ggml_v3_failsafe.o ggml_v2_failsafe.o ggml_v1_failsafe.o kcpp_backend_failsafe.o ggml-backend-reg_default.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FAILSAFE)
+koboldcpp_failsafe: ggml/src/ggml_v4_failsafe.o ggml/src/ggml-cpu/ggml-cpu_v4_failsafe.o ggml/src/ggml-cpu/ggml-ops-failsafe.o ggml/src/ggml-cpu/ggml-vec-failsafe.o otherarch/ggml_v3_failsafe.o otherarch/ggml_v2_failsafe.o otherarch/ggml_v1_failsafe.o kcpp_src/kcpp_backend_failsafe.o ggml/src/ggml-backend-reg_default.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FAILSAFE)
 	$(FAILSAFE_BUILD)
 else
 koboldcpp_failsafe:
@@ -1270,7 +1271,7 @@ koboldcpp_failsafe:
 endif
 
 ifdef NOAVX2_BUILD
-koboldcpp_noavx2: ggml_v4_noavx2.o ggml-cpu_v4_noavx2.o ggml-ops-noavx2.o ggml-vec-noavx2.o ggml_v3_noavx2.o ggml_v2_noavx2.o ggml_v1_failsafe.o kcpp_backend_failsafe.o ggml-backend-reg_default.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_SIMPLE)
+koboldcpp_noavx2: ggml/src/ggml_v4_noavx2.o ggml/src/ggml-cpu/ggml-cpu_v4_noavx2.o ggml/src/ggml-cpu/ggml-ops-noavx2.o ggml/src/ggml-cpu/ggml-vec-noavx2.o otherarch/ggml_v3_noavx2.o otherarch/ggml_v2_noavx2.o otherarch/ggml_v1_failsafe.o kcpp_src/kcpp_backend_failsafe.o ggml/src/ggml-backend-reg_default.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_SIMPLE)
 	$(NOAVX2_BUILD)
 else
 koboldcpp_noavx2:
@@ -1278,7 +1279,7 @@ koboldcpp_noavx2:
 endif
 
 ifdef CUBLAS_BUILD
-koboldcpp_cublas: ggml_v4_cublas.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3_cublas.o ggml_v2_cublas.o ggml_v1.o kcpp_backend_cublas.o ggml-backend-reg_cublas.o $(CUBLAS_OBJS) $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
+koboldcpp_cublas: ggml/src/ggml_v4_cublas.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o otherarch/ggml_v3_cublas.o otherarch/ggml_v2_cublas.o otherarch/ggml_v1.o kcpp_src/kcpp_backend_cublas.o ggml/src/ggml-backend-reg_cublas.o $(CUBLAS_OBJS) $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
 	$(CUBLAS_BUILD)
 else
 koboldcpp_cublas:
@@ -1286,7 +1287,7 @@ koboldcpp_cublas:
 endif
 
 ifdef HIPBLAS_BUILD
-koboldcpp_hipblas: ggml_v4_cublas.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3_cublas.o ggml_v2_cublas.o ggml_v1.o kcpp_backend_cublas.o ggml-backend-reg_cublas.o $(HIP_OBJS) $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
+koboldcpp_hipblas: ggml/src/ggml_v4_cublas.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o otherarch/ggml_v3_cublas.o otherarch/ggml_v2_cublas.o otherarch/ggml_v1.o kcpp_src/kcpp_backend_cublas.o ggml/src/ggml-backend-reg_cublas.o $(HIP_OBJS) $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
 	$(HIPBLAS_BUILD)
 else
 koboldcpp_hipblas:
@@ -1294,12 +1295,12 @@ koboldcpp_hipblas:
 endif
 
 ifdef VULKAN_BUILD
-koboldcpp_vulkan: ggml_v4_vulkan.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml_v3.o ggml_v2.o ggml_v1.o kcpp_backend_vulkan.o $(KCPP_VK_OBJECT) ggml-vulkan-shaders.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
+koboldcpp_vulkan: ggml/src/ggml_v4_vulkan.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o otherarch/ggml_v3.o otherarch/ggml_v2.o otherarch/ggml_v1.o kcpp_src/kcpp_backend_vulkan.o $(KCPP_VK_OBJECT) ggml/src/ggml-vulkan-shaders.o ggml/src/ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FULL)
 	$(VULKAN_BUILD)
 ifdef NOAVX2_BUILD
-koboldcpp_vulkan_noavx2: ggml_v4_vulkan_noavx2.o ggml-cpu_v4_noavx2.o ggml-ops-noavx2.o ggml-vec-noavx2.o ggml_v3_noavx2.o ggml_v2_noavx2.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-vulkan-shaders.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_SIMPLE)
+koboldcpp_vulkan_noavx2: ggml/src/ggml_v4_vulkan_noavx2.o ggml/src/ggml-cpu/ggml-cpu_v4_noavx2.o ggml/src/ggml-cpu/ggml-ops-noavx2.o ggml/src/ggml-cpu/ggml-vec-noavx2.o otherarch/ggml_v3_noavx2.o otherarch/ggml_v2_noavx2.o otherarch/ggml_v1_failsafe.o kcpp_src/kcpp_backend_vulkan_noavx2.o ggml/src/ggml-vulkan/ggml-vulkan-noext.o ggml/src/ggml-vulkan-shaders.o ggml/src/ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_SIMPLE)
 	$(VULKAN_BUILD)
-koboldcpp_vulkan_failsafe: ggml_v4_vulkan_failsafe.o ggml-cpu_v4_failsafe.o ggml-ops-failsafe.o ggml-vec-failsafe.o ggml_v3_failsafe.o ggml_v2_failsafe.o ggml_v1_failsafe.o kcpp_backend_vulkan_noavx2.o ggml-vulkan-noext.o ggml-vulkan-shaders.o ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FAILSAFE)
+koboldcpp_vulkan_failsafe: ggml/src/ggml_v4_vulkan_failsafe.o ggml/src/ggml-cpu/ggml-cpu_v4_failsafe.o ggml/src/ggml-cpu/ggml-ops-failsafe.o ggml/src/ggml-cpu/ggml-vec-failsafe.o otherarch/ggml_v3_failsafe.o otherarch/ggml_v2_failsafe.o otherarch/ggml_v1_failsafe.o kcpp_src/kcpp_backend_vulkan_noavx2.o ggml/src/ggml-vulkan/ggml-vulkan-noext.o ggml/src/ggml-vulkan-shaders.o ggml/src/ggml-backend-reg_vulkan.o $(KOBOLDCPP_COMMON_OBJS) $(OBJS_FAILSAFE)
 	$(VULKAN_BUILD)
 else
 koboldcpp_vulkan_noavx2:
@@ -1319,17 +1320,17 @@ endif
 endif # KCPP_COMMONIZE
 
 # tools
-quantize_gguf: tools/quantize/main.cpp tools/quantize/quantize.cpp common/imatrix-loader.cpp ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+quantize_gguf: tools/quantize/main.cpp tools/quantize/quantize.cpp common/imatrix-loader.cpp ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
-quantize_gptj: otherarch/tools/gptj_quantize.cpp otherarch/tools/common-ggml.cpp ggml_v3.o ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+quantize_gptj: otherarch/tools/gptj_quantize.cpp otherarch/tools/common-ggml.cpp otherarch/ggml_v3.o ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
-quantize_gpt2: otherarch/tools/gpt2_quantize.cpp otherarch/tools/common-ggml.cpp ggml_v3.o ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+quantize_gpt2: otherarch/tools/gpt2_quantize.cpp otherarch/tools/common-ggml.cpp otherarch/ggml_v3.o ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
-quantize_neox: otherarch/tools/neox_quantize.cpp otherarch/tools/common-ggml.cpp ggml_v3.o ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+quantize_neox: otherarch/tools/neox_quantize.cpp otherarch/tools/common-ggml.cpp otherarch/ggml_v3.o ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
-quantize_mpt: otherarch/tools/mpt_quantize.cpp otherarch/tools/common-ggml.cpp ggml_v3.o ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o $(MTMD_CORE_OBJS) mtmd.o mtmd-helper.o mtmd-helper-gen.o mtmd-image.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+quantize_mpt: otherarch/tools/mpt_quantize.cpp otherarch/tools/common-ggml.cpp otherarch/ggml_v3.o ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o $(MTMD_CORE_OBJS) tools/mtmd/mtmd.o tools/mtmd/mtmd-helper.o tools/mtmd/mtmd-helper-gen.o tools/mtmd/mtmd-image.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
-quantize_ace: otherarch/acestep/quantize-acestep.cpp $(MTMD_CORE_OBJS) ggml_v3.o ggml.o ggml-cpu.o ggml-ops.o ggml-vec.o ggml-binops.o ggml-tiled.o ggml-tiled-kernel.o ggml-unops.o llama.o chat.o chat-tts-norm.o llama-model.o ggml-backend.o ggml-backend-meta.o ggml-backend-reg_default.o ggml-repack.o $(OBJS_FULL) $(OBJS)
+quantize_ace: otherarch/acestep/quantize-acestep.cpp $(MTMD_CORE_OBJS) otherarch/ggml_v3.o ggml/src/ggml.o ggml/src/ggml-cpu/ggml-cpu.o ggml/src/ggml-cpu/ggml-ops.o ggml/src/ggml-cpu/ggml-vec.o ggml/src/ggml-cpu/ggml-binops.o ggml/src/ggml-cpu/tiled/ggml-tiled.o ggml/src/ggml-cpu/tiled/ggml-tiled-kernel.o ggml/src/ggml-cpu/ggml-unops.o src/llama.o common/chat.o common/chat-tts-norm.o src/llama-model.o ggml/src/ggml-backend.o ggml/src/ggml-backend-meta.o ggml/src/ggml-backend-reg_default.o ggml/src/ggml-cpu/ggml-repack.o $(OBJS_FULL) $(OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
 
