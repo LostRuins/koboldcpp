@@ -2712,7 +2712,7 @@ def generate(genparams, stream_flag=False):
         inputs.banned_tokens[n] = tok.encode("UTF-8")
 
     inputs.reasoning_budget = reasoning_budget
-    inputs.stream_id = genparams.get('_stream_id', 0)
+    inputs.stream_id = tryparseint(genparams.get('_stream_id', 0), 0) if stream_flag else 0
 
     currentusergenkey = genkey
     totalgens += 1
