@@ -1,0 +1,96 @@
+# version: 0.0.0
+# docs/models/krea2.md — Krea2 Turbo Identity Edit
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/krea2_turbo_int8_convrot.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/Qwen3-VL-4B-Instruct-Q4_K_M.gguf"
+    # @input {"type":"model","label":"Vision encoder","category":"text_encoders"}
+    vision_path = "models/text_encoders/Qwen3-VL-4B-Instruct-mmproj-BF16.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/wan_2.1_vae.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths","min":1}
+    lora_paths = ["models/loras/krea2/krea2_identity_edit_v1_1.safetensors"]
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = [1.0]
+
+    # @input {"type":"image","label":"References (optional scene first, subject last)","list":true,"min":1,"max":2}
+    reference_paths = ["assets/photomaker_examples/newton_man/newton_1.jpg"]
+    # @output {"label":"Output image","compare":"reference_paths"}
+    output_path = "output/krea2-turbo-identity-edit_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt (keep the image markers)"}
+    prompt = "<image:subject>Show this person in a navy coat reading a newspaper on a park bench in autumn."
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
+    width = 1024
+    # @input {"type":"integer","label":"Height"}
+    height = 1024
+
+    # @input {"type":"integer","label":"Vision longest side","min":32,"step":32}
+    grounding_px = 768
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 8
+    # @input {"type":"sampler","label":"Method"}
+    method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
+    scheduler = "simple"
+}
+
+fn load_reference(path) {
+    return image::to_f32(image::load(path), channels = 3)
+}
+
+fn positive_extent(value) {
+    return -math::min(-1, -math::round(value))
+}
+
+fn prepare_vision(image, longest_side) {
+    shape = tensor::shape(image)
+    long_edge = shape[0] + shape[1] - math::min(shape[0], shape[1])
+    scale = math::min(longest_side, long_edge) / long_edge
+    size = [positive_extent(shape[0] * scale), positive_extent(shape[1] * scale)]
+    return tensor::interpolate(image, size = size, mode = "bilinear", antialias = true)
+}
+
+fn encode_reference(image, vae, rng, width, height) {
+    shape = tensor::shape(image)
+    crop_width = math::min(shape[0], positive_extent(shape[1] * width / height))
+    crop_height = math::min(shape[1], positive_extent(shape[0] * height / width))
+    x = math::floor((shape[0] - crop_width) / 2)
+    y = math::floor((shape[1] - crop_height) / 2)
+    cropped = tensor::crop(image, axes = [0, 1], start = [x, y], size = [crop_width, crop_height])
+    pixels = tensor::interpolate(cropped, size = [width, height], mode = "bicubic", antialias = true)
+    return vae_to_dit_latents(vae, vae_encode(vae, tensor::clamp(pixels, 0.0, 1.0), rng = rng))
+}
+
+fn main() {
+    references = map(reference_paths, process = load_reference)
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "krea2", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
+    text = load_text_encoder(text_path, family = "krea2", params_backend = "cpu", vision_path = vision_path)
+    vae = load_vae(vae_path, family = "krea2", params_backend = "cpu")
+
+    encode_rng = make_rng(rng_type, seed = seed)
+    reference_latents = map(references, process = encode_reference, vae = vae, rng = encode_rng, width = width, height = height)
+    vision_images = map(references, process = prepare_vision, longest_side = grounding_px)
+    condition = encode_prompt(text, prompt, width = width, height = height,
+        image_bindings = {scene = vision_images[0], subject = vision_images[-1]})
+    predict = predictor(model, condition, ref_latents = reference_latents,
+        ref_index_mode = "increase", force_ref_timestep_zero = false)
+
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    sigmas = make_sigmas(predict, latent = base, steps = steps, scheduler = scheduler)
+    rng = make_rng(rng_type, seed = seed)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = method, rng = rng)
+    image = vae_decode(vae, dit_to_vae_latents(vae, latent))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}

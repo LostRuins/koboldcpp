@@ -34,23 +34,23 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/sd3/sd3-5-large-txt2img.dgl) | Stable Diffusion 3.5 Large. |
+| [Text to image](../../dgl-templates/sd3/sd3-5-large-txt2img.dgl) | Stable Diffusion 3.5 Large. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\sd3\sd3-5-large-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd3\sd3-5-large-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/sd3/sd3-5-large-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/sd3/sd3-5-large-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -71,9 +71,9 @@ For example:
 ```powershell
 .\bin\Release\sd-cli.exe `
   -m ..\models\checkpoints\sd3.5_large.safetensors `
-  --clip_l ..\models\text_encoders\clip_l.safetensors `
-  --clip_g ..\models\text_encoders\clip_g.safetensors `
-  --t5xxl ..\models\text_encoders\t5xxl_fp16.safetensors `
+  --clip_l ..\models\clip\clip_l.safetensors `
+  --clip_g ..\models\clip\clip_g.safetensors `
+  --t5xxl ..\models\clip\t5xxl_fp16.safetensors `
   -p "a lovely cat holding a sign says \`"Stable diffusion 3.5 Large\`"" `
   --cfg-scale 4.5 `
   --sampling-method euler `
@@ -88,9 +88,9 @@ For example:
 ```sh
 ./bin/sd-cli \
   -m ../models/checkpoints/sd3.5_large.safetensors \
-  --clip_l ../models/text_encoders/clip_l.safetensors \
-  --clip_g ../models/text_encoders/clip_g.safetensors \
-  --t5xxl ../models/text_encoders/t5xxl_fp16.safetensors \
+  --clip_l ../models/clip/clip_l.safetensors \
+  --clip_g ../models/clip/clip_g.safetensors \
+  --t5xxl ../models/clip/t5xxl_fp16.safetensors \
   -p "a lovely cat holding a sign says \\\"Stable diffusion 3.5 Large\\\"" \
   --cfg-scale 4.5 \
   --sampling-method euler \
