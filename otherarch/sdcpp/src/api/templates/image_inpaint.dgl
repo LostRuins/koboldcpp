@@ -93,16 +93,24 @@ fn main({{inputs}}) {
 {% if flags.separate_negative_model %}
     negative_model = load_dit(negative_model_path{{model_options}})
 {% endif %}
+{% if flags.ideogram4_6_edit %}
+    positive_text = encode_prompt(text, edit_prompt, width = width, height = height, raw = true)
+{% else %}
     positive_text = encode_prompt(text, prompt, width = width, height = height{{prompt_options}})
+{% endif %}
 {% if flags.minit2i %}
     negative_text = zero_out(positive_text, fields = ["vector"])
 {% elif flags.ming %}
     negative_text = zero_out(positive_text)
-{% elif flags.ideogram %}
+{% elif flags.ideogram_uncond %}
     negative_text = {vector = tensor::vector([1])}
 {% else %}
 {% if flags.encode_negative %}
+{% if flags.ideogram4_6_edit %}
+    negative_text = encode_prompt(text, negative_edit_prompt, width = width, height = height, raw = true)
+{% else %}
     negative_text = encode_prompt(text, {{negative_prompt_input}}, width = width, height = height{{negative_prompt_options}})
+{% endif %}
 {% else %}
     negative_text = positive_text
 {% endif %}

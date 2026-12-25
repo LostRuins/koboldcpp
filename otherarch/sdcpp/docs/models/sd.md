@@ -41,29 +41,29 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [SD 1.4](../dgl/sd/sd1-4-txt2img.dgl) | Text-to-image generation. |
-| [SD 1.5](../dgl/sd/sd1-5-txt2img.dgl) | Text-to-image generation. |
-| [SDXL](../dgl/sd/sdxl-txt2img.dgl) | Text-to-image generation. |
-| [SD 1.4 image to image](../dgl/sd/sd1-4-img2img.dgl) | Start from an existing image. |
-| [SD 1.5 ControlNet](../dgl/sd/sd1-5-controlnet.dgl) | Use a pose control image. |
-| [SD 1.5 inpainting](../dgl/sd/sd1-5-inpainting.dgl) | Use an inpainting checkpoint and mask. |
-| [NitroSD Realism / NitroFusion](../dgl/sd/nitrosd-realism-nitrofusion.dgl) | Explicit noise schedule and custom prediction transform. |
+| [SD 1.4](../../dgl-templates/sd/sd1-4-txt2img.dgl) | Text-to-image generation. |
+| [SD 1.5](../../dgl-templates/sd/sd1-5-txt2img.dgl) | Text-to-image generation. |
+| [SDXL](../../dgl-templates/sd/sdxl-txt2img.dgl) | Text-to-image generation. |
+| [SD 1.4 image to image](../../dgl-templates/sd/sd1-4-img2img.dgl) | Start from an existing image. |
+| [SD 1.5 ControlNet](../../dgl-templates/sd/sd1-5-controlnet.dgl) | Use a pose control image. |
+| [SD 1.5 inpainting](../../dgl-templates/sd/sd1-5-inpainting.dgl) | Use an inpainting checkpoint and mask. |
+| [NitroSD Realism / NitroFusion](../../dgl-templates/sd/nitrosd-realism-nitrofusion.dgl) | Explicit noise schedule and custom prediction transform. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\sd\sd1-4-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd\sd1-4-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/sd/sd1-4-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-4-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

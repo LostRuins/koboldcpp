@@ -41,7 +41,7 @@ fn main({{inputs}}) {
     negative_text = zero_out(positive_text, fields = ["vector"])
 {% elif flags.ming %}
     negative_text = zero_out(positive_text)
-{% elif flags.ideogram %}
+{% elif flags.ideogram_uncond %}
     negative_text = {vector = tensor::vector([1])}
 {% else %}
 {% if flags.encode_negative %}

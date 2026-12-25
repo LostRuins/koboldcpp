@@ -1,0 +1,221 @@
+# version: 0.0.0
+# docs/models/minimax_h3.md — Reference-to-audio-video conditioning
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/minimax_h3_video_vae_int8_convrot.safetensors"
+    # @input {"type":"model","label":"Audio VAE","category":"vae"}
+    audio_vae_path = "models/vae/minimax_h3_audio_vae_fp32.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
+
+    # @input {"type":"image","label":"Pictures","list":true,"min":1,"max":9}
+    image_paths = ["input/ernie_image/turbo_example.png"]
+    # @input {"type":"video","label":"Videos","list":true,"max":3}
+    video_paths = []
+    # @input {"type":"checkbox","label":"Use video soundtracks"}
+    video_audio = true
+    # @input {"type":"audio","label":"Audio","list":true,"max":3}
+    audio_paths = []
+    # @output {"label":"Output video"}
+    output_path = "output/minimax-h3-reference-to-av_%05d.avi"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "Use the cat from <Picture 1> as the main character. Keep the cat's appearance, fur color, facial features, and identity consistent with the reference image. Create a 2-second cinematic video: start with an extreme close-up shot of the cat's face, focusing on its cute expression and detailed fur texture. The camera slowly rotates around the cat's head, creating a dynamic reveal. Then smoothly pull back and zoom out to reveal the full scene: the cat is standing confidently on a surfboard, riding ocean waves. Water splashes around the board, sea breeze gently moves the cat's fur, and the cat maintains a cute and fearless expression while surfing. Smooth camera movement, cinematic orbit shot, seamless zoom-out transition, low-angle wide shot, realistic ocean environment, golden sunlight, dynamic waves, high-quality realistic style, natural motion, no distortion, keep the cat's identity unchanged."
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cpu"
+    # @input {"type":"integer","label":"Width"}
+    width = 864
+    # @input {"type":"integer","label":"Height"}
+    height = 480
+    # @input {"type":"integer","label":"Frames","min":1}
+    frames = 56
+    # @input {"type":"integer","label":"FPS","min":1}
+    fps = 24
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 20
+    # @input {"type":"sampler","label":"Method"}
+    method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
+    scheduler = "discrete"
+    # @input {"type":"number","label":"Audio scale"}
+    audio_scale = 4
+}
+
+fn pack_av(video, audio, audio_scale) {
+    shape = tensor::shape(video)
+    count = tensor::numel(audio)
+    tail_channels = math::ceil_div(count, shape[0] * shape[1] * shape[2])
+    tail_shape = [shape[0], shape[1], shape[2], tail_channels, 1]
+    flat = tensor::reshape(tensor::mul(audio, audio_scale), [count])
+    padded = tensor::pad(flat, [0, math::product(tail_shape) - count])
+    return tensor::concat([video, tensor::reshape(padded, tail_shape)], axis = 3)
+}
+
+fn unpack_audio(packed, channels, audio_shape, audio_scale) {
+    tail = packed[:, :, :, channels:]
+    flat = tensor::reshape(tail, [tensor::numel(tail)])
+    return tensor::div(tensor::reshape(flat[:math::product(audio_shape)], audio_shape), audio_scale)
+}
+
+fn h3_reference_noise(latent, seed) {
+    rng = make_rng("cuda", seed = seed)
+    return tensor::lerp(latent, tensor::randn_like(latent, rng = rng), 0.001)
+}
+
+fn sqrt_step(estimate, index, value) {
+    return (estimate + value / estimate) / 2
+}
+
+fn positive_sqrt(value) {
+    return fold(tensor::to_list(tensor::arange(0, 32)), value + 1.0, process = sqrt_step, value = value)
+}
+
+# Keeps the aspect ratio, scales to `area` and rounds both sides to multiples of `factor`.
+fn fit_area(input, axes, area, factor) {
+    shape = tensor::shape(input)
+    source_width = shape[axes[0]]
+    source_height = shape[axes[1]]
+    width = positive_sqrt(area * source_width / source_height)
+    rounded = [math::round(width / factor) * factor, math::round(width * source_height / source_width / factor) * factor]
+    size = tensor::maximum(tensor::vector(rounded, dtype = "i64"), tensor::full([2], factor, dtype = "i64"))
+    return tensor::interpolate(input, size = size, axes = axes, mode = "bilinear")
+}
+
+fn image_pixels(path, width, height) {
+    pixels = image::to_f32(image::load(path), channels = 3)
+    shape = tensor::shape(pixels)
+    return fit_area(pixels, [0, 1], math::min(width * height, shape[0] * shape[1]), 32)
+}
+
+fn load_clip(path, frames, with_audio) {
+    return video::load(path, max_frames = frames, fps_num = 24, fps_den = 1, audio = with_audio)
+}
+
+# Reference videos use 5 + 17k frames at 24 fps on a 768-pixel short edge, capped at 768x1344 and the source size.
+fn clip_pixels(clip) {
+    source = clip.video.frames
+    shape = tensor::shape(source)
+    aligned = math::floor((shape[3] - 5) / 17) * 17 + 5
+    short_edge = math::min(shape[1], shape[2])
+    long_edge = shape[1] + shape[2] - short_edge
+    area = math::min(math::min(math::floor(589824 * long_edge / short_edge), 1032192), shape[1] * shape[2])
+    return image::to_f32(fit_area(source[:, :, :, :aligned], [1, 2], area, 32), channels = 3)
+}
+
+fn encode_visual(pixels, vae, rng, seed) {
+    return h3_reference_noise(vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = rng)), seed)
+}
+
+fn encode_sound(sound, audio_vae) {
+    return audio_vae_encode(audio_vae, sound.samples, sample_rate = sound.sample_rate)
+}
+
+fn clip_sound(clip) {
+    return clip.audio
+}
+
+fn load_sound(path) {
+    return audio::load(path)
+}
+
+fn image_media(pixels) {
+    return {image = pixels}
+}
+
+fn video_media(pixels) {
+    return {video = {frames = pixels, fps_num = 24, fps_den = 1}, stride = 12}
+}
+
+fn audio_media(sound) {
+    return {audio = sound}
+}
+
+fn count_item(total, item) {
+    return total + 1
+}
+
+fn image_block(index) {
+    return {kind = "image", video = index}
+}
+
+fn video_block(index, first_video) {
+    return {kind = "video", video = first_video + index}
+}
+
+fn video_audio_block(index, first_video) {
+    return {kind = "video_audio", video = first_video + index, audio = index}
+}
+
+fn audio_block(index, first_audio) {
+    return {kind = "audio", audio = first_audio + index}
+}
+
+# Each video's soundtrack is presented just before the video, as in the C API.
+fn add_clip_media(media, index, sounds, videos) {
+    return list::concat(list::concat(media, sounds[index:index + 1]), videos[index:index + 1])
+}
+
+fn main() {
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "minimax_h3", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
+    text = load_text_encoder(text_path, family = "minimax_h3", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "minimax_h3", params_backend = "cpu")
+    audio_vae = load_audio_vae(audio_vae_path, family = "minimax_h3", params_backend = "cpu")
+
+    rng = make_rng(rng_type, seed = seed)
+    video_base = tensor::zeros(latent_shape(vae, width = width, height = height, frames = frames))
+    audio_shape = audio_latent_shape(audio_vae, frames = frames, fps = fps)
+    base = pack_av(video_base, tensor::zeros(audio_shape), audio_scale = audio_scale)
+
+    images = map(image_paths, process = image_pixels, width = width, height = height)
+    clips = map(video_paths, process = load_clip, frames = frames, with_audio = video_audio)
+    videos = map(clips, process = clip_pixels)
+    clip_sounds = map(if video_audio { clips } else { clips[:0] }, process = clip_sound)
+    sounds = map(audio_paths, process = load_sound)
+    image_count = fold(image_paths, 0, process = count_item)
+    video_count = fold(video_paths, 0, process = count_item)
+    audio_count = fold(audio_paths, 0, process = count_item)
+
+    # Pictures come before videos; video soundtracks come before standalone audio.
+    ref_latents = map(list::concat(images, videos), process = encode_visual, vae = vae, rng = rng, seed = seed)
+    ref_audios = map(list::concat(clip_sounds, sounds), process = encode_sound, audio_vae = audio_vae)
+    video_indices = tensor::to_list(tensor::arange(0, video_count))
+    silent_indices = if video_audio { video_indices[:0] } else { video_indices }
+    voiced_indices = if video_audio { video_indices } else { video_indices[:0] }
+    image_blocks = map(tensor::to_list(tensor::arange(0, image_count)), process = image_block)
+    video_blocks = list::concat(map(silent_indices, process = video_block, first_video = image_count),
+        map(voiced_indices, process = video_audio_block, first_video = image_count))
+    first_audio = if video_audio { video_count } else { 0 }
+    audio_blocks = map(tensor::to_list(tensor::arange(0, audio_count)), process = audio_block, first_audio = first_audio)
+    reference_blocks = list::concat(list::concat(image_blocks, video_blocks), audio_blocks)
+
+    sound_media = map(clip_sounds, process = audio_media)
+    clip_media = map(videos, process = video_media)
+    image_media_items = map(images, process = image_media)
+    media_start = list::concat(image_media_items, list::concat(sound_media[:0], clip_media[:0]))
+    visual_media = fold(video_indices, media_start, process = add_clip_media, sounds = sound_media, videos = clip_media)
+    media = list::concat(visual_media, map(sounds, process = audio_media))
+    condition = encode_prompt(text, prompt, width = width, height = height, media = media)
+    predict = predictor(model, condition, audio_length = audio_shape[0], ref_latents = ref_latents, ref_audios = ref_audios, reference_blocks = reference_blocks)
+    sigmas = make_sigmas(predict, latent = base, steps = steps, scheduler = scheduler)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = method, rng = rng)
+    video_latent = latent[:, :, :tensor::shape(video_base)[2], :tensor::shape(video_base)[3]]
+    output_frames = vae_decode(vae, dit_to_vae_latents(vae, video_latent))
+    sound_latent = unpack_audio(latent, channels = tensor::shape(video_base)[3], audio_shape = audio_shape, audio_scale = audio_scale)
+    audio = audio_vae_decode(audio_vae, sound_latent)
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio)
+    return {output_path = saved_path}
+}
