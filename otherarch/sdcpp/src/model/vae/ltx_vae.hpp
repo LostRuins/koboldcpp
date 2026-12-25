@@ -1237,6 +1237,7 @@ struct LTXVideoVAE : public VAE {
               prefix,
               use_normalized_latents),
           VAE(version, backend, prefix, weight_manager) {
+        tile_decoder = TileDecoder::Streaming;
         vae.init(params_ctx, tensor_storage_map, prefix);
         decode_timestep_tensor.values()[0] = vae.decode_timestep;
     }
@@ -1247,6 +1248,14 @@ struct LTXVideoVAE : public VAE {
 
     bool supports_temporal_tiling(VAETemporalDirection direction) const override {
         return direction == VAETemporalDirection::DECODE;
+    }
+
+    VAETemporalTilePlan make_decode_plan(int64_t frames, const VAETemporalTilingConfig& config) override {
+        return make_vae_temporal_tile_plan(frames, config);
+    }
+
+    int get_temporal_tile_output_scale(VAETemporalDirection) const override {
+        return 8;
     }
 
     int get_default_temporal_tile_frames(VAETemporalDirection direction) const override {
@@ -1267,9 +1276,8 @@ struct LTXVideoVAE : public VAE {
         return "ltx_vae_temporal_feat:" + std::to_string(feat_idx);
     }
 
-    ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
+    ggml_cgraph* build_graph(ggml_tensor* z, bool decode_graph) override {
         ggml_cgraph* gf       = new_graph_custom(20480);
-        ggml_tensor* z        = make_input(z_tensor);
         ggml_tensor* timestep = nullptr;
         if (timestep_conditioning) {
             timestep = make_input(decode_timestep_tensor);
@@ -1283,11 +1291,8 @@ struct LTXVideoVAE : public VAE {
         return gf;
     }
 
-    ggml_cgraph* build_temporal_tile_graph(const sd::Tensor<float>& z_chunk_tensor,
-                                           int chunk_idx,
-                                           int chunk_overlap) {
+    ggml_cgraph* build_temporal_tile_graph(ggml_tensor* z, const VAETemporalTile& tile, int) override {
         ggml_cgraph* gf       = new_graph_custom(20480);
-        ggml_tensor* z        = make_input(z_chunk_tensor);
         ggml_tensor* timestep = nullptr;
         if (timestep_conditioning) {
             timestep = make_input(decode_timestep_tensor);
@@ -1304,8 +1309,8 @@ struct LTXVideoVAE : public VAE {
                                                   z,
                                                   timestep,
                                                   feat_map,
-                                                  chunk_idx,
-                                                  chunk_overlap,
+                                                  static_cast<int>(tile.start),
+                                                  tile.overlap,
                                                   feat_count);
 
         for (int feat_idx = 0; feat_idx < feat_count && feat_idx < static_cast<int>(feat_map.size()); ++feat_idx) {
@@ -1324,7 +1329,7 @@ struct LTXVideoVAE : public VAE {
                                                       size_t expected_dim,
                                                       const VAETemporalTilingConfig& config) {
         const int64_t total_frames = input.shape()[2];
-        auto plan                  = make_vae_temporal_tile_plan(total_frames, config);
+        auto plan                  = make_decode_plan(total_frames, config);
 
         LOG_VERBOSE("Using streaming temporal tiling: temporal_tile_frames=%d, temporal_tile_overlap=%d, total latent frames=%lld, resulting in %d tiles",
                     plan.tile_frames,
@@ -1343,9 +1348,7 @@ struct LTXVideoVAE : public VAE {
                         tile.overlap);
 
             auto get_graph = [&]() -> ggml_cgraph* {
-                return build_temporal_tile_graph(z_chunk,
-                                                 static_cast<int>(tile.start),
-                                                 tile.overlap);
+                return build_temporal_tile_graph(make_input(z_chunk), tile, config.decode_frames);
             };
             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false),
                                                    expected_dim);
@@ -1402,7 +1405,7 @@ struct LTXVideoVAE : public VAE {
             }
         }
         auto get_graph = [&]() -> ggml_cgraph* {
-            return build_graph(input, decode_graph);
+            return build_graph(make_input(input), decode_graph);
         };
         auto result = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), expected_dim);
         if (result.empty()) {

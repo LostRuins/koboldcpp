@@ -29,7 +29,7 @@
 {% if flags.conditioned %}
     hires_video_mask = tensor::full([hires_video_shape[0], hires_video_shape[1], hires_video_shape[2], 1, 1], 1)
 {% if flags.first %}
-    hires_first_pixels = tensor::unsqueeze(image::to_f32(fit_canvas(first_frame, hires_width, hires_height, mode = "nearest"), channels = 3), axis = 2)
+    hires_first_pixels = tensor::unsqueeze(image::to_f32(fit_keyframe(first_frame, hires_width, hires_height), channels = 3), axis = 2)
     hires_first_latent = vae_to_dit_latents(vae, vae_encode(vae, hires_first_pixels, rng = encode_rng{{vae_run_options}}))
     hires_first = tensor::replace_slice(hires_video, hires_first_latent, axis = 2, start = 0)
     hires_first_mask = tensor::index_fill(hires_video_mask, axis = 2, indices = [0], value = 0)
@@ -38,7 +38,7 @@
     hires_first_mask = hires_video_mask
 {% endif %}
 {% if flags.last %}
-    hires_last_pixels = tensor::unsqueeze(image::to_f32(fit_canvas(last_frame, hires_width, hires_height, mode = "nearest"), channels = 3), axis = 2)
+    hires_last_pixels = tensor::unsqueeze(image::to_f32(fit_keyframe(last_frame, hires_width, hires_height), channels = 3), axis = 2)
     hires_last_latent = vae_to_dit_latents(vae, vae_encode(vae, hires_last_pixels, rng = encode_rng{{vae_run_options}}))
     hires_conditioned = tensor::concat([hires_first, hires_last_latent], axis = 2)
     hires_condition_mask = tensor::concat([hires_first_mask, tensor::zeros([hires_video_shape[0], hires_video_shape[1], tensor::shape(hires_last_latent)[2], 1, 1])], axis = 2)

@@ -196,7 +196,7 @@ namespace sd::download {
         client.enable_server_certificate_verification(true);
         client.enable_server_hostname_verification(true);
         client.set_connection_timeout(10);
-        client.set_read_timeout(30);
+        client.set_read_timeout(15);
         client.set_write_timeout(10);
         client.set_decompress(false);
         if (const char* ca = std::getenv("SSL_CERT_FILE"); ca && *ca)
@@ -494,12 +494,19 @@ namespace sd::download {
 
         constexpr int max_retries = 2;
         int retries               = 0;
+        int64_t retry_progress    = 0;
         uint64_t transferred      = 0;
         bool retried_checkpoint   = false;
         bool refreshed_url        = false;
         bool sequential_only      = false;
         const auto report         = [&](int64_t completed, int64_t total) { events.progress(completed, total, transferred); };
-        const auto retry_download = [&](std::string_view action, const std::string& detail) {
+        // `saved` is the byte count a retry resumes from. Only retries that make no saved progress
+        // count toward the limit, so an unstable connection can keep resuming a large download.
+        const auto retry_download = [&](std::string_view action, const std::string& detail, int64_t saved = 0) {
+            if (saved > retry_progress) {
+                retry_progress = saved;
+                retries        = 0;
+            }
             if (retries == max_retries || cancelled())
                 return false;
             ++retries;
@@ -536,6 +543,8 @@ namespace sd::download {
             bool fetch_ranges      = false;
             bool advertised_ranges = false;
             auto last_progress     = std::chrono::steady_clock::now();
+            // A temporary file that is not a checkpoint is discarded before the next attempt.
+            const auto saved_bytes = [&] { return ranges && file && file->persistent() ? ranges->completed() : 0; };
 
             const auto response = client.Get(
                 url.target.substr(0, url.target.find('?')), request_headers,
@@ -620,7 +629,7 @@ namespace sd::download {
             if (!response && status == 0) {
                 const auto detail = httplib::to_string(response.error());
                 if (retryable_transport_error(response.error()) &&
-                    retry_download("Retrying HTTPS download", detail))
+                    retry_download("Retrying HTTPS download", detail, saved_bytes()))
                     continue;
                 throw std::runtime_error("HTTPS request to " + url.host + " failed: " + detail);
             }
@@ -633,7 +642,7 @@ namespace sd::download {
             }
             if (status != 200) {
                 const auto detail = "HTTP " + std::to_string(status);
-                if (retryable_http_status(status) && retry_download("Retrying HTTPS download", detail))
+                if (retryable_http_status(status) && retry_download("Retrying HTTPS download", detail, saved_bytes()))
                     continue;
                 throw std::runtime_error(detail + " from " + url.host);
             }
@@ -653,7 +662,7 @@ namespace sd::download {
                     const auto action = refresh   ? "Refreshing download URL"
                                         : restart ? "Restarting sequential download"
                                                   : "Retrying remaining HTTPS ranges";
-                    if (!retry_download(action, result.detail)) {
+                    if (!retry_download(action, result.detail, ranges->completed())) {
                         refresh = false;
                         restart = false;
                         break;
@@ -689,7 +698,7 @@ namespace sd::download {
                     if (!response)
                         detail += " (" + httplib::to_string(response.error()) + ")";
                     if (file && (response || retryable_transport_error(response.error())) &&
-                        retry_download("Retrying HTTPS download", detail))
+                        retry_download("Retrying HTTPS download", detail, saved_bytes()))
                         continue;
                     throw std::runtime_error("incomplete HTTPS response from " + url.host + " after " +
                                              std::to_string(retries) + " retries: " + detail);

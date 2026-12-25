@@ -125,7 +125,7 @@ cmake --build . --config Release
 
 The sd.cpp SageAttention extension is included when using CUDA with patched
 GGML (`SD_USE_UPSTREAM_GGML=OFF`).
-See [SageAttention](guides/sage_attention.md) for GPU requirements and `--attn-type sage|int8` usage.
+See [SageAttention](guides/sage_attention.md) for GPU requirements and `--attn-type sage|sage1|sage2|sage2++|sage3|int8` usage.
 
 This provides GPU acceleration using NVIDIA GPU. Make sure to have the CUDA toolkit installed. You can download it from your Linux distro's package manager (e.g. `apt install nvidia-cuda-toolkit`) or from here: [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads). Recommended to have at least 4 GB of VRAM.
 
@@ -165,6 +165,8 @@ takes precedence. Non-CUDA builds do not require CUTLASS.
 ## Build with HIPBLAS
 
 Use `-DSD_HIPBLAS=ON` for AMD GPU acceleration through HIP and hipBLAS.
+With patched GGML, compatible RDNA3, RDNA3.5 and RDNA4 targets also include
+[SageAttention and INT8 attention](guides/sage_attention.md#hip).
 Install a compatible AMD GPU driver and the ROCm SDK, including the HIP compiler,
 hipBLAS, rocBLAS, and their development files. See
 [AMD's ROCm installation guide](https://rocm.docs.amd.com/en/latest/install/rocm.html)
@@ -280,6 +282,14 @@ mkdir build && cd build
 cmake .. -DSD_VULKAN=ON
 cmake --build . --config Release
 ```
+
+Native BF16 matrix multiplication requires a `glslc` that supports
+`GL_EXT_bfloat16` and a GPU driver that exposes BF16 cooperative matrices.
+The Linux x86-64 and Windows x64 release builds use Vulkan SDK 1.4.328.1.
+If CMake reports `GL_EXT_bfloat16 not supported by glslc`, use a fresh build
+directory and pass `-DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK/bin/glslc"` with
+the SDK environment set up. Check the selected GPU in `sd-cli --list-devices`
+for `bf16: 1`. Builds without native support can still load BF16 weights.
 
 ## Build with OpenCL (for Adreno GPU)
 

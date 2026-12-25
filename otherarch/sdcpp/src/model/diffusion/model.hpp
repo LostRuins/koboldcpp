@@ -99,6 +99,7 @@ struct MiniMaxH3DiffusionExtra {
     float video_sigma_shift                                       = 12.f;
     float audio_sigma_shift                                       = 3.f;
     float video_sigma_next                                        = NAN;
+    uint64_t prefix_id                                            = 0;
 };
 
 struct MiniT2IDiffusionExtra {

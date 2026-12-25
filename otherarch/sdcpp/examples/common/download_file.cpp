@@ -55,6 +55,7 @@ namespace sd::download {
 #ifdef _WIN32
         std::vector<HANDLE> parents;
         HANDLE handle = INVALID_HANDLE_VALUE;
+        fs::path cache_path;
 #else
         int parent        = -1;
         int cache         = -1;
@@ -84,7 +85,8 @@ namespace sd::download {
                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
             };
             auto directory = open_directory();
-            if (directory == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) {
+            // Another download can remove an empty cache directory between creating and opening it.
+            for (int attempt = 0; attempt < 3 && directory == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND; ++attempt) {
                 if (!CreateDirectoryW(path.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
                     throw file_error("cannot create download directory");
                 directory = open_directory();
@@ -104,9 +106,10 @@ namespace sd::download {
         constexpr DWORD access = GENERIC_READ | GENERIC_WRITE | DELETE;
         if (!checkpoint.empty()) {
             hold_directory(fs::u8path(cache_directory));
-            temporary = checkpoint;
-            handle    = CreateFileW((path / fs::u8path(temporary)).c_str(), access, 0, nullptr, OPEN_ALWAYS,
-                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            cache_path = path;
+            temporary  = checkpoint;
+            handle     = CreateFileW((path / fs::u8path(temporary)).c_str(), access, 0, nullptr, OPEN_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
             if (handle != INVALID_HANDLE_VALUE) {
                 BY_HANDLE_FILE_INFORMATION info{};
                 if (!GetFileInformationByHandle(handle, &info))
@@ -141,6 +144,9 @@ namespace sd::download {
         }
         for (auto it = parents.rbegin(); it != parents.rend(); ++it)
             CloseHandle(*it);
+        // Fails while the cache holds another checkpoint or another download holds the directory.
+        if (!cache_path.empty())
+            RemoveDirectoryW(cache_path.c_str());
     }
 
     bool StagedFile::write(const char* data, size_t size) {
@@ -220,21 +226,30 @@ namespace sd::download {
         }
         int fd = -1;
         if (!checkpoint.empty()) {
-            if (mkdirat(parent, cache_directory, 0700) < 0 && errno != EEXIST)
-                throw file_error("cannot create download cache");
-            cache = openat(parent, cache_directory, directory_flags);
-            if (cache < 0)
-                throw file_error("cannot open download cache");
-            struct stat status{};
-            if (fstat(cache, &status) < 0)
-                throw file_error("cannot inspect download cache");
-            if (status.st_uid != geteuid() || (status.st_mode & 077) != 0)
-                throw std::runtime_error("unsafe download cache permissions");
-
             temporary = checkpoint;
-            fd        = openat(cache, temporary.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
-            if (fd < 0)
-                throw file_error("cannot open download checkpoint");
+            struct stat status{};
+            // Another download can remove the cache once it is empty, so retry if it disappears.
+            for (int attempt = 0; fd < 0; ++attempt) {
+                if (cache >= 0) {
+                    close(cache);
+                    cache = -1;
+                }
+                if (mkdirat(parent, cache_directory, 0700) < 0 && errno != EEXIST)
+                    throw file_error("cannot create download cache");
+                cache = openat(parent, cache_directory, directory_flags);
+                if (cache < 0) {
+                    if (errno == ENOENT && attempt < 2)
+                        continue;
+                    throw file_error("cannot open download cache");
+                }
+                if (fstat(cache, &status) < 0)
+                    throw file_error("cannot inspect download cache");
+                if (status.st_uid != geteuid() || (status.st_mode & 077) != 0)
+                    throw std::runtime_error("unsafe download cache permissions");
+                fd = openat(cache, temporary.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+                if (fd < 0 && (errno != ENOENT || attempt >= 2))
+                    throw file_error("cannot open download checkpoint");
+            }
             if (fstat(fd, &status) < 0) {
                 const auto error = file_error("cannot inspect download checkpoint");
                 close(fd);
@@ -265,6 +280,12 @@ namespace sd::download {
         if (fd < 0) {
             temporary = temporary_name();
             fd        = openat(temporary_dir(), temporary.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (fd < 0 && errno == ENOENT && cache >= 0) {
+                // Another download removed the cache after its last checkpoint; stage beside the target.
+                close(cache);
+                cache = -1;
+                fd    = openat(parent, temporary.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            }
             if (fd < 0)
                 throw file_error("cannot create temporary download file");
             owned = true;
@@ -282,8 +303,11 @@ namespace sd::download {
             unlinkat(temporary_dir(), temporary.c_str(), 0);
         if (stream)
             std::fclose(stream);
-        if (cache >= 0)
+        if (cache >= 0) {
             close(cache);
+            // Fails while the cache holds another checkpoint.
+            unlinkat(parent, cache_directory, AT_REMOVEDIR);
+        }
         if (parent >= 0)
             close(parent);
     }

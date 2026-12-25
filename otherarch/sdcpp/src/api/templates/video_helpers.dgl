@@ -1,10 +1,25 @@
-fn fit_canvas(input, width, height, mode) {
+fn crop_canvas(input, width, height) {
     shape = tensor::shape(input)
     crop_width = math::min(shape[1], math::floor(shape[2] * width / height))
     crop_height = math::min(shape[2], math::floor(shape[1] * height / width))
     start = [math::floor((shape[1] - crop_width) / 2), math::floor((shape[2] - crop_height) / 2)]
-    cropped = tensor::crop(input, axes = [1, 2], start = start, size = [crop_width, crop_height])
+    return tensor::crop(input, axes = [1, 2], start = start, size = [crop_width, crop_height])
+}
+
+fn fit_canvas(input, width, height, mode) {
+    cropped = crop_canvas(input, width, height)
     return tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = mode)
+}
+
+fn fit_keyframe(input, width, height) {
+    cropped = crop_canvas(input, width, height)
+    shape = tensor::shape(cropped)
+    # DGL if conditions must be known before runtime tensor sizes are available.
+    min_growth = math::min(width - shape[1], height - shape[2])
+    downscale = math::min(1, -math::min(0, min_growth))
+    filters = [{mode = "nearest", antialias = false}, {mode = "lanczos", antialias = true}]
+    filter = filters[downscale]
+    return tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = filter.mode, antialias = filter.antialias)
 }
 
 fn pack_av(video, audio, audio_scale) {

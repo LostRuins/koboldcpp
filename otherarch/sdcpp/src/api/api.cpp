@@ -107,6 +107,20 @@ sd_dgl_ctx_t* sd_ctx_get_dgl_ctx(sd_ctx_t* context) {
     return context && context->engine ? &context->engine->execution : nullptr;
 }
 
+sd_status_t sd_ctx_preload_models(sd_ctx_t* context) {
+    return sd::api::call([&] {
+        if (!context || !context->engine)
+            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "context is required");
+        auto& engine = *context->engine;
+        sd::api::GenerationRun run(engine);
+        if (!engine.execution.keep_resources)
+            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "cannot preload models with run_once");
+        run.execute_program(sd::api::preload_program(engine));
+        return SD_STATUS_OK;
+    },
+                         SD_STATUS_LOAD_FAILED);
+}
+
 static sd_status_t set_model_options(sd_ctx_t* context, const sd_ctx_opt_t* options, sd_result_kind_t kind) {
     return sd::api::call([&] {
         if (!context || !context->engine)

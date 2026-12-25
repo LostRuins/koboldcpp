@@ -393,6 +393,25 @@ gate overlap, and FP16 copy overlap use scheduler workspace. These registrations
 require no CUTLASS, compile for CUDA/HIP/MUSA, and support reusable CUDA Graph
 replay. Their former native fusion implementations have been removed from ggml.
 
+`src/core/cuda/lora.cu` registers CUDA fusion for the scale and residual add of
+a linear LoRA in `forward` mode. On SM 80 or newer, supported up projections can
+also fuse the matrix multiplication, omitting both full-width intermediates.
+With default precision, FP16 weights keep the native up projection. BF16
+weights use WMMA through rank 128 or a CUTLASS epilogue for larger ranks
+through 256. Both paths round the scale and add separately in FP32.
+
+For explicit `GGML_PREC_F32` accumulation, cuBLASLt reads the FP32 down
+projection and residual, and writes the result directly to the ADD output.
+It follows the backend cuBLAS handle's TF32 math mode. FP16 and BF16 up
+weights are expanded to FP32 in scheduler workspace. FP32 weights are used
+directly. The GEMM epilogue can round scaling and addition together. This
+path requires a single matrix with at least 512 rows and total scratch
+smaller than the up projection, including 4 MiB of cuBLASLt workspace.
+If cuBLASLt reports an unsupported operation, SGEMM accumulates into the
+output after copying the residual there when needed.
+Unsupported layouts or an explicit `GGML_CUDA_CUBLAS_COMPUTE_TYPE` keep the
+native GEMM. `GGML_CUDA_DISABLE_FUSION` disables both LoRA fusions.
+
 CUDA kernels can opt into device replay with `ggml_ext_register_kernel_ex` and
 `GGML_EXT_KERNEL_CAPTURE_SAFE`. The original registration function retains its
 per-execution callback behavior, and the descriptor ABI is unchanged. Opting in
@@ -504,6 +523,15 @@ Vulkan dispatch, buffer, copy, and workspace services without private backend
 headers. Vulkan currently handles packed group-256 activations with separate
 weight scales; unsupported custom nodes fall back to CPU.
 
+`src/core/vulkan/bf16.cpp` registers a preferred `MUL_MAT` kernel on AMD
+devices that support Wave64 and 16×16×16 KHR cooperative matrices with BF16
+inputs and FP32 accumulation. The extension packs contiguous FP32 activations
+into BF16 plan workspace and multiplies them by contiguous BF16 weights.
+Each workgroup computes a 128×128 output tile and masks partial token rows.
+The reduction dimension must be divisible by 32 and the output width by 128.
+Small matrices, batched operations, requests for FP32 activation precision,
+and devices without the required features keep the native ggml path.
+
 ## SageAttention
 
 The `ggml_ext_sage_attn` entry point is declared and implemented in sd.cpp's
@@ -531,26 +559,69 @@ SageAttention2/2++ toolkit and architecture requirements; the INT8 mode needs
 SM75. Capability checks use
 the application's compiled CUDA target as well as the physical device.
 
-CPU, HIP, MUSA, and Vulkan do not implement this NVIDIA-specific kernel. Existing
-model-level capability checks use flash attention for unsupported
-layers; a custom Sage node itself does not silently change algorithms.
+The HIP adapter in `src/core/cuda/hip_sage_attention.cu` registers the same
+operator for wave32 RDNA3, RDNA3.5 and RDNA4 devices. It checks the compiled
+device image for WMMA support at registration. `hip_sage_kernels.cuh` packs
+strided Q/K/V into scheduler workspace, runs online softmax and writes F32
+output directly on the backend stream. The launch sequence is graph capture
+safe. HIP accepts unmasked layers up to head dimension 128 in SageAttention1,
+SageAttention2 (RDNA4 only) and INT8 modes.
+
+For RDNA4 SageAttention2, the HIP scheduler can fuse two single-use
+`RMSNorm -> Mul -> split-half RoPE -> View` chains with the attention node.
+This path handles 128-channel F32 heads. It packs Q directly and recomputes
+rotated K after reducing its channel means, avoiding both rotated F32 buffers.
+The reduction uses the existing 512-token chunks and K workspace. The ordinary
+path remains available when a chain has another consumer, the layout is
+unsupported, or `GGML_CUDA_DISABLE_FUSION` is set to 1.
+
+The FP8 value packer reduces, transposes and quantizes F32 V in one pass for
+eligible grids. For strided sequences above 8192 and up to 16384 padded
+tokens, it processes eight channels per block when there are at least 2048
+channels across all KV heads and batches.
+
+Model-level capability checks use flash attention for unsupported layers.
+A custom Sage node itself does not silently change algorithms.
 
 ## Sol-Attn
 
 The `ggml_ext_sol_attn` entry point lives in the common sd.cpp graph construction
-files and constructs `sd.sol_attn.v1`. It accepts contiguous F32 Q/K/V tensors
-with shape `[128, tokens, heads, batch]`, a positive finite scale, and finite tau.
-The output remains F32 `[128, heads, tokens, batch]`. No current sd.cpp model or
-CLI path calls this entry point; the migration preserves its low-level behavior.
+files and constructs `sd.sol_attn.v1`. It accepts F32 Q/K/V tensors of identical
+shape `[128, tokens, heads, batch]` with contiguous rows and strided higher
+dimensions, a positive finite scale, and finite tau. The F32 output is
+`[128, heads, tokens, batch]`. The shared attention builder passes Q/K/V as
+views and falls back to flash attention when the layer or backend is unsupported.
+MiniMax H3 sets the exact key prefix to the start of the target video tokens.
+A key block intersecting this prefix always uses exact attention, including a
+partial block.
 
-`src/core/cuda/sol_attention.cu` owns packing, block summaries, threshold
-selection, and the BF16 tensor-core kernel. Temporary storage is separate
-scheduler workspace, so the output allocation contains only the output tensor.
-The kernel uses the public backend stream service and direct CUDA/PTX operations.
+`src/core/cuda/sol_attention.cu` computes the block summaries, threshold, and
+routing mask. Unselected blocks contribute BF16 summaries. Selected blocks use
+the shared INT8 attention preprocessing and CUDA kernel for token-level QK and
+PV. The INT8 kernel merges both branches by their softmax normalization weights.
+The kernels use the public backend stream service and scheduler workspace.
 Registration requires CUDA 12 or newer, an SM80-or-newer device, and an application
 kernel compiled for SM80 or newer. CPU, HIP, MUSA, and Vulkan do not advertise
 support. ggml no longer contains a Sol-Attn opcode, constructor, allocation rule,
 or backend kernel.
+
+## Spark-Attn
+
+`sd.spark_attn.v1` uses the same F32 views and output layout as Sol-Attn.
+The H3 transformer passes the target-video offset as the exact KV prefix.
+Blocks touching this prefix retain their order and use token-level attention.
+Wan and LTX-2 video self-attention pass zero because their text conditioning
+uses separate cross-attention. The default prefix of `-1` disables Spark-Attn
+even if the query and key lengths happen to match.
+
+The CUDA extension builds a per-head permutation from sampled Q projections of
+K and sorts balanced partitions into 64-token blocks. Quantization reads the
+input through that permutation and the output stores directly to its original
+rows. Top-K routing and weighted KV summaries feed the shared Sol/Sage kernels.
+The compressed branch uses a per-block log-mass bias and shares the routed
+INT8 branch's log-normalizer convention. Scheduler workspace holds the
+permutation, routing, and sort scratch. The kernel regenerates them from the
+current inputs for every execution, including CUDA Graph replay.
 
 ## Public graph access
 

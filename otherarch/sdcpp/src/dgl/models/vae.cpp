@@ -179,7 +179,9 @@ namespace sd::dgl::models {
                    : first_stage_model->diffusion_to_vae_latents(latent);
     }
 
-    sd::Tensor<float> VAE::decode_vae_latents(const sd::Tensor<float>& latents, bool decode_video) {
+    sd::Tensor<float> VAE::decode_vae_latents(const sd::Tensor<float>& latents, bool decode_video, Tensor<uint8_t>* packed) {
+        if (packed)
+            *packed = {};
         report_run_progress("vae_decode");
         first_stage_model->clear_device_memory_error();
         auto tiling_params                = first_stage_model->resolve_tiling_params(vae_tiling_params);
@@ -194,16 +196,21 @@ namespace sd::dgl::models {
                                                    latents.shape()[0], latents.shape()[1])) {
                 break;
             }
-            auto decoded = first_stage_model->decode(n_threads, latents, tiling_params, decode_video, circular_x, circular_y);
+            auto decoded = first_stage_model->decode(n_threads, latents, tiling_params, decode_video, circular_x, circular_y, false, packed);
+            if (packed && !packed->empty()) {
+                if (sd_version_is_minimax_h3_image(version()))
+                    packed->reshape_({3, packed->shape()[1], packed->shape()[2]});
+                return {};
+            }
             if (sd_version_is_minimax_h3_image(version()) && !decoded.empty() && decoded.dim() == 5) {
                 decoded = decoded.squeeze(2);
             }
             if (!decoded.empty()) {
                 return decoded;
             }
-            if (!sd::backend_fit::prepare_vae_decode_retry_tiling(tiling_params, prefer_temporal_tiling,
-                                                                  first_stage_model->last_compute_status(),
-                                                                  tile_size_w, tile_size_h, first_stage_model->get_scale_factor())) {
+            if (!sd::backend_fit::prepare_vae_tiling_retry(tiling_params, prefer_temporal_tiling,
+                                                           first_stage_model->last_compute_status(),
+                                                           tile_size_w, tile_size_h, first_stage_model->get_scale_factor())) {
                 break;
             }
         }

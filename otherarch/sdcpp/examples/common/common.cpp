@@ -528,7 +528,8 @@ ArgOptions SDContextParams::get_options() {
         {"",
          "--split-mode",
          "weight distribution for modules assigned multiple devices (--backend \"diffusion=cuda0&cuda1\"): "
-         "layer (whole transformer blocks per device, default) or row (matmul rows split across devices, CUDA only). "
+         "layer (whole transformer blocks per device, default) or row (matmul rows split across devices). "
+         "Row requires GGML split-buffer support. With bundled or current upstream GGML, CUDA falls back to layer. "
          "Accepts a single mode or per-module assignments, e.g. row or diffusion=row,te=layer",
          (int)',',
          &split_mode},
@@ -568,7 +569,7 @@ ArgOptions SDContextParams::get_options() {
          true, &list_devices},
         {"",
          "--disable-prefetch",
-         "disable asynchronous next-segment weight prefetch (defaults to false)",
+         "disable asynchronous weight prefetch (defaults to false)",
          true, &disable_prefetch},
         {"",
          "--disable-segmented-compute",
@@ -576,7 +577,7 @@ ArgOptions SDContextParams::get_options() {
          true, &disable_segmented_compute},
         {"",
          "--eager-load",
-         "read params at model-load time into the highest residency location with free capacity instead of on first use (defaults to false)",
+         "read weights at model load as capacity allows; sd-server loads the startup model before listening (defaults to false)",
          true, &eager_load},
         {"",
          "--force-sdxl-vae-conv-scale",
@@ -716,12 +717,12 @@ ArgOptions SDContextParams::get_options() {
          }},
         {"",
          "--attn-type",
-         "auto|flash|sage|int8|off (i8 is an alias of int8) or module assignments (default: auto), "
-         "e.g. auto,diffusion=int8,te=off. sage and int8 are diffusion-only and use flash attention "
+         "auto|flash|sage|sage1|sage2|sage2++|sage3|int8|sol|spark|off (i8 is an alias of int8) or module assignments (default: auto), "
+         "e.g. auto,diffusion=sol,te=off. All sage modes, int8, sol, and spark are diffusion-only and use flash attention "
          "for unsupported layers. Repeated options and their aliases merge in order",
          [this](int argc, const char** argv, int index) {
              if (++index >= argc || argv[index][0] == '\0') {
-                 LOG_ERROR("--attn-type requires auto, flash, sage, int8, off, or module assignments");
+                 LOG_ERROR("--attn-type requires auto, flash, sage, sage1, sage2, sage2++, sage3, int8, sol, spark, off, or module assignments");
                  return -1;
              }
              return append_attn_type("--attn-type", argv[index]) ? 1 : -1;
@@ -805,9 +806,10 @@ ArgOptions SDContextParams::get_options() {
          on_prediction_arg},
         {"",
          "--lora-apply-mode",
-         "Select auto (default), immediately, or at_runtime for LoRA application. "
-         "Auto merges unquantized weights on the compute backend when row splitting is off. "
-         "It applies LoRA at runtime for quantized, offloaded, or row-split weights.",
+         "Select auto (default), merge (merge into model weights), or forward (apply in the forward graph). "
+         "Auto selects merge for unquantized and INT8 tensorwise weights on the compute backend or in CPU RAM, "
+         "unless row splitting is active. It selects forward otherwise. "
+         "The deprecated aliases immediately (merge) and at_runtime (forward) still work and will be removed in a future release.",
          on_lora_apply_mode_arg},
     };
 
