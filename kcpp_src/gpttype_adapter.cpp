@@ -720,6 +720,7 @@ static size_t estimate_draft_autofit_tax_mb(
             hp_ngl_skip,
             hp_n_ctx_train,
             hp_n_expert,
+            nullptr,
             GGML_LOG_LEVEL_ERROR);
     }
     catch(...)
