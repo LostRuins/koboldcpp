@@ -248,6 +248,12 @@ CUBLAS_OBJS += $(OBJS_CUDA_TEMP_INST)
 NVCC      = nvcc
 NVCCFLAGS = --forward-unknown-to-host-compiler -use_fast_math -extended-lambda
 
+# Same rule as CMakeLists.txt: enable CUDA graphs for CUDA 12 and newer.
+NVCC_VERSION_MAJOR := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\..*/\1/p')
+ifeq ($(shell [ "$(NVCC_VERSION_MAJOR)" -ge 12 ] 2>/dev/null && echo 1),1)
+CUBLAS_FLAGS += -DGGML_CUDA_USE_GRAPHS
+endif
+
 # Keep old CUDA headers compatible with the C23 math declarations in glibc
 # 2.41 and newer without modifying either system package.
 ifeq ($(UNAME_S),Linux)
