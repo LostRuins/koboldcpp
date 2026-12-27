@@ -201,8 +201,14 @@ namespace sd::dgl {
                 for (const auto& arg : iteration.arguments)
                     if (arg.parameter != item_parameter)
                         locals.emplace(iteration.function->parameters[arg.parameter], this->expression(arg.expression, scope));
-                if (collection.literal && collection.items.empty())
-                    return iteration.initial ? locals.at(iteration.function->parameters[0]) : ResourceValue{};
+                if (collection.literal && collection.items.empty()) {
+                    if (iteration.initial)
+                        return locals.at(iteration.function->parameters[0]);
+                    ResourceValue empty;
+                    empty.literal     = Value::list({});
+                    empty.known_items = true;
+                    return empty;
+                }
                 ResourceValue item;
                 for (const auto& candidate : collection.items) {
                     merge_origins(item.origins, candidate);
@@ -273,6 +279,27 @@ namespace sd::dgl {
                         merge_resources(item, value);
                 } else
                     merge_resources(result, value);
+                return result;
+            }
+            if (operation_name == "list::concat") {
+                auto result         = args.at("first");
+                const auto& second  = args.at("second");
+                const bool literals = result.literal && second.literal;
+                if (result.known_items && second.known_items) {
+                    result.items.insert(result.items.end(), second.items.begin(), second.items.end());
+                } else {
+                    ResourceValue aggregate;
+                    merge_origins(aggregate.origins, result);
+                    merge_origins(aggregate.origins, second);
+                    aggregate.literal = std::move(result.literal);
+                    result            = std::move(aggregate);
+                }
+                if (literals) {
+                    auto items = result.literal->items;
+                    items.insert(items.end(), second.literal->items.begin(), second.literal->items.end());
+                    result.literal = Value::list(std::move(items));
+                } else
+                    result.literal.reset();
                 return result;
             }
             ResourceValue inputs;

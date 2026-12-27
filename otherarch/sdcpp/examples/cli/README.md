@@ -77,6 +77,16 @@ for a dictionary. Lists and dictionaries are replaced in full. Unknown and
 duplicate variable names are errors. `--check` validates the script with the
 same overrides used for execution.
 
+Scripts can also declare parameters in `fn main(...)`, such as Web UI form
+scripts with file uploads. Pass each parameter once with `--dgl-input`. Use
+`NAME=TEXT` for a string and `NAME=@PATH` for a file's bytes. Write `NAME=@@TEXT`
+to pass a string that starts with `@`. Missing, unknown, and duplicate inputs
+are errors. `--check` validates the script with the same inputs.
+
+```sh
+sd-cli -M dgl --script dgl/edit-upload.dgl --dgl-input reference=@input/photo.png --dgl-arg 'prompt=make it a watercolor painting'
+```
+
 Weight loading displays a progress bar with transfer speed; sampling displays
 its step progress. Context progress callbacks remain active during loading.
 `--run-once on|off` controls model release after last use and defaults to `on`.
@@ -84,9 +94,12 @@ Image and video generation release each model after its last use as well,
 except for image batches (`-b` greater than 1), which keep models loaded across
 the batch.
 
-`--attn-type auto|flash|sage|int8|off` defaults to `auto`, selecting flash
-attention for each compute backend during context creation. `sage` and `int8`
-(alias `i8`) use CUDA quantized attention in the diffusion model. See
+`--attn-type auto|flash|sage|sage1|sage2|sage2++|sage3|int8|sol|spark|off` defaults to `auto`, selecting flash
+attention for each compute backend during context creation. All SageAttention modes and `int8`
+(alias `i8`) use quantized attention in the diffusion model. `sol` enables
+Sol-Attn on compatible diffusion layers. See the
+[performance guide](../../docs/guides/performance.md#quantized-and-sparse-attention)
+for `spark`, SageAttention and `int8` requirements and
 [Backend selection](../../docs/guides/backend.md#attention-type---attn-type) for
 probing behavior and the aliases `--flash-attn`, `--sage-attn`, `--fa`, and
 `--diffusion-fa`. Use module assignments such as `--attn-type auto,te=off,vae=flash`
@@ -169,17 +182,17 @@ Pass `--autodl on` to fetch missing files declared with a SHA-256 digest in
 Existing regular files are reused, and `--check` stays offline. HTTPS downloads
 require [OpenSSL support](../../docs/build.md#openssl-support).
 
-Run the SD 1.5 example from the build directory. It downloads to
-`../models/checkpoints`, so authorize `../models` for downloads.
+Run the SD 1.5 example from the repository root. It downloads to
+`models/checkpoints/` and saves the result under `output/`.
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\sd\sd1-5-txt2img.dgl `
-  --autodl on --allow-download-dir ..\models
+New-Item -ItemType Directory -Force output | Out-Null
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd\sd1-5-txt2img.dgl --autodl on
 ```
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/sd/sd1-5-txt2img.dgl \
-  --autodl on --allow-download-dir ../models
+mkdir -p output
+./build/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --autodl on
 ```
 
 Downloads can write under the working directory by default. Repeat
@@ -193,8 +206,13 @@ environment to a [Hugging Face access token](https://huggingface.co/docs/hub/en/
 with read access to the repository. Use a `https://huggingface.co/` download URL.
 The token is sent to that HTTPS origin only.
 
-Set `--download-threads N` to control concurrency. Rerun the command to resume
-an interrupted download when the remote server supports byte ranges. Set
+Files download one at a time, and `--download-threads N` sets the number of
+connections for each file. A dropped connection resumes
+from the saved bytes. After two consecutive retries that save no new data, the
+download fails. Rerun the command to resume an interrupted download when the
+remote server supports byte ranges. Partial
+downloads are kept in a `.dgl-download-cache` directory next to the target,
+which is removed once it no longer holds any partial download. Set
 `HTTPS_PROXY` to an HTTP proxy URL such as `http://localhost:8080`, and use
 `NO_PROXY` for direct connections. Both variables accept lowercase spellings.
 Use `SSL_CERT_FILE` to specify a custom CA bundle.

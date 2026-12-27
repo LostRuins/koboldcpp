@@ -37,7 +37,8 @@ static bool build_pixart(const sd::model_builders::Context& ctx, const Tokenizer
                                                               0,
                                                               false,
                                                               weight_manager,
-                                                              sd_ctx_params->model_args.c_str());
+                                                              sd_ctx_params->model_args.c_str(),
+                                                              tokenizers);
     }
     if (ctx.build_diffusion) {
         result.diffusion = std::make_shared<PixArt::PixArtRunner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),

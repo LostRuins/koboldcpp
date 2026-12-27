@@ -10,10 +10,11 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `animatediff::load` (resource) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `attn_type?: string = "auto"`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `linear_type?: string = "auto"` | `animatediff` |
 | `apg` | `positive: predictor`, `negative: predictor`, `scale: number`, `image_only?: predictor`, `image_scale?: number = 1`, `schedule?: list<number>`, `eta?: number = 1`, `momentum?: number = 0`, `norm_threshold?: number = 0`, `norm_threshold_smoothing?: number = 0` | `predictor` |
 | `apply_lora` | `model: model`, `lora: lora`, `weight?: number = 1.0`, `mode?: string` | same type as `model` |
+| `apply_loras` | `model: model`, `loras: list<lora>`, `weights: list<number>`, `mode?: string`, `require_match?: bool = true` | same type as `model` |
 | `audio::decode` | `data: bytes` | `dict`<br>`sample_rate: int`<br>`samples: tensor` |
 | `audio::encode` | `audio: dict`, `format?: string = "wav"`, `pcm?: string = "f32"` | `dict`<br>`data: bytes`<br>`mime_type: string` |
 | `audio::load` | `path: string` | `dict`<br>`sample_rate: int`<br>`samples: tensor` |
-| `audio::save` | `path: string`, `audio: dict`, `format?: string = "f32"` | `void` |
+| `audio::save` | `path: string`, `audio: dict`, `format?: string = "f32"` | `string` |
 | `audio_latent_shape` | `vae: audio_vae`, `frames: int`, `fps: int` | `tensor` |
 | `audio_vae_decode` | `vae: audio_vae`, `latent: tensor` | `dict`<br>`sample_rate: int`<br>`samples: tensor` |
 | `audio_vae_encode` | `vae: audio_vae`, `samples: tensor`, `sample_rate: int` | `tensor` |
@@ -35,13 +36,14 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `image::encode` | `image: tensor`, `format?: string = "png"`, `quality?: int = 90`, `metadata?: string` | `dict`<br>`data: bytes`<br>`mime_type: string` |
 | `image::load` | `path: string`, `channels?: int = 0`, `strict_channels?: bool = false` | `tensor` |
 | `image::load_dir` | `path: string`, `max_images?: int = 0` | `list<tensor>` |
-| `image::save` | `path: string`, `image: tensor`, `quality?: int = 90`, `metadata?: string` | `void` |
+| `image::save` | `path: string`, `image: tensor`, `quality?: int = 90`, `metadata?: string` | `string` |
 | `image::to_f32` | `image: tensor`, `channels?: int = 0` | `tensor` |
 | `image::to_u8` | `pixels: tensor` | `tensor` |
 | `ip_adapter::apply` | `condition: dict`, `adapter: ip_adapter`, `tokens: tensor`, `strength?: number = 1`, `start_sigma?: number`, `end_sigma?: number` | same type as `condition`<br>`ip_adapters: ip_adapter_bindings` |
 | `ip_adapter::load` (resource) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `attn_type?: string = "auto"`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `linear_type?: string = "auto"` | `ip_adapter` |
 | `ip_adapter::project` | `adapter: ip_adapter`, `embedding: tensor` | `tensor` |
 | `latent_shape` | `vae: vae`, `width: int`, `height: int`, `batch?: int = 1`, `frames?: int` | `tensor` |
+| `list::concat` | `first: list<any>`, `second: list<any>` | `list<any>` |
 | `list::replace` | `items: list<any>`, `index: int`, `value: any` | `list<any>` |
 | `load_audio_encoder` (resource) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `attn_type?: string = "auto"`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `linear_type?: string = "auto"` | `audio_encoder` |
 | `load_audio_vae` (resource) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `attn_type?: string = "auto"`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `family_from?: string = ""`, `linear_type?: string = "auto"` | `audio_vae` |
@@ -49,6 +51,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `load_dit` (resource) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `attn_type?: string = "auto"`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `linear_type?: string = "auto"`, `weights_override?: string = ""` | `denoiser` |
 | `load_latent_upscaler` (resource) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `attn_type?: string = "auto"`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `linear_type?: string = "auto"` | `latent_upscaler` |
 | `load_lora` (resource) | `path: string` | `lora` |
+| `load_loras` (resource) | `paths: list<string>` | `list<lora>` |
 | `load_tae` (resource) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `attn_type?: string = "auto"`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `family_from?: string = ""`, `decode_only?: bool = false`, `linear_type?: string = "auto"` | `vae` |
 | `load_text_encoder` (resource) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `attn_type?: string = "auto"`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `family_from?: string = ""`, `tokenizer?: string = ""`, `vision_path?: string = ""`, `projection_path?: string = ""`, `connectors_path?: string = ""`, `t5_path?: string = ""`, `clip_l_path?: string = ""`, `clip_g_path?: string = ""`, `linear_type?: string = "auto"` | `text_encoder` |
 | `load_unet` (resource) (alias of `load_dit`) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `attn_type?: string = "auto"`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `linear_type?: string = "auto"`, `weights_override?: string = ""` | `denoiser` |
@@ -68,8 +71,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `math::product` | `items: i64 tensor or list<int>` | `int` |
 | `math::round` | `value: number` | `int` |
 | `math::sub` | `a: number`, `b: number` | `number` |
-| `media::read_metadata` | `path: string`, `format?: string = "text"`, `raw?: bool = false`, `brief?: bool = false`, `structural?: bool = false` | `string` |
-| `media::save` | `path: string`, `media: dict` | `void` |
+| `media::save` | `path: string`, `media: dict` | `string` |
 | `media::supported_formats` |  | `dict`<br>`audio: list<string>`<br>`image: list<string>`<br>`video: list<string>` |
 | `photomaker::apply` | `condition: dict`, `photomaker: photomaker`, `tokens: tensor`, `mask: tensor` | same type as `condition`<br>`crossattn: tensor` |
 | `photomaker::encode_images` | `photomaker: photomaker`, `images: list<tensor>`, `id_embedding?: tensor` | `tensor` |
@@ -112,7 +114,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `tensor::interpolate` | `input: tensor`, `size: i64 tensor or list<int>`, `axes?: i64 tensor or list<int>`, `mode?: string = "bilinear"`, `antialias?: bool = false` | `tensor` |
 | `tensor::lerp` | `a: any`, `b: any`, `weight: any` | `tensor` |
 | `tensor::literal` | `dtype: string`, `shape: i64 tensor or list<int>`, `data: string` | `tensor` |
-| `tensor::load` | `path: string` | `tensor` |
+| `tensor::load` | `path: string`, `name?: string` | `tensor` |
 | `tensor::max_pool2d` | `input: tensor`, `kernel: i64 tensor or list<int>`, `axes?: i64 tensor or list<int>`, `stride?: i64 tensor or list<int>`, `padding_before?: i64 tensor or list<int>`, `padding_after?: i64 tensor or list<int>`, `pad_value?: number` | `tensor` |
 | `tensor::maximum` | `a: tensor`, `b: tensor` | `tensor` |
 | `tensor::min_pool2d` | `input: tensor`, `kernel: i64 tensor or list<int>`, `axes?: i64 tensor or list<int>`, `stride?: i64 tensor or list<int>`, `padding_before?: i64 tensor or list<int>`, `padding_after?: i64 tensor or list<int>`, `pad_value?: number` | `tensor` |
@@ -123,7 +125,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `tensor::randn_like` | `like: tensor`, `rng: rng` | `tensor` |
 | `tensor::replace_slice` | `input: tensor`, `value: tensor`, `axis: int`, `start: int` | `tensor` |
 | `tensor::reshape` | `input: tensor`, `shape: i64 tensor or list<int>` | `tensor` |
-| `tensor::save` | `path: string`, `tensor: tensor` | `void` |
+| `tensor::save` | `path: string`, `tensor: tensor` | `string` |
 | `tensor::shape` | `input: tensor` | `tensor` |
 | `tensor::threshold` | `input: tensor`, `threshold: number`, `low?: number = 0`, `high?: number = 1` | `tensor` |
 | `tensor::to_list` | `input: tensor`, `element?: string = "auto"` | `list<any>` |
@@ -144,7 +146,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `video::encode` | `video: dict`, `audio?: dict`, `format?: string = "webm"`, `trim_audio?: bool = false`, `codec?: string = "auto"`, `quality?: int = 90`, `audio_format?: string = "pcm16"`, `metadata?: string` | `dict`<br>`data: bytes`<br>`mime_type: string` |
 | `video::join_windows` | `windows: list<tensor>`, `overlap?: int = 0` | `tensor` |
 | `video::load` | `path: string`, `max_frames?: int = 0`, `fps_num?: int = 0`, `fps_den?: int = 1`, `audio?: bool = true` | `dict`<br>`audio: dict`<br>`audio.sample_rate: int`<br>`audio.samples: tensor`<br>`video: dict`<br>`video.fps_den: int`<br>`video.fps_num: int`<br>`video.frames: tensor` |
-| `video::save` | `path: string`, `video: dict`, `audio?: dict`, `trim_audio?: bool = false`, `codec?: string = "auto"`, `quality?: int = 90`, `audio_format?: string = "f32"`, `metadata?: string` | `void` |
+| `video::save` | `path: string`, `video: dict`, `audio?: dict`, `trim_audio?: bool = false`, `codec?: string = "auto"`, `quality?: int = 90`, `audio_format?: string = "f32"`, `metadata?: string` | `string` |
 | `video::split_windows` | `frames: tensor`, `size: int`, `overlap?: int = 0` | `list<tensor>` |
 | `wan::s2v_audio_window` | `embedding: tensor`, `latent_frames: int` | `tensor` |
 | `zero_out` | `condition: dict`, `fields?: list<string>` | same type as `condition` |
@@ -220,3 +222,4 @@ Pass the ID as the component loader's `family` argument. The default is `"auto"`
 | `seedvr2` | SeedVR2 |
 | `kandinsky_imagesr` | Kandinsky ImageSR 2.0 |
 | `nucleus_image` | Nucleus-Image |
+| `ideogram4_6` | Ideogram 4.6 |

@@ -16,10 +16,10 @@ fn main({{inputs}}) {
     encode_rng = make_rng(rng_type, seed = seed)
     video_base = tensor::zeros(latent_shape(vae, width = width, height = height, frames = frames))
 {% if flags.first %}
-    first_frame_pixels = tensor::unsqueeze(image::to_f32(fit_canvas(first_frame, width, height, mode = "nearest"), channels = 3), axis = 2)
+    first_frame_pixels = tensor::unsqueeze(image::to_f32(fit_keyframe(first_frame, width, height), channels = 3), axis = 2)
 {% endif %}
 {% if flags.last %}
-    last_frame_pixels = tensor::unsqueeze(image::to_f32(fit_canvas(last_frame, width, height, mode = "nearest"), channels = 3), axis = 2)
+    last_frame_pixels = tensor::unsqueeze(image::to_f32(fit_keyframe(last_frame, width, height), channels = 3), axis = 2)
 {% endif %}
     video_shape = tensor::shape(video_base)
 {% if flags.conditioned %}

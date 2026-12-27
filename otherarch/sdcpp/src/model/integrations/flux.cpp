@@ -18,7 +18,8 @@ static bool build_flux(const sd::model_builders::Context& ctx, const TokenizerCo
                                                                   1,
                                                                   false,
                                                                   weight_manager,
-                                                                  sd_ctx_params->model_args.c_str());
+                                                                  sd_ctx_params->model_args.c_str(),
+                                                                  tokenizers);
         }
     } else if (version == VERSION_OVIS_IMAGE) {
         if (ctx.build_conditioner) {

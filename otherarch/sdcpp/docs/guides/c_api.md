@@ -62,7 +62,7 @@ cleanup:
 }
 ```
 
-`sd_ctx_create()` retains the model configuration. The first generation call
+`sd_ctx_create()` retains the model configuration. By default, the first generation call
 loads the components it needs and reports any loading errors through its return
 status. Weight residency follows `eager_load` and the memory budgets. Capability
 queries can probe the model family and reuse the detected type. Components stay
@@ -70,6 +70,12 @@ loaded between generation calls. With `run_once`, read when the context is
 created, each component is released after its last use in a generation run
 instead, and every run, including each image of a batch, loads the components
 again.
+
+Call `sd_ctx_preload_models()` on an idle context to load the configured
+components into its cache without running inference. It uses the same file
+access checks and loader options as generation. Set `eager_load` at context
+creation to read weights up to the available memory budgets during loading.
+Preloading returns `SD_STATUS_INVALID_ARGUMENT` for a `run_once` context.
 
 Use `sd_ctx_set_model_options()` on an idle context to replace its model
 configuration. It copies the options and resets model detection. Later
@@ -413,7 +419,9 @@ Prediction modes are `auto`, `eps`, `v`, `edm_v`, `flow`, `flux_flow`,
 `sefi_flow`, `minit2i_flow`, `sensenova_u1_flow`, `flux3_flow`, `h3_av_flow`,
 `ming_image_flow`. Weight types use the names returned by `sd_type_name()`,
 plus `auto`. VAE formats are `auto`, `flux`, `sd3`,
-`flux2`, `wan`. LoRA apply modes are `auto`, `immediately`, `at_runtime`.
+`flux2`, `wan`. LoRA apply modes are `auto`, `merge`, and `forward`.
+The deprecated names `immediately` (use `merge`) and `at_runtime` (use
+`forward`) are still accepted and will be removed in a future release.
 Cache modes are `disabled`, `easycache`, `ucache`, `dbcache`, `taylorseer`,
 `cache_dit`, `spectrum`. Control types are `none`, `openpose`, `depth`, `scribble`, `canny`, `normal`,
 `segment`, `tile`, `repaint`, with the existing aliases such as `hed` and `lineart`.

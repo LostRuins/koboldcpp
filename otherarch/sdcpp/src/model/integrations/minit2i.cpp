@@ -11,7 +11,8 @@ static bool build_minit2i(const sd::model_builders::Context& ctx, const Tokenize
     if (ctx.build_conditioner) {
         result.conditioner = std::make_shared<MiniT2IConditioner>(ctx.backends.runtime_backend(SDBackendModule::TE),
                                                                   tensor_storage_map,
-                                                                  weight_manager);
+                                                                  weight_manager,
+                                                                  tokenizers);
     }
     if (ctx.build_diffusion) {
         result.diffusion = std::make_shared<MiniT2I::MiniT2IRunner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),

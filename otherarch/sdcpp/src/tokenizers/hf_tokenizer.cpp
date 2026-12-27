@@ -15,7 +15,6 @@
 #include "core/regex.h"
 #include "core/util.h"
 #include "json.hpp"
-#include "kcpp_sd_extensions.h"
 #include "utf8proc.h"
 
 using TokenizerJSON = nlohmann::json;
@@ -495,11 +494,11 @@ struct HFTokenizer::Impl {
     }
 };
 
-HFTokenizer::HFTokenizer(const std::string& source)
+HFTokenizer::HFTokenizer(const std::string& source, bool json)
     : impl_(new Impl) {
     TokenizerJSON config;
-    if (const auto payload = kcpp_sd::in_memory_file_get(source)) {
-        config = TokenizerJSON::parse(*payload);
+    if (json) {
+        config = TokenizerJSON::parse(source);
     } else {
         std::ifstream stream(std::filesystem::u8path(source), std::ios::binary);
         tokenizer_require(stream.good(), "cannot open " + source);
@@ -622,6 +621,14 @@ HFTokenizer::HFTokenizer(const std::string& source)
 }
 
 HFTokenizer::~HFTokenizer() = default;
+
+std::shared_ptr<HFTokenizer> HFTokenizer::from_json(const std::string& json) {
+    return std::shared_ptr<HFTokenizer>(new HFTokenizer(json, true));
+}
+
+std::shared_ptr<HFTokenizer> HFTokenizer::from_file(const std::string& path) {
+    return std::shared_ptr<HFTokenizer>(new HFTokenizer(path, false));
+}
 
 void HFTokenizer::set_padding(int token_id, bool left) {
     PAD_TOKEN_ID = token_id;

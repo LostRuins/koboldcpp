@@ -4,7 +4,6 @@
 #include <set>
 
 #include "context.h"
-#include "core/backend_fit.h"
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "executor.h"
@@ -43,7 +42,7 @@ namespace sd::dgl {
                 return is_model_kind(call.operation->second.output.type.kind) && empty_argument(call.arguments, "backend");
             })) {
             SDBackendManager backends(state.context.backends);
-            default_backend_ = enabled_ ? sd::backend_fit::select_default_backend(state.context.models->max_vram(), [&](auto device, auto free, auto total) {
+            default_backend_ = enabled_ ? sd::weights::select_default_backend(state.context.models->max_vram(), [&](auto device, auto free, auto total) {
                 return state.context.models->available_vram_for_fit(backends.existing_backend(device), free, total);
             })
                                         : sd_backend_resolve_name("");
@@ -75,8 +74,8 @@ namespace sd::dgl {
         place_models();
         if (!models_.empty()) {
             LOG_VERBOSE("auto-fit plan: %zu models, %zu phases, %.2f MiB RAM for weights", models_.size(), graph.phases.size(), ram_budget_ / double(MiB));
-            for (const auto& [device, bytes] : budgets_)
-                LOG_VERBOSE("  %s: available weight/compute budget %.2f MiB", device_names_.at(device).c_str(), bytes / double(MiB));
+            for (const auto& [device, budget] : budgets_)
+                LOG_VERBOSE("  %s: available weight/compute budget %.2f MiB", budget.name.c_str(), budget.bytes / double(MiB));
             for (const auto& entry : models_) {
                 const auto& memory = entry.memory;
                 const auto compute = memory.compute_backends.empty() ? "(none)" : ggml_backend_name(memory.compute_backends.front());
@@ -102,6 +101,7 @@ namespace sd::dgl {
     }
 
     RunPlan::~RunPlan() {
+        state_.context.models->residency().set_model_prefetch(SIZE_MAX);
         state_.context.models->set_weight_use_priorities({});
     }
 
@@ -134,10 +134,12 @@ namespace sd::dgl {
             const auto kind      = value.type().kind;
             const auto reserve   = kind == Kind::Denoiser || kind == Kind::TextEncoder ? 2048 * MiB : 1024 * MiB;
             index                = models_.size();
-            models_.push_back({key, call.expression->name, kind, std::move(memory), reserve, automatic, compute_automatic});
+            models_.push_back({key, call.expression->name, kind, std::move(memory), model.model_weights->id(), reserve, automatic, compute_automatic});
             identities_[identity] = index;
-        } else
-            index = found->second;
+        } else {
+            index             = found->second;
+            models_[index].id = model_from_value(value).model_weights->id();
+        }
         origins_[call.expression] = index;
         return index;
     }
@@ -149,7 +151,6 @@ namespace sd::dgl {
     void RunPlan::update_budgets() {
         SDBackendManager backends(state_.context.backends);
         budgets_.clear();
-        device_names_.clear();
         const auto& models = *state_.context.models;
         ram_budget_        = models.available_ram_for_fit().weights;
         // GPU budgets only steer modules computed on a GPU. Querying a GPU's memory creates its
@@ -160,12 +161,10 @@ namespace sd::dgl {
         });
         if (!uses_gpu)
             return;
-        for (const auto& budget : sd::backend_fit::gpu_device_budgets(models.max_vram(), [&](auto device, auto free, auto total) {
+        for (const auto& budget : sd::weights::gpu_device_budgets(models.max_vram(), [&](auto device, auto free, auto total) {
                  return models.available_vram_for_fit(backends.existing_backend(device), free, total);
              })) {
-            const auto key     = sd::backend_fit::physical_device_key(budget.device);
-            budgets_[key]      = budget.bytes;
-            device_names_[key] = budget.name;
+            budgets_[sd::weights::physical_device_key(budget.device)] = budget;
         }
     }
 
@@ -187,6 +186,7 @@ namespace sd::dgl {
                 entry.key                                         = value.model_source->key;
                 identities_[{entry.key, entry.compute_automatic}] = index;
                 entry.memory                                      = model_from_value(value).model_weights->memory();
+                entry.id                                          = model_from_value(value).model_weights->id();
                 prepared_[call.expression]                        = std::move(value);
                 moved                                             = true;
             }
@@ -221,7 +221,7 @@ namespace sd::dgl {
         auto device_of = [](const ModelEntry& entry) {
             return entry.memory.compute_backends.empty()
                        ? std::string()
-                       : sd::backend_fit::physical_device_key(ggml_backend_get_device(entry.memory.compute_backends.front()));
+                       : sd::weights::physical_device_key(ggml_backend_get_device(entry.memory.compute_backends.front()));
         };
         auto disk = [](const ModelEntry& entry) {
             return entry.memory.mode == ModelManager::ResidencyMode::Disk;
@@ -247,7 +247,7 @@ namespace sd::dgl {
                 // Split layouts are not known yet, so a split component counts in full on every card it uses.
                 std::set<std::string> devices;
                 for (auto backend : entry.memory.compute_backends) {
-                    const auto device = sd::backend_fit::physical_device_key(ggml_backend_get_device(backend));
+                    const auto device = sd::weights::physical_device_key(ggml_backend_get_device(backend));
                     if (budgets_.count(device))
                         devices.insert(device);
                 }
@@ -268,7 +268,7 @@ namespace sd::dgl {
             for (const auto& [device, reserve] : current.reserve) {
                 const auto params = current.params.find(device);
                 const auto need   = add_size(params == current.params.end() ? 0 : params->second, reserve);
-                const auto budget = budgets_.at(device);
+                const auto budget = budgets_.at(device).bytes;
                 overflow          = add_size(overflow, need > budget ? need - budget : 0);
             }
             return overflow <= ram_budget_;
@@ -281,12 +281,13 @@ namespace sd::dgl {
             std::string best;
             size_t best_free = 0;
             for (const auto& [device, budget] : budgets_) {
-                if (device == device_of(entry))
+                // An integrated GPU shares the RAM that this move is meant to free.
+                if (device == device_of(entry) || ggml_backend_dev_type(budget.device) == GGML_BACKEND_DEVICE_TYPE_IGPU)
                     continue;
                 const auto params  = others.params.count(device) ? others.params.at(device) : 0;
                 const auto reserve = std::max(others.reserve.count(device) ? others.reserve.at(device) : 0, entry.reserve);
                 const auto used    = add_size(params, reserve);
-                const auto free    = budget > used ? budget - used : 0;
+                const auto free    = budget.bytes > used ? budget.bytes - used : 0;
                 if (entry.memory.params_bytes <= free && (best.empty() || free > best_free)) {
                     best      = device;
                     best_free = free;
@@ -325,7 +326,7 @@ namespace sd::dgl {
             if (chosen == moves.end())
                 chosen = moves.begin();
             tried.insert(chosen->first);
-            move_model(chosen->first, device_names_.at(chosen->second));
+            move_model(chosen->first, budgets_.at(chosen->second).name);
         }
     }
 
@@ -341,12 +342,22 @@ namespace sd::dgl {
                     next       = std::min(next, phase);
                 }
             }
-        state_.context.models->set_weight_use_priorities(std::move(priorities));
+        ModelManager::ResourceId target = 0;
+        size_t phase                    = SIZE_MAX;
+        for (const auto& model : models_) {
+            const auto next = priorities.at(model.key);
+            if (next > current_ && next < phase && !model.memory.split) {
+                target = model.id;
+                phase  = next;
+            }
+        }
+        const bool decode = target && graph_.phases[phase].name == "vae_decode";
+        state_.context.models->residency().set_model_prefetch(current_, target, phase, decode);
+        if (enabled_)
+            state_.context.models->set_weight_use_priorities(std::move(priorities));
     }
 
     void RunPlan::enter(const Expr* statement, const std::vector<const Expr*>& call_path, bool after) {
-        if (!enabled_)
-            return;
         for (size_t i = current_; i < graph_.phases.size(); ++i)
             if (graph_.phases[i].statement == statement && graph_.phases[i].call_path == call_path && graph_.phases[i].after == after) {
                 current_ = i;
@@ -356,20 +367,18 @@ namespace sd::dgl {
     }
 
     void RunPlan::resource_loaded(const Expr* expression, const Value& value) {
-        if (!enabled_)
-            return;
         prepared_.erase(expression);
         for (const auto& call : graph_.resources) {
             if (call.expression != expression)
                 continue;
-            const auto origin   = origins_.find(expression);
-            const size_t before = origin == origins_.end() ? SIZE_MAX : origin->second;
-            const auto index    = add_model(call, value);
+            const auto origin = origins_.find(expression);
+            const auto before = origin == origins_.end() ? 0 : models_[origin->second].id;
+            const auto index  = add_model(call, value);
             if (index == SIZE_MAX)
                 break;
             auto current       = model_from_value(value).model_weights->memory();
             auto& entry        = models_[index];
-            const bool changed = before != index || current.params_bytes != entry.memory.params_bytes ||
+            const bool changed = before != entry.id || current.params_bytes != entry.memory.params_bytes ||
                                  current.compute_backends != entry.memory.compute_backends;
             entry.memory       = std::move(current);
             if (changed) {

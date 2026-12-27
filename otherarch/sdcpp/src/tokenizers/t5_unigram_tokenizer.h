@@ -61,7 +61,7 @@ protected:
     std::string normalize(const std::string& input) const override;
 
 public:
-    explicit T5UniGramTokenizer(bool is_umt5 = false);
+    explicit T5UniGramTokenizer(bool is_umt5 = false, const std::string& json = "");
     ~T5UniGramTokenizer();
 
     bool encode(const std::string& input, std::vector<int>& tokens, on_new_token_cb_t on_new_token_cb = nullptr, std::string* error = nullptr) override;

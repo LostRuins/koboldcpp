@@ -16,7 +16,7 @@
 #include "core/ggml_extend.h"
 #include "core/tensor_ggml.hpp"
 #include "core/util.h"
-#include "device_residency_manager.h"
+#include "weights/device_residency_manager.h"
 
 /* SDXL with LoRA requires more space */
 #define MAX_PARAMS_TENSOR_NUM 32768

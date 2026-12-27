@@ -100,33 +100,34 @@ tiny autoencoder matching that model. See [Web UI guide](../../examples/server/R
 
 ### DGL
 
-The [SD 1.5 example](../dgl/taesd/sd1-5-taesd-preview.dgl) uses TAESD to
-decode the final image and passes the same decoder to `preview(decoder = vae)`.
-Running it with `sd-cli -M dgl` writes the final PNG. Add `--preview on` for
-intermediate images. Applications can receive them by registering a DGL
-progress callback with preview mode `"tae"`.
+Load the tiny autoencoder with `load_tae` in place of `load_vae`. To show
+intermediate images while sampling, pass it to `preview` as the `observer` of
+`sample`. For example, in
+[SD 1.5 text to image](../../dgl-templates/sd/sd1-5-txt2img.dgl):
+
+```dgl
+vae = load_tae("models/vae/diffusion_pytorch_model.safetensors", family = "sd1")
+latent = sample(start, sigmas, predict = guided, method = method, rng = rng, observer = preview(decoder = vae))
+```
+
+Running the script with `sd-cli -M dgl` writes the final PNG. Add
+`--preview on` for intermediate images. Applications can receive them by
+registering a DGL progress callback with preview mode `"tae"`.
 See [progress and previews](../dgl.md#progress-preview-and-cancellation).
 
-#### Run a script
-
-Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+After editing the script, run it from the repository root:
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\taesd\sd1-5-taesd-preview.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd\sd1-5-txt2img.dgl --preview on
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/taesd/sd1-5-taesd-preview.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --preview on
 ```
-
-Add `--check` to validate syntax and types without loading weights. See the
-[shared run instructions](../dgl/README.md#run-an-example) for build paths
-and the server's file-access rules.
 
 ### Legacy CLI
 

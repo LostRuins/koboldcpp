@@ -43,27 +43,27 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Base: text to image](../dgl/moss_image/moss-image-base-txt2img.dgl) | MOSS-Image Base. |
-| [SFT: text to image](../dgl/moss_image/moss-image-sft-txt2img.dgl) | MOSS-Image SFT. |
-| [Inline images](../dgl/moss_image/moss-image-sft-inline-images.dgl) | Insert named images into the prompt. |
-| [Image editing (HQ)](../dgl/moss_image/moss-image-edit.dgl) | SFT with the armV5 LoRA and a Qwen3.5 vision projector. |
-| [Image editing (chinoll)](../dgl/moss_image/moss-image-edit-chinoll.dgl) | Base or SFT with the chinoll LoRA. |
+| [Base: text to image](../../dgl-templates/moss_image/moss-image-base-txt2img.dgl) | MOSS-Image Base. |
+| [SFT: text to image](../../dgl-templates/moss_image/moss-image-sft-txt2img.dgl) | MOSS-Image SFT. |
+| [Inline images](../../dgl-templates/moss_image/moss-image-sft-inline-images.dgl) | Insert named images into the prompt. |
+| [Image editing (HQ)](../../dgl-templates/moss_image/moss-image-edit.dgl) | SFT with the armV5 LoRA and a Qwen3.5 vision projector. |
+| [Image editing (chinoll)](../../dgl-templates/moss_image/moss-image-edit-chinoll.dgl) | Base or SFT with the chinoll LoRA. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\moss_image\moss-image-base-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\moss_image\moss-image-base-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/moss_image/moss-image-base-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/moss_image/moss-image-base-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

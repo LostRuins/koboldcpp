@@ -762,6 +762,7 @@ namespace Hunyuan {
             : VAE(version, backend, prefix, weight_manager),
               decode_only(decode_only ||
                           tensor_storage_map.find(prefix + ".encoder.conv_in.conv.weight") == tensor_storage_map.end()) {
+            tile_decoder = TileDecoder::Video;
             if (!this->decode_only) {
                 encoder.init(params_ctx, tensor_storage_map, prefix + ".encoder");
             }
@@ -809,15 +810,14 @@ namespace Hunyuan {
             return latents * 1.03682f;
         }
 
-        ggml_cgraph* build_graph(const sd::Tensor<float>& input_tensor, bool decode_graph) {
+        ggml_cgraph* build_graph(ggml_tensor* input, bool decode_graph) override {
             size_t graph_size = HUNYUAN_VIDEO_VAE_GRAPH_SIZE;
             if (decode_graph) {
                 graph_size = std::max(graph_size,
                                       HUNYUAN_VIDEO_VAE_GRAPH_SIZE_PER_LATENT_FRAME *
-                                          static_cast<size_t>(input_tensor.shape()[2]));
+                                          static_cast<size_t>(input->ne[2]));
             }
             ggml_cgraph* gf     = new_graph_custom(graph_size);
-            ggml_tensor* input  = make_input(input_tensor);
             auto runner_ctx     = get_context();
             ggml_tensor* output = decode_graph ? decoder.forward(&runner_ctx, input)
                                                : encoder.forward(&runner_ctx, input);
@@ -839,7 +839,7 @@ namespace Hunyuan {
             }
             const auto& graph_input = expanded.empty() ? input : expanded;
             auto get_graph          = [&]() -> ggml_cgraph* {
-                return build_graph(graph_input, decode_graph);
+                return build_graph(make_input(graph_input), decode_graph);
             };
             auto output = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph,
                                                                               n_threads,

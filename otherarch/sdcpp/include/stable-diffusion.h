@@ -67,6 +67,14 @@ SD_API const char* sd_get_last_error(void);
 // Returns NULL on failure; see sd_get_last_error().
 SD_API const char* sd_get_generation_metadata(const char* source);
 
+// Reads container metadata from an encoded image or video held in memory.
+// Returns UTF-8 JSON with "format", "entries" and "dgl". dgl.status is
+// "found" (with "source"), "missing", "invalid" or, with format "unknown",
+// "unsupported". Does not execute the embedded source. Borrowed until the next
+// call to this function on the same thread. Returns NULL for malformed
+// containers or invalid arguments; see sd_get_last_error().
+SD_API const char* sd_read_media_metadata(const void* data, size_t size, bool include_raw);
+
 // File access for generation and DGL contexts
 
 typedef enum {
@@ -207,6 +215,10 @@ SD_API void sd_ctx_free(sd_ctx_t* ctx);
 // access. It can run scripts between generation calls.
 // Its lifetime is tied to ctx. Do not pass it to sd_dgl_ctx_free().
 SD_API sd_dgl_ctx_t* sd_ctx_get_dgl_ctx(sd_ctx_t* ctx);
+// Load the configured generation components into the cache without sampling.
+// Weight placement follows eager_load and the memory budgets. Requires an idle
+// context created without run_once.
+SD_API sd_status_t sd_ctx_preload_models(sd_ctx_t* ctx);
 // Copies the new model configuration into an idle context. The execution
 // settings, callbacks, and DGL component cache belong to the existing context.
 // Returns SD_STATUS_BUSY during generation, DGL execution, or a model probe.
@@ -388,7 +400,8 @@ SD_API sd_dgl_ctx_t* sd_dgl_ctx_create_once(void);
 SD_API void sd_dgl_ctx_free(sd_dgl_ctx_t* ctx);
 // Sets options on an idle context: max_vram, max_ram, conditioning_cache_size, batched_cfg,
 // n_threads, auto_fit, enable_mmap, eager_load, disable_prefetch, disable_segmented_compute,
-// embed_metadata (default on; controls generation metadata in DGL image/video saves).
+// embed_metadata (default on for DGL image/video saves) and log_execution_time
+// (default on for total DGL graph execution time).
 // Threading, placement and weight-loading options invalidate cached models when changed.
 SD_API bool sd_dgl_ctx_set(sd_dgl_ctx_t* ctx, const char* key, const char* value);
 

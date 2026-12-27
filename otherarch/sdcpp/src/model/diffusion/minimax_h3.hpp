@@ -209,9 +209,9 @@ namespace MiniMaxH3 {
     };
 
     struct LowRankLinear : public UnaryBlock {
-        LowRankLinear(int64_t in_features, int64_t rank, int64_t out_features, bool force_prec_f32 = false, float scale = 1.f) {
-            blocks["down"] = std::make_shared<Linear>(in_features, rank, false, false, force_prec_f32, scale);
-            blocks["up"]   = std::make_shared<Linear>(rank, out_features, false, false, force_prec_f32, scale);
+        LowRankLinear(int64_t in_features, int64_t rank, int64_t out_features) {
+            blocks["down"] = std::make_shared<Linear>(in_features, rank, false);
+            blocks["up"]   = std::make_shared<Linear>(rank, out_features, false);
         }
 
         std::shared_ptr<Linear> part(const char* name) {
@@ -225,11 +225,11 @@ namespace MiniMaxH3 {
         }
     };
 
-    static std::shared_ptr<UnaryBlock> make_linear(int64_t in_features, int64_t out_features, int64_t rank, bool force_prec_f32 = false, float scale = 1.f) {
+    static std::shared_ptr<UnaryBlock> make_linear(int64_t in_features, int64_t out_features, int64_t rank) {
         if (rank > 0) {
-            return std::make_shared<LowRankLinear>(in_features, rank, out_features, force_prec_f32, scale);
+            return std::make_shared<LowRankLinear>(in_features, rank, out_features);
         }
-        return std::make_shared<Linear>(in_features, out_features, false, false, force_prec_f32, scale);
+        return std::make_shared<Linear>(in_features, out_features, false);
     }
 
     struct MLP : public UnaryBlock {
@@ -240,26 +240,24 @@ namespace MiniMaxH3 {
             int64_t fc1_rank = 0,
             int64_t fc2_rank = 0)
             : ffn_hidden_size(ffn_hidden_size) {
-            blocks["fc1"] = make_linear(hidden_size, ffn_hidden_size * 2, fc1_rank, true, 1.f / 128.f);
-            blocks["fc2"] = make_linear(ffn_hidden_size, hidden_size, fc2_rank, true, 1.f / 128.f);
+            blocks["fc1"] = make_linear(hidden_size, ffn_hidden_size * 2, fc1_rank);
+            blocks["fc2"] = make_linear(ffn_hidden_size, hidden_size, fc2_rank);
         }
 
         void init_params(ggml_context* ctx,
                          const String2TensorStorage& tensors = {},
                          const std::string prefix            = "") override {
-            // INT8 accumulates in INT32 and returns FP32, so it needs no FP16 overflow scaling.
-            auto set_scale = [&](const std::shared_ptr<GGMLBlock>& block, const std::string& name) {
-                auto linear = std::dynamic_pointer_cast<Linear>(block);
-                linear->set_scale(get_type(prefix + name + ".weight", tensors, GGML_TYPE_F32) == GGML_TYPE_I8
-                                      ? 1.f
-                                      : 1.f / 128.f);
+            // Block-quantized weights can also use FP16 GEMM and overflow on large activations.
+            auto set_scale = [&](const std::shared_ptr<Linear>& linear, const std::string& name) {
+                const auto type = get_type(prefix + name + ".weight", tensors, GGML_TYPE_F32);
+                linear->set_scale(type == GGML_TYPE_F16 || ggml_is_quantized(type) ? 1.f / 128.f : 1.f);
             };
             for (const std::string name : {"fc1", "fc2"}) {
                 if (auto low_rank = std::dynamic_pointer_cast<LowRankLinear>(blocks[name])) {
                     set_scale(low_rank->part("down"), name + ".down");
                     set_scale(low_rank->part("up"), name + ".up");
                 } else {
-                    set_scale(blocks[name], name);
+                    set_scale(std::dynamic_pointer_cast<Linear>(blocks[name]), name);
                 }
             }
         }
@@ -452,7 +450,8 @@ namespace MiniMaxH3 {
 
         ggml_tensor* attend(GGMLRunnerContext* ctx,
                             const std::vector<ggml_tensor*>& qkv,
-                            ggml_tensor* pe = nullptr) {
+                            ggml_tensor* pe,
+                            int64_t exact_prefix = -1) {
             // Budget one F32 Q/K tensor per group, not the full attention working set.
             const double head_bytes  = double(ggml_row_size(GGML_TYPE_F32, head_dim)) * qkv[0]->ne[2] * qkv[0]->ne[3];
             const int64_t head_chunk = head_chunk_budget_gib > 0
@@ -466,18 +465,19 @@ namespace MiniMaxH3 {
                     for (auto tensor : qkv) {
                         part.push_back(ggml_ext_slice(ctx, tensor, 1, start, std::min(start + head_chunk, heads), false));
                     }
-                    outputs.push_back(attend_heads(ctx, part, pe));
+                    outputs.push_back(attend_heads(ctx, part, pe, exact_prefix));
                     // Keep each head group's temporaries out of the concatenation tree's live set.
                     ctx->expand_graph(outputs.back());
                 }
                 return ggml_ext_vec_concat(ctx, outputs, 0);
             }
-            return attend_heads(ctx, qkv, pe);
+            return attend_heads(ctx, qkv, pe, exact_prefix);
         }
 
         ggml_tensor* attend_heads(GGMLRunnerContext* ctx,
                                   const std::vector<ggml_tensor*>& qkv,
-                                  ggml_tensor* pe) {
+                                  ggml_tensor* pe,
+                                  int64_t exact_prefix) {
             auto q_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["q_norm"]);
             auto k_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"]);
             auto q      = qkv[0];
@@ -492,15 +492,20 @@ namespace MiniMaxH3 {
                 q = attention_layout(ctx->ggml_ctx, q);
                 k = attention_layout(ctx->ggml_ctx, k);
             }
-            auto out = ggml_ext_attention_ext(ctx,
-                                              q,
-                                              k,
-                                              v,
-                                              static_cast<int>(qkv[0]->ne[1]),
-                                              nullptr,
-                                              true,
-                                              ctx->attn_type,
-                                              1.f / 128.f);
+            const int64_t group_heads = v->ne[1];
+            const bool sparse         = ctx->attn_type == SDAttentionType::SOL || ctx->attn_type == SDAttentionType::SPARK;
+            const auto attn_type      = sparse && exact_prefix < 0 ? SDAttentionType::FLASH : ctx->attn_type;
+            auto out                  = ggml_ext_attention_ext(ctx,
+                                                               q,
+                                                               k,
+                                                               v,
+                                                               group_heads,
+                                                               nullptr,
+                                                               true,
+                                                               attn_type,
+                                                               1.f / 128.f,
+                                                               nullptr,
+                                                               exact_prefix);
             return out;
         }
 
@@ -653,6 +658,7 @@ namespace MiniMaxH3 {
                              ggml_tensor* pe,
                              ggml_tensor* token_indices,
                              int64_t tile_rows,
+                             int64_t exact_prefix,
                              const std::string& block_name) {
             auto norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
             auto norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
@@ -714,7 +720,7 @@ namespace MiniMaxH3 {
                 return ggml_ext_vec_concat(ctx, tiles, 1);
             }
             auto qkv      = attn->project_qkv(ctx, inputs, prepare_input);
-            auto attended = attn->attend(ctx, qkv, pe);
+            auto attended = attn->attend(ctx, qkv, pe, exact_prefix);
             std::vector<ggml_tensor*> projections;
             for (const auto& segment : segments) {
                 auto part = ggml_ext_slice(ctx, attended, 1, segment.start, segment.end, false);
@@ -866,6 +872,10 @@ namespace MiniMaxH3 {
             auto condition_proj = std::dynamic_pointer_cast<Linear>(blocks["condition_proj"]);
             auto token_refiner  = std::dynamic_pointer_cast<TokenRefiner>(blocks["token_refiner"]);
             auto projected      = condition_proj->forward(ctx, context);
+            if (projected->op == GGML_OP_ADD && projected->view_src == projected->src[0]) {
+                // Give the cut an independent output that can be bound to the cache before execution.
+                projected = ggml_add(ctx->ggml_ctx, projected->src[0], projected->src[1]);
+            }
             sd::ggml_graph_cut::mark_graph_cut(projected,
                                                "minimax_h3.condition_proj",
                                                "hidden_states");
@@ -1049,7 +1059,7 @@ namespace MiniMaxH3 {
                 const auto name = "blocks." + std::to_string(i);
                 auto block      = std::dynamic_pointer_cast<TransformerBlock>(blocks[name]);
                 const auto cut  = "minimax_h3." + name;
-                h               = block->forward(ctx, h, t_emb, segments, pe, token_indices, tile_rows, cut);
+                h               = block->forward(ctx, h, t_emb, segments, pe, token_indices, tile_rows, video_segment.start, cut);
                 sd::ggml_graph_cut::mark_graph_cut(h, cut, "hidden_states");
             }
 
@@ -1086,7 +1096,7 @@ namespace MiniMaxH3 {
         std::vector<SequenceSegment> sequence_segments;
         TokenModulationSpan video_segment{};
         TokenModulationSpan audio_segment{};
-        // Distinct (t, r) rows of the modulation table; r == t for single-time checkpoints.
+        // (t, r) rows of the modulation table; r == t for single-time checkpoints.
         std::vector<float> timesteps;
         std::vector<float> endpoints;
     };
@@ -1106,17 +1116,6 @@ namespace MiniMaxH3 {
                 (static_cast<float>(i) * (ratio / count) + (1.f - ratio) * 0.5f) * 32.f;
         }
         return result;
-    }
-
-    static int find_or_add_timestep(PackedSequenceLayout* layout, float value, float endpoint) {
-        for (size_t i = 0; i < layout->timesteps.size(); ++i) {
-            if (layout->timesteps[i] == value && layout->endpoints[i] == endpoint) {
-                return static_cast<int>(i);
-            }
-        }
-        layout->timesteps.push_back(value);
-        layout->endpoints.push_back(endpoint);
-        return static_cast<int>(layout->timesteps.size() - 1);
     }
 
     static PackedSequenceLayout build_layout(int64_t text_len,
@@ -1150,13 +1149,16 @@ namespace MiniMaxH3 {
         }
         layout.sequence_segments.push_back({0, text_len, SequenceKind::TEXT});
 
+        // Keep the modulation shape stable even when schedules coincide or references are absent.
+        constexpr int video_time_row           = 0;
+        constexpr int audio_time_row           = 1;
+        constexpr int condition_time_row       = 2;
+        constexpr int audio_condition_time_row = 3;
         // Conditions stay at their own noise level, so their endpoint equals their timestep.
-        float condition_t            = std::max(video_t, VISUAL_COND_TIMESTEP);
-        float audio_condition_t      = std::max(audio_timestep, 1.f);
-        int video_time_row           = find_or_add_timestep(&layout, video_t, video_r);
-        int audio_time_row           = find_or_add_timestep(&layout, audio_timestep, audio_r);
-        int condition_time_row       = find_or_add_timestep(&layout, condition_t, condition_t);
-        int audio_condition_time_row = find_or_add_timestep(&layout, audio_condition_t, audio_condition_t);
+        const float condition_t       = std::max(video_t, VISUAL_COND_TIMESTEP);
+        const float audio_condition_t = std::max(audio_timestep, 1.f);
+        layout.timesteps              = {video_t, audio_timestep, condition_t, audio_condition_t};
+        layout.endpoints              = {video_r, audio_r, condition_t, audio_condition_t};
 
         int64_t run_start = 0;
         int current_tag   = text_tags.empty() ? 1 : text_tags[0];
@@ -1614,7 +1616,8 @@ namespace MiniMaxH3 {
                 return restore_trailing_singleton_dims(GGMLRunner::compute([&] { return get_graph(0); }, n_threads, false),
                                                        params.x->dim());
             };
-            if (!can_segment_graph() || attn_type != SDAttentionType::FLASH) {
+            if (!can_segment_graph() || (attn_type != SDAttentionType::FLASH && attn_type != SDAttentionType::SOL &&
+                                         attn_type != SDAttentionType::SPARK)) {
                 return whole_graph();
             }
 

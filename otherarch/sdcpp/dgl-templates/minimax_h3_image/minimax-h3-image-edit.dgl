@@ -1,0 +1,116 @@
+# version: 0.0.0
+# model-source: path: "models/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors", url: "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/bacff39403ac8e4a4cb6e34d5a130455b3da3bf2/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors", sha256: 83eb140f1ff95c068f8a6886e6d3f3d0d4ab2e07bb2fe6d2ef992a51146ee622
+# model-source: path: "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf", url: "https://huggingface.co/leejet/MiniMax-H3-GGUF/resolve/eee1dd2f05b755b28bd1b785925cbfeebfcba9d9/qwen3vl_32b_minimax_h3-Q4_K_M.gguf", sha256: 11e6efe70a57ce7f4838c47bdbd1a1c4b8ce10e2b7747f1b065990b70f4b05fc
+# model-source: path: "models/vae/minimax_h3_image_vae_fp16.safetensors", url: "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/bacff39403ac8e4a4cb6e34d5a130455b3da3bf2/vae/minimax_h3_image_vae_fp16.safetensors", sha256: d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af
+# docs/models/minimax_h3_image.md — Reference-image editing
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/minimax_h3_image_vae_fp16.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
+
+    # @input {"type":"image","label":"Reference images","list":true,"min":1,"max":16}
+    reference_paths = ["input/ernie_image/turbo_example.png"]
+    # @output {"label":"Output image","compare":"reference_paths"}
+    output_path = "output/minimax-h3-image-edit_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "Edit <Picture 1>. Put a red scarf on the cat, preserving its face and the background."
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cpu"
+    # @input {"type":"integer","label":"Width"}
+    width = 1024
+    # @input {"type":"integer","label":"Height"}
+    height = 1024
+
+    # @input {"type":"sampler","label":"Method"}
+    method = "euler"
+    custom_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132, 0.0]
+}
+
+fn h3_image_reference_noise(latent, seed) {
+    shape = tensor::shape(latent)
+    patches = tensor::zeros([2, 2, shape[-2], math::floor(shape[0] / 2), math::floor(shape[1] / 2)])
+    rng = make_rng("cpu", seed = seed)
+    noise = tensor::reshape(tensor::permute(tensor::randn_like(patches, rng = rng), [0, 3, 1, 4, 2]), shape)
+    return tensor::lerp(latent, noise, 0.001)
+}
+
+fn sqrt_step(estimate, index, value) {
+    return (estimate + value / estimate) / 2
+}
+
+fn positive_sqrt(value) {
+    return fold(tensor::to_list(tensor::arange(0, 32)), value + 1.0, process = sqrt_step, value = value)
+}
+
+fn fit_reference_area(input, area, factor, mode) {
+    shape = tensor::shape(input)
+    width = positive_sqrt(area * shape[0] / shape[1])
+    rounded = [math::round(width / factor) * factor, math::round(width * shape[1] / shape[0] / factor) * factor]
+    size = tensor::maximum(tensor::vector(rounded, dtype = "i64"), tensor::full([2], factor, dtype = "i64"))
+    return tensor::interpolate(input, size = size, mode = mode)
+}
+
+fn load_reference(path) {
+    return image::to_f32(image::load(path), channels = 3)
+}
+
+# Scales the short side into 1024..2048 and rounds both sides to multiples of 32.
+fn prepare_reference(original) {
+    shape = tensor::shape(original)
+    short = math::min(shape[0], shape[1])
+    side = math::min(2048, -math::min(-1024, -short))
+    return fit_reference_area(original, shape[0] * shape[1] * side * side / (short * short), 32, mode = "lanczos")
+}
+
+fn encode_reference(pixels, vae, rng, seed) {
+    raw = vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = rng, tiling = tiling()))
+    return h3_image_reference_noise(raw, seed)
+}
+
+fn image_block(index) {
+    return {kind = "image", video = index}
+}
+
+fn count_item(total, item) {
+    return total + 1
+}
+
+fn main() {
+    references = map(reference_paths, process = load_reference)
+
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "minimax_h3_image", attn_type = "flash", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
+    text = load_text_encoder(text_path, family = "minimax_h3_image", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "minimax_h3_image", params_backend = "cpu")
+
+    encode_rng = make_rng(rng_type, seed = seed)
+    image_base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    base = tensor::unsqueeze(image_base, axis = 2)
+    reference_pixels = map(references, process = prepare_reference)
+    reference_latents = map(reference_pixels, process = encode_reference, vae = vae, rng = encode_rng, seed = seed)
+    reference_count = fold(references, 0, process = count_item)
+    reference_blocks = map(tensor::to_list(tensor::arange(0, reference_count)), process = image_block)
+
+    condition = encode_prompt(text, prompt, width = width, height = height, media = references)
+    predict = predictor(model, condition, video_sigma_shift = 1, reference_blocks = reference_blocks, ref_latents = reference_latents, ref_index_mode = "increase")
+    sigmas = tensor::vector(custom_sigmas, dtype = "f32")
+    rng = make_rng(rng_type, seed = seed)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = method, rng = rng)
+    image = vae_decode(vae, dit_to_vae_latents(vae, latent), tiling = tiling())
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}

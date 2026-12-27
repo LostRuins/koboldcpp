@@ -23,6 +23,7 @@
 #include "common/resource_owners.hpp"
 #include "dgl.h"
 #include "media_input.h"
+#include "metadata_report.h"
 
 namespace fs = std::filesystem;
 
@@ -104,7 +105,7 @@ struct SDCliParams {
              &output_begin_idx},
             {"",
              "--compression-quality",
-             "compression quality of video and JPEG / WebP images (90 by default)",
+             "compression quality of video and JPEG / WebP images (90 by default, 100 for lossless WebP images)",
              &compression_quality},
         };
 

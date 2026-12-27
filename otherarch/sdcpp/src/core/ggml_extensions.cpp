@@ -441,8 +441,8 @@ bool sd_ggml_convrot_describe(const ggml_tensor* node, int* group) {
 static bool i8_lora_merge_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* output) {
     if (count != 3)
         return false;
-    int32_t group;
-    std::memcpy(&group, attributes, sizeof(group));
+    SDI8LoRAMergeAttributes attr;
+    std::memcpy(&attr, attributes, sizeof(attr));
     const auto* weight = inputs[0];
     const auto* scale  = inputs[1];
     const auto* diff   = inputs[2];
@@ -452,10 +452,10 @@ static bool i8_lora_merge_infer(ggml_tensor* const* inputs, int count, const voi
         diff->type != GGML_TYPE_F32 || !ggml_are_same_shape(weight, diff) ||
         scale->type != GGML_TYPE_F32 || (ggml_nelements(scale) != 1 && ggml_nelements(scale) != rows) ||
         !ggml_is_contiguous(weight) || !ggml_is_contiguous(diff) || !ggml_is_contiguous(scale) ||
-        (group != 0 && (!sd_ggml_valid_convrot_group(group) || k % group != 0)))
+        (attr.group != 0 && (!sd_ggml_valid_convrot_group(attr.group) || k % attr.group != 0)))
         return false;
 
-    const SDI8LoRAMerge op = {weight, scale, diff, group};
+    const SDI8LoRAMerge op = {weight, scale, diff, attr};
     const size_t bytes     = op.weight_offset() + ggml_nbytes(weight);
     output->type           = GGML_TYPE_I8;
     output->ne[0]          = GGML_PAD(bytes, sizeof(uint32_t));
@@ -465,7 +465,7 @@ static bool i8_lora_merge_infer(ggml_tensor* const* inputs, int count, const voi
 
 ggml_ext_op_t sd_ggml_i8_lora_merge_op() {
     static const auto op = [] {
-        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.i8_lora_merge.v1", sizeof(int32_t), i8_lora_merge_infer};
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.i8_lora_merge.v2", sizeof(SDI8LoRAMergeAttributes), i8_lora_merge_infer};
         auto result                 = ggml_ext_register_op(&desc);
         GGML_ASSERT(result);
         return result;
@@ -481,8 +481,8 @@ bool sd_ggml_i8_lora_merge_describe(const ggml_tensor* node, SDI8LoRAMerge* op) 
     if (!i8_lora_merge_infer(node->src, 3, attributes, &output) || output.type != node->type ||
         std::memcmp(output.ne, node->ne, sizeof(output.ne)) != 0 || !ggml_is_contiguous(node))
         return false;
-    *op = {node->src[0], node->src[1], node->src[2], 0};
-    std::memcpy(&op->group, attributes, sizeof(op->group));
+    *op = {node->src[0], node->src[1], node->src[2], {}};
+    std::memcpy(&op->attributes, attributes, sizeof(op->attributes));
     return true;
 }
 
@@ -571,7 +571,7 @@ static bool sage_attn_infer(ggml_tensor* const* inputs, int count, const void* a
     SDSageAttentionParams params;
     std::memcpy(&params, attributes, sizeof(params));
     if (!std::isfinite(params.scale) || params.scale <= 0.f || !std::isfinite(params.v_scale) || params.v_scale <= 0.f ||
-        params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_INT8)
+        params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_3)
         return false;
     for (int i = 0; i < 3; ++i) {
         const auto* t = inputs[i];
@@ -666,20 +666,20 @@ bool sd_ggml_sage_mask_class_describe(const ggml_tensor* node, SDSageMaskClassPa
     return true;
 }
 
-static bool sol_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
-    if (count != 3 || !attributes)
-        return false;
-    SDSolAttentionParams params;
-    std::memcpy(&params, attributes, sizeof(params));
-    if (!std::isfinite(params.scale) || params.scale <= 0.f || !std::isfinite(params.tau))
+static bool sparse_attn_infer(ggml_tensor* const* inputs, float scale, int64_t exact_prefix, ggml_ext_tensor_desc* out) {
+    if (!std::isfinite(scale) || scale <= 0.f)
         return false;
     const auto* q = inputs[0];
-    if (!q || q->ne[0] != 128)
+    if (!q || q->ne[0] != 128 || exact_prefix < 0 || exact_prefix > q->ne[1])
         return false;
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < 3; ++i) {
         const auto* t = inputs[i];
-        if (!t || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(q, t))
+        if (!t || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || !ggml_are_same_shape(q, t))
             return false;
+        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+            if (t->nb[d] % sizeof(float) != 0)
+                return false;
+        }
     }
     int64_t elements = 1;
     for (int d = 0; d < GGML_MAX_DIMS; ++d) {
@@ -689,6 +689,23 @@ static bool sol_attn_infer(ggml_tensor* const* inputs, int count, const void* at
     }
     *out = {GGML_TYPE_F32, {q->ne[0], q->ne[2], q->ne[1], q->ne[3]}};
     return true;
+}
+
+static bool sol_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 3 || !attributes)
+        return false;
+    SDSolAttentionParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    return std::isfinite(params.tau) && sparse_attn_infer(inputs, params.scale, params.exact_prefix, out);
+}
+
+static bool spark_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 3 || !attributes)
+        return false;
+    SDSparkAttentionParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    return params.density > 0.f && params.density <= 1.f &&
+           sparse_attn_infer(inputs, params.scale, params.exact_prefix, out);
 }
 
 ggml_ext_op_t sd_ggml_sol_attn_op() {
@@ -707,6 +724,27 @@ bool sd_ggml_sol_attn_describe(const ggml_tensor* node, SDSolAttentionParams* pa
     ggml_ext_tensor_desc output;
     const auto* attributes = ggml_ext_op_attributes(node);
     if (!sol_attn_infer(node->src, 3, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_spark_attn_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.spark_attn.v1", sizeof(SDSparkAttentionParams), spark_attn_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_spark_attn_describe(const ggml_tensor* node, SDSparkAttentionParams* params) {
+    if (!node || ggml_ext_op_get(node) != sd_ggml_spark_attn_op() || node->src[3] || !ggml_is_contiguous(node))
+        return false;
+    ggml_ext_tensor_desc output;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    if (!spark_attn_infer(node->src, 3, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
         return false;
     std::memcpy(params, attributes, sizeof(*params));
     return true;
@@ -779,6 +817,10 @@ void sd_ggml_register_extensions(ggml_backend_t backend) {
     }
     if (!cpu) {
 #ifdef SD_BACKEND_EXTENSIONS
+#ifdef SD_USE_VULKAN
+        // The fragment layout probe needs an initialized backend to submit GPU work.
+        sd_ggml_register_vulkan_attention(backend);
+#endif
         for (auto register_backend : sd_backend_extensions)
             register_backend(device);
 #endif

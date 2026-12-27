@@ -19,7 +19,8 @@ namespace sd::dgl::models {
     TextEncoder::~TextEncoder() = default;
 
     bool TextEncoder::init(TextEncoderLoadParams params) {
-        tokenizer_ = std::move(params.tokenizer);
+        tokenizer_           = std::move(params.tokenizer);
+        tokenizer_gguf_path_ = params.model.path;
         WeightSources sources{
             {params.connectors_path, "embeddings_connectors."},
             {params.vision_path, "text_encoders.llm.visual."},
@@ -39,6 +40,11 @@ namespace sd::dgl::models {
         context.build_conditioner = true;
         context.build_diffusion   = false;
         context.build_auxiliary   = false;
+        if (!tokenizer_gguf_path_.empty()) {
+            tokenizer_.add_gguf(tokenizer_gguf_path_,
+                                version() == VERSION_MOSS_IMAGE ? GGUFTokenizer::Profile::MOSS_IMAGE
+                                                                : GGUFTokenizer::Profile::DEFAULT);
+        }
         sd::model_builders::CoreRunners runners;
         if (!component_builders::build_family_runners(context, runners, tokenizer_) || !runners.conditioner) {
             return false;

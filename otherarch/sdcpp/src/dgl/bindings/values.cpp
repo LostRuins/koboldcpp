@@ -125,6 +125,20 @@ namespace sd::dgl {
         return list;
     }
 
+    Value execute_list_concat(Values& args, RunState&) {
+        const auto& first  = args.at("first");
+        const auto& second = args.at("second");
+        auto element       = first.type().element;
+        const auto other   = second.type().element;
+        if (element == Kind::Any)
+            element = other;
+        else if (other != Kind::Any && ((element == Kind::Integer && other == Kind::Number) || (element == Kind::Number && other == Kind::Integer)))
+            element = Kind::Number;
+        auto items = first.items;
+        items.insert(items.end(), second.items.begin(), second.items.end());
+        return Value::list(std::move(items), element);
+    }
+
     Value execute_math_product(Values& args, RunState&) {
         int64_t product = 1;
         for (const auto n : read_int_vector(args.at("items"))) {

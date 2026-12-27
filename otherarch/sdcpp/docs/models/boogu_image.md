@@ -32,24 +32,24 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/boogu_image/boogu-image-base-txt2img.dgl) | Boogu Image Base. |
-| [Image editing](../dgl/boogu_image/boogu-image-edit.dgl) | Boogu Image Edit. |
+| [Text to image](../../dgl-templates/boogu_image/boogu-image-base-txt2img.dgl) | Boogu Image Base. |
+| [Image editing](../../dgl-templates/boogu_image/boogu-image-edit.dgl) | Boogu Image Edit. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\boogu_image\boogu-image-base-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\boogu_image\boogu-image-base-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/boogu_image/boogu-image-base-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/boogu_image/boogu-image-base-txt2img.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

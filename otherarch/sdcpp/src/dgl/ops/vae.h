@@ -18,7 +18,7 @@ namespace sd::dgl::ops {
     };
 
     Tensor<float> encode_vae(models::VAE& model, const Tensor<float>& pixels, const std::shared_ptr<RNG>& rng, bool posterior_mode, const VAEOptions& options);
-    Tensor<float> decode_vae(models::VAE& model, const Tensor<float>& latent, const VAEOptions& options);
+    Tensor<float> decode_vae(models::VAE& model, const Tensor<float>& latent, const VAEOptions& options, Tensor<uint8_t>* packed = nullptr);
 }
 
 #endif  // __SD_DGL_OPS_VAE_H__

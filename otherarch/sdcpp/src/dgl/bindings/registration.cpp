@@ -59,8 +59,8 @@ namespace sd::dgl {
         auto argument     = optional("attn_type", Kind::String, "auto");
         argument.validate = [](const Value& value) {
             const auto type = trim(value.scalar.get_ref<const std::string&>());
-            if (type != "auto" && type != "flash" && type != "sage" && type != "int8" && type != "i8" && type != "off")
-                throw std::runtime_error("attn_type expects auto, flash, sage, int8 (i8), or off");
+            if (type != "auto" && type != "flash" && !sd_is_sage_attention(type) && type != "int8" && type != "i8" && type != "sol" && type != "spark" && type != "off")
+                throw std::runtime_error("attn_type expects auto, flash, sage, sage1, sage2, sage2++, sage3, int8 (i8), sol, spark, or off");
         };
         return argument;
     }
@@ -83,6 +83,9 @@ namespace sd::dgl {
         registry["list::replace"] = make_operation(
             {list_argument("items", Kind::Any), integer("index", 0, INT64_MAX), required("value", Kind::Any)},
             {Kind::List}, execute_list_replace);
+        registry["list::concat"] = make_operation(
+            {list_argument("first", Kind::Any), list_argument("second", Kind::Any)},
+            {Kind::List}, execute_list_concat);
         registry["math::product"] = make_operation(
             {int_vector_argument("items")}, {Kind::Integer}, execute_math_product);
         registry["math::ceil_div"] = make_operation(
@@ -154,9 +157,9 @@ namespace sd::dgl {
         const auto start         = integer("start", 0, INT64_MAX);
         const auto scalar        = [](const char* name) { return required(name, Kind::Number); };
         registry["tensor::load"] = make_operation(
-            {required("path", Kind::String)}, {Kind::Tensor}, execute_load_tensor);
+            {required("path", Kind::String), optional("name", Kind::String)}, {Kind::Tensor}, execute_load_tensor);
         registry["tensor::save"] = make_operation(
-            {required("path", Kind::String), required("tensor", Kind::Tensor)}, {Kind::Void}, execute_save_tensor);
+            {required("path", Kind::String), required("tensor", Kind::Tensor)}, {Kind::String}, execute_save_tensor);
         registry["tensor::literal"] = make_operation(
             {dtype, shape, required("data", Kind::String)}, {Kind::Tensor}, execute_tensor_literal);
         registry["tensor::shape"] = make_operation(
@@ -279,7 +282,7 @@ namespace sd::dgl {
             {Kind::List, Kind::Tensor}, execute_load_images);
         registry["image::save"] = make_operation(
             {required("path", Kind::String), required("image", Kind::Tensor), integer("quality", 1, 100, 90), optional("metadata", Kind::String)},
-            {Kind::Void}, execute_save_image);
+            {Kind::String}, execute_save_image);
         registry["image::encode"] = make_operation(
             {required("image", Kind::Tensor), choice("format", {"png", "jpeg", "webp"}, "png"), integer("quality", 1, 100, 90),
              optional("metadata", Kind::String)},
@@ -340,7 +343,7 @@ namespace sd::dgl {
                 choice("audio_format", {"f32", "pcm16"}, "f32"),
                 optional("metadata", Kind::String),
             },
-            {Kind::Void},
+            {Kind::String},
             execute_save_video);
         registry["video::split_windows"] = make_operation(
             {required("frames", Kind::Tensor), integer("size", 1, 4097), integer("overlap", 0, 4096, 0)},
@@ -368,7 +371,7 @@ namespace sd::dgl {
                 required("audio", Kind::Dict),
                 choice("format", {"f32", "pcm16"}, "f32"),
             },
-            {Kind::Void},
+            {Kind::String},
             execute_save_audio);
     }
 
@@ -436,14 +439,23 @@ namespace sd::dgl {
     }
 
     static void register_lora_operations(Registry& registry) {
-        registry["load_lora"] = make_resource_operation({model_path("path")}, {Kind::Lora}, load_lora);
+        registry["load_lora"]  = make_resource_operation({model_path("path")}, {Kind::Lora}, load_lora);
+        registry["load_loras"] = make_resource_operation({list_argument("paths", Kind::String)}, {{Kind::List, Kind::Lora}}, load_loras);
         OutputSignature output{Kind::Model};
         output.same_type_as    = "model";
-        auto mode              = choice("mode", {"auto", "immediately", "at_runtime"});
+        auto mode              = choice("mode", {"auto", "merge", "forward", "immediately", "at_runtime"});
         mode.required          = false;
         registry["apply_lora"] = make_operation(
             {required("model", Kind::Model), required("lora", Kind::Lora), optional("weight", Kind::Number, 1.0), std::move(mode)},
             std::move(output), apply_lora);
+        OutputSignature list_output{Kind::Model};
+        list_output.same_type_as = "model";
+        auto list_mode           = choice("mode", {"auto", "merge", "forward", "immediately", "at_runtime"});
+        list_mode.required       = false;
+        registry["apply_loras"]  = make_operation(
+            {required("model", Kind::Model), list_argument("loras", Kind::Lora), list_argument("weights", Kind::Number), std::move(list_mode),
+             optional("require_match", Kind::Boolean, true)},
+            std::move(list_output), apply_loras);
     }
 
     static void register_component_operations(Registry& registry) {
@@ -773,12 +785,8 @@ namespace sd::dgl {
         registry["media::supported_formats"] = make_operation(
             {}, {{Kind::Dict}, {{"image", {Kind::List, Kind::String}}, {"video", {Kind::List, Kind::String}}, {"audio", {Kind::List, Kind::String}}}},
             execute_media_supported_formats);
-        registry["media::read_metadata"] = make_operation(
-            {required("path", Kind::String), choice("format", {"text", "json"}, "text"), optional("raw", Kind::Boolean, false),
-             optional("brief", Kind::Boolean, false), optional("structural", Kind::Boolean, false)},
-            {Kind::String}, execute_read_metadata);
         registry["media::save"] = make_operation(
-            {required("path", Kind::String), required("media", Kind::Dict)}, {Kind::Void}, execute_save_media);
+            {required("path", Kind::String), required("media", Kind::Dict)}, {Kind::String}, execute_save_media);
         register_value_operations(registry);
         register_rng_operations(registry);
         register_tensor_operations(registry);
@@ -792,7 +800,7 @@ namespace sd::dgl {
         register_video_restoration_operations(registry);
         register_detailer_operations(registry);
         for (const auto* name : {"latent_shape", "audio_latent_shape", "make_sigmas", "t_to_sigma", "denoiser_scalings", "relayvsr::latent_shape",
-                                 "add_noise", "vae_to_dit_latents", "dit_to_vae_latents", "list::replace", "zero_out"})
+                                 "add_noise", "vae_to_dit_latents", "dit_to_vae_latents", "list::replace", "list::concat", "zero_out"})
             if (auto found = registry.find(name); found != registry.end())
                 found->second.model_use = Operation::ModelUse::Metadata;
         for (const auto* name : {"controlnet::apply", "ip_adapter::apply", "pulid::apply"})

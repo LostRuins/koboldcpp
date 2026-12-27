@@ -17,6 +17,11 @@ namespace sd::weights {
             action.next_use     = SIZE_MAX;
             action.position     = 0;
             action.merge_source = allocation.kind == AllocationKind::Storage && allocation.tier == Tier::Device;
+            if (allocation.kind == AllocationKind::Compute) {
+                action.has_backing      = allocation.has_backing;
+                action.matches_prefetch = request.prefetch_type && request.prefetch_type == allocation.buffer_type &&
+                                          request.prefetch_bytes == allocation.bytes;
+            }
             bool lower          = false;
             bool kept           = false;
             for (const auto& copy : allocation.copies) {
@@ -77,14 +82,19 @@ namespace sd::weights {
             const bool lhs_move = lhs.kind == ActionKind::Move, rhs_move = rhs.kind == ActionKind::Move;
             if (lhs_move != rhs_move)
                 return !lhs_move;
+            // Reusing a buffer must not cost a file read when a backed copy can yield.
+            if (lhs.has_backing != rhs.has_backing)
+                return lhs.has_backing;
+            if (lhs.matches_prefetch != rhs.matches_prefetch)
+                return lhs.matches_prefetch;
             if ((lhs.position == SIZE_MAX) != (rhs.position == SIZE_MAX))
                 return lhs.position == SIZE_MAX;
-            if (!lhs_move) {
-                if (lhs.position != rhs.position)
-                    return lhs.position < rhs.position;
-                if (lhs.position != SIZE_MAX)
-                    return false;
-            }
+            // Segment order also decides moves: under LRU, the first segments of a repeated graph would
+            // move out and then reload with no prefetch lead at the start of every run.
+            if (lhs.position != rhs.position)
+                return lhs.position < rhs.position;
+            if (!lhs_move && lhs.position != SIZE_MAX)
+                return false;
             return lhs.last_use < rhs.last_use;
         }
 

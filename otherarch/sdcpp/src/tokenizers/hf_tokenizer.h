@@ -9,9 +9,11 @@ class HFTokenizer : public Tokenizer {
     struct Impl;
     std::unique_ptr<Impl> impl_;
     std::string decode_token(int token_id) const override;
+    HFTokenizer(const std::string& source, bool json);
 
 public:
-    explicit HFTokenizer(const std::string& path);
+    static std::shared_ptr<HFTokenizer> from_json(const std::string& json);
+    static std::shared_ptr<HFTokenizer> from_file(const std::string& path);
     ~HFTokenizer() override;
 
     // Padding belongs to the encoder; tokenizer.json supplies the single-sequence template.

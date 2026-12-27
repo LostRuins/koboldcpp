@@ -17,6 +17,11 @@ namespace sd::download {
     int default_threads();
     std::string ascii_lowercase(std::string_view value);
     bool valid_host(std::string_view host);
+    // Reports whether this build supports HTTPS downloads.
+    bool available();
+
+    // Returns the lowercase host of an HTTPS URL. Throws for other URLs.
+    std::string url_host(std::string_view url);
 
     struct Request {
         std::filesystem::path path;

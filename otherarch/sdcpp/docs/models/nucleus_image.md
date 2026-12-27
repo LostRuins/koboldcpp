@@ -34,23 +34,23 @@ Slot IDs correspond to CLI component options: `diffusion_model` uses
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/nucleus_image/nucleus-image-txt2img.dgl) | Nucleus-Image Q8_0. |
+| [Text to image](../../dgl-templates/nucleus_image/nucleus-image-txt2img.dgl) | Nucleus-Image Q8_0. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\nucleus_image\nucleus-image-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\nucleus_image\nucleus-image-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/nucleus_image/nucleus-image-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/nucleus_image/nucleus-image-txt2img.dgl
 ```
 
 Add `--check` to validate syntax and types without loading weights. See the

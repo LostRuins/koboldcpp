@@ -1,0 +1,20 @@
+# version: 0.0.0
+# docs/models/esrgan.md — standalone image upscaling
+
+var {
+    # @input {"type":"text","label":"Upscaler"}
+    upscaler_path = "models/upscale_models/RealESRGAN_x4plus_anime_6B.pth"
+
+    # @input {"type":"image","label":"Input image"}
+    input_path = "input/input.png"
+    # @output {"label":"Output image","compare":"input_path"}
+    output_path = "output/realesrgan-x4plus-anime-6b-upscale_%05d.png"
+}
+
+fn main() {
+    upscaler = load_upscaler(upscaler_path)
+    image = image::load(input_path)
+    output = upscale(upscaler, image)
+    saved_path = image::save(output_path, output)
+    return {output_path = saved_path}
+}

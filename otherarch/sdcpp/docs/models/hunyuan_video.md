@@ -37,23 +37,23 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Text to video](../dgl/hunyuan_video/hunyuanvideo1-5-720p-txt2video.dgl) | HunyuanVideo 1.5, 720p. |
+| [Text to video](../../dgl-templates/hunyuan_video/hunyuanvideo1-5-720p-txt2video.dgl) | HunyuanVideo 1.5, 720p. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\hunyuan_video\hunyuanvideo1-5-720p-txt2video.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\hunyuan_video\hunyuanvideo1-5-720p-txt2video.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/hunyuan_video/hunyuanvideo1-5-720p-txt2video.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/hunyuan_video/hunyuanvideo1-5-720p-txt2video.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

@@ -73,8 +73,8 @@ enum prediction_t {
 
 enum lora_apply_mode_t {
     LORA_APPLY_AUTO,
-    LORA_APPLY_IMMEDIATELY,
-    LORA_APPLY_AT_RUNTIME,
+    LORA_APPLY_MERGE,
+    LORA_APPLY_FORWARD,
     LORA_APPLY_MODE_COUNT,
 };
 
@@ -95,6 +95,7 @@ enum sd_cache_mode_t {
     SD_CACHE_TAYLORSEER,
     SD_CACHE_CACHE_DIT,
     SD_CACHE_SPECTRUM,
+    SD_CACHE_MODE_COUNT,
 };
 
 enum sd_hires_upscaler_t {

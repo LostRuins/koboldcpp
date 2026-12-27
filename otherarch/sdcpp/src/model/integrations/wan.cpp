@@ -16,7 +16,9 @@ static bool build_wan(const sd::model_builders::Context& ctx, const TokenizerCon
                                                               true,
                                                               0,
                                                               true,
-                                                              weight_manager);
+                                                              weight_manager,
+                                                              nullptr,
+                                                              tokenizers);
     }
     if (ctx.build_diffusion) {
         result.diffusion = std::make_shared<WAN::WanRunner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),

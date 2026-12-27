@@ -443,7 +443,8 @@ namespace MageVAE {
                       const std::string& prefix,
                       std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
             : VAE(VERSION_MAGE_FLOW, backend, prefix, weight_manager) {
-            model = MageVAEModel();
+            tile_decoder = TileDecoder::Image;
+            model        = MageVAEModel();
             model.init(params_ctx, tensor_storage_map, prefix);
             dct_vec.resize(64 * PATCH_SIZE * PATCH_SIZE);
             constexpr float pi = 3.14159265358979323846f;
@@ -474,9 +475,8 @@ namespace MageVAE {
             model.get_param_tensors(tensors, weight_prefix);
         }
 
-        ggml_cgraph* build_graph(const sd::Tensor<float>& input_tensor, bool decode_graph) {
+        ggml_cgraph* build_graph(ggml_tensor* input, bool decode_graph) override {
             ggml_cgraph* gf  = new_graph_custom(MAGE_VAE_GRAPH_SIZE);
-            auto input       = make_input(input_tensor);
             auto runner_ctx  = get_context();
             ggml_tensor* dct = nullptr;
             if (decode_graph) {
@@ -492,7 +492,7 @@ namespace MageVAE {
                                    const sd::Tensor<float>& input,
                                    bool decode_graph) override {
             auto get_graph = [&]() -> ggml_cgraph* {
-                return build_graph(input, decode_graph);
+                return build_graph(make_input(input), decode_graph);
             };
             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), input.dim());
         }

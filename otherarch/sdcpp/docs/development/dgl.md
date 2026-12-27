@@ -32,6 +32,10 @@ prepare its model files before execution. The
 the annotations and applies the destination and host policies. It submits the
 authorized targets to the [shared downloader](../../examples/common/download.h),
 which handles HTTPS, retries, checkpoints, integrity checks, and progress.
+The server also uses the adapter without automatic downloads. It reports the
+state of each declared file without network access and downloads the selected
+files in separate jobs on a dedicated worker, so a download never holds the
+generation context.
 
 ## Built-ins, operations and models
 
@@ -70,6 +74,13 @@ durations of one second or more use seconds. Both use two decimal places, as in
 The duration covers the operation after argument evaluation, including any
 on-demand weight preparation, preprocessing and postprocessing within the
 call. A cache hit reports the time spent serving that invocation.
+
+By default, the executor logs the total elapsed time at INFO level after each
+successful graph execution, for example `DGL execution completed in 9.58 s`. This
+includes pruning expired resources, creating and releasing the run plan, and
+all work performed by the script. Compilation, host input binding and C API
+result conversion fall outside the timed interval. The `log_execution_time`
+context option controls this message independently of built-in timings.
 
 ## What the context retains
 

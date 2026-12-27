@@ -16,7 +16,8 @@ using MediaResult = std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_fre
 static MediaResult run_media(const std::string& source, const sd_dgl_input_t* inputs = nullptr, size_t count = 0) {
     std::unique_ptr<sd_dgl_ctx_t, decltype(&sd_dgl_ctx_free)> context(sd_dgl_ctx_create_once(), sd_dgl_ctx_free);
     sd_dgl_result_t* result = nullptr;
-    if (!context || sd_dgl_run(context.get(), source.c_str(), inputs, count, &result) != SD_STATUS_OK)
+    if (!context || !sd_dgl_ctx_set(context.get(), "log_execution_time", "off") ||
+        sd_dgl_run(context.get(), source.c_str(), inputs, count, &result) != SD_STATUS_OK)
         LOG_ERROR("media I/O failed: %s", sd_dgl_error());
     return MediaResult(result, sd_dgl_result_free);
 }
@@ -69,23 +70,6 @@ std::vector<std::string> media_output_formats(const char* kind) {
             names.emplace_back(value, size);
     }
     return names;
-}
-
-std::optional<std::string> read_media_metadata(const std::string& path, const std::string& format, bool raw, bool brief, bool structural) {
-    const auto input  = media_path_input(path.c_str());
-    const auto source = std::string("fn main(path) { return media::read_metadata(path") +
-                        ", format=" + nlohmann::json(format).dump() +
-                        ", raw=" + (raw ? "true" : "false") +
-                        ", brief=" + (brief ? "true" : "false") +
-                        ", structural=" + (structural ? "true" : "false") + ") }";
-    const auto result = run_media(source, &input, 1);
-    if (!result)
-        return std::nullopt;
-    const char* text = nullptr;
-    size_t size      = 0;
-    if (sd_dgl_value_get_string(sd_dgl_result_root(result.get()), &text, &size) != SD_STATUS_OK)
-        return std::nullopt;
-    return std::string(text, size);
 }
 
 EncodedImageFormat encoded_image_format_from_path(const std::string& path) {

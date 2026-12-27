@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <vector>
 
-#include "device_residency_manager.h"
+#include "weights/device_residency_manager.h"
 
 namespace sd::weights {
     // Memory of one device as a capacity query sees it.

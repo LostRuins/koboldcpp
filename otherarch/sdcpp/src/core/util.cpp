@@ -444,6 +444,18 @@ bool validate_tensor_types(sd_type_t type, const char* tensor_type_rules) {
         LOG_ERROR("weight type %s is not supported by this ggml build", sd_type_name(type));
         return false;
     }
+    for (const auto& rule : split_string(SAFE_STR(tensor_type_rules), ',')) {
+        const auto pos = rule.find('=');
+        if (pos == std::string::npos) {
+            continue;
+        }
+        try {
+            std::regex pattern(rule.substr(0, pos));
+        } catch (const std::regex_error& e) {
+            LOG_ERROR("invalid regex in tensor type rule '%s': %s", rule.c_str(), e.what());
+            return false;
+        }
+    }
 #ifdef SD_USE_UPSTREAM_GGML
     for (const auto& rule : split_string(SAFE_STR(tensor_type_rules), ',')) {
         const auto pos = rule.find('=');
@@ -580,7 +592,6 @@ sd::SegmentProgressScope::SegmentProgressScope(const char* model, size_t total, 
         }
         segment_transfers = transfers_;
         active_ = segment_progress_active = true;
-        notify(&progress_);
     }
 }
 
@@ -917,7 +928,7 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
         } else if (text == "]" && !square_brackets.empty()) {
             multiply_range(square_brackets.back(), square_bracket_multiplier);
             square_brackets.pop_back();
-        } else if (text == "\\(") {
+        } else if (text.size() == 2 && text[0] == '\\') {
             res.push_back({text.substr(1), 1.0f});
         } else if (std::regex_search(text, m2, re_break)) {
             res.push_back({"BREAK", -1.0f});
