@@ -909,6 +909,15 @@ def _generate_summary(
     last_failure = "no response"
     next_output_budget = max_output_tokens
     previous_attempt_output_tokens: int | None = None
+    # Continuity summaries are allocated from a per-task share, which can be
+    # deliberately conservative. If that share truncates a record, allow a
+    # bounded retry to grow toward the compaction-wide output ceiling, provided
+    # the live maintenance reserve has room. Other compaction stages retain
+    # their original per-item ceiling.
+    retry_output_ceiling = (
+        max(int(max_output_tokens), int(config.max_output_tokens))
+        if str(stage).startswith("CONTINUITY") else int(max_output_tokens)
+    )
 
     for attempt in range(config.max_response_retries + 1):
         attempt_prompt = prompt
@@ -930,7 +939,12 @@ def _generate_summary(
 
         prompt_tokens = token_count(attempt_prompt)
         available_output_tokens = config.reserve_tokens - prompt_tokens - config.prompt_safety_tokens
-        attempt_output_tokens = min(next_output_budget, available_output_tokens)
+        attempt_output_tokens = min(next_output_budget, retry_output_ceiling, available_output_tokens)
+        if (previous_attempt_output_tokens is not None
+                and attempt_output_tokens <= previous_attempt_output_tokens
+                and "output cap" in last_failure.lower()):
+            last_failure += "; prompt-bound output ceiling did not increase; split source"
+            break
         if attempt_output_tokens < config.min_output_tokens:
             raise CompactionError(
                 f"Cannot safely retry {stage}: only {available_output_tokens} output tokens remain "
@@ -990,7 +1004,10 @@ def _generate_summary(
                         attempt_output_tokens <= previous_attempt_output_tokens):
                     last_failure += "; prompt-bound output ceiling did not increase; split source"
                     break
-                next_output_budget = max(attempt_output_tokens + 256, attempt_output_tokens * 2)
+                next_output_budget = min(
+                    retry_output_ceiling,
+                    max(attempt_output_tokens + 256, attempt_output_tokens * 2),
+                )
             else:
                 last_failure = (
                     f"empty response before output cap (stopreason={stopreason!r}/{stop_label}; "
@@ -1025,15 +1042,19 @@ def _generate_summary(
                         f"truncated at output cap despite parseable JSON "
                         f"({observed_tokens}/{attempt_output_tokens} tokens; stopreason={stop_reason!r})"
                     )
-                    break
-                _record_generation_event(config,stage=stage,batch_items=1,prompt_tokens=prompt_tokens,
-                    native_prompt_tokens=native_prompt_tokens,output_tokens=int(observed_estimated),
-                    native_output_tokens=reported_completion_tokens,output_budget=attempt_output_tokens,
-                    elapsed_seconds=time.perf_counter()-generation_started,stop_reason=stop_reason,
-                    json_valid=True,outcome="success",retry_index=attempt,response_chars=raw_chars,
-                    response_trimmed_chars=trimmed_chars,trailing_whitespace_chars=trailing_ws_chars,
-                    grammar_schema=native_diagnostics.get("grammar_schema"))
-                return parsed_summary
+                    next_output_budget = min(
+                        retry_output_ceiling,
+                        max(attempt_output_tokens + 256, attempt_output_tokens * 2),
+                    )
+                else:
+                    _record_generation_event(config,stage=stage,batch_items=1,prompt_tokens=prompt_tokens,
+                        native_prompt_tokens=native_prompt_tokens,output_tokens=int(observed_estimated),
+                        native_output_tokens=reported_completion_tokens,output_budget=attempt_output_tokens,
+                        elapsed_seconds=time.perf_counter()-generation_started,stop_reason=stop_reason,
+                        json_valid=True,outcome="success",retry_index=attempt,response_chars=raw_chars,
+                        response_trimmed_chars=trimmed_chars,trailing_whitespace_chars=trailing_ws_chars,
+                        grammar_schema=native_diagnostics.get("grammar_schema"))
+                    return parsed_summary
             except CompactionError as exc:
                 observed_estimated = token_count(response)
                 observed_tokens = reported_completion_tokens if reported_completion_tokens is not None else observed_estimated
@@ -1054,12 +1075,15 @@ def _generate_summary(
                         f"not valid JSON/schema; truncated at output cap "
                         f"({observed_tokens}/{attempt_output_tokens} tokens): {exc}"
                     )
-                    # An output-cap failure is a source-sizing signal, not a
-                    # reason to spend another multi-minute generation call on
-                    # the same input. Return to the caller immediately so it
-                    # can subdivide this source. Continuity MAP and transcript
-                    # MAP both have loss-preserving subdivision paths.
-                    break
+                    # First test whether the live reserve can support a larger
+                    # output allocation. Splitting input while keeping the same
+                    # 64-token ceiling merely repeats the truncation at greater
+                    # call count. If the next prompt is still reserve-bound, the
+                    # preflight check above returns control to the semantic split.
+                    next_output_budget = min(
+                        retry_output_ceiling,
+                        max(attempt_output_tokens + 256, attempt_output_tokens * 2),
+                    )
                 else:
                     last_failure = f"not valid JSON/schema: {exc}"
                     next_output_budget = attempt_output_tokens
@@ -1210,6 +1234,7 @@ def _compact_continuity_for_snapshot(
     artifact_counts: dict[str, int] | None = None,
     iteration_progress: Callable[[str, str, str], None] | None = None,
     batch_controller: _AdaptiveBatchController | None = None,
+    externalize_context_focus_state: bool = False,
 ) -> dict[str, Any]:
     """Compact the independent task ledger into the space left by the main state."""
     tasks = raw_ledger.get("tasks", []) if isinstance(raw_ledger, dict) else []
@@ -1262,7 +1287,11 @@ def _compact_continuity_for_snapshot(
     if compression_profile not in profiles:
         raise CompactionError(f"Unknown continuity compression profile: {compression_profile}")
     profile = profiles[compression_profile]
-    continuity_min_output = min(config.min_output_tokens, int(profile["min_output"]))
+    # Profiles may tighten verbatim/input thresholds and encourage a more
+    # concise representation, but they must not silently override the operator's
+    # configured minimum generation allowance. In particular, dense mode must
+    # not collapse useful continuity records to a 64-token JSON fragment.
+    continuity_min_output = int(config.min_output_tokens)
     request_output_tokens = max(
         continuity_min_output,
         min(int(profile["request_cap"]), per_task_budget // int(profile["request_divisor"])),
@@ -1304,6 +1333,7 @@ def _compact_continuity_for_snapshot(
         response_chunk_target_tokens=response_chunk_target,
         request_chunk_target_tokens=request_chunk_target,
         response_verbatim_max_tokens=response_verbatim_threshold,
+        externalize_context_focus_state=bool(externalize_context_focus_state),
     )
 
     def summarize(text: str, label: str, phase: str, output_tokens: int) -> dict[str, Any]:
@@ -1724,6 +1754,7 @@ INPUT ITEMS:
         recompact_existing=bool(profile["recompact_existing"]),
         compression_profile=compression_profile,
         summarize_many=summarize_many,
+        allow_over_budget=True,
     )
     return compacted
 
@@ -2455,26 +2486,57 @@ INPUT SEGMENTS:
 
         compacted_ledger = None
         last_ledger_error: Exception | None = None
-        for compression_profile in ("standard", "compact", "dense"):
+        # Compression is progressive. Standard operates on the captured ledger;
+        # compact and dense consume the last complete candidate. This reuses
+        # already-produced request/result summaries and only re-summarizes those
+        # representations that still exceed the stricter profile thresholds.
+        continuity_source_ledger = raw_continuity_ledger
+        for profile_index, compression_profile in enumerate(("standard", "compact", "dense")):
             try:
-                compacted_ledger = _compact_continuity_for_snapshot(
-                    raw_continuity_ledger, token_count, generate, config,
+                candidate_ledger = _compact_continuity_for_snapshot(
+                    continuity_source_ledger, token_count, generate, config,
                     ledger_budget=ledger_budget,
                     compression_profile=compression_profile,
                     artifact_store=artifact_store,
                     artifact_counts=artifact_counts,
                     iteration_progress=continuity_iteration,
                     batch_controller=continuity_controller,
+                    externalize_context_focus_state=(
+                        isinstance(focus_manifest, dict) and focus_manifest.get("enabled") is True
+                    ),
                 )
-                if compression_profile != "standard":
+                candidate_tokens = token_count(
+                    json.dumps(candidate_ledger, ensure_ascii=False, separators=(",", ":"))
+                )
+                if candidate_tokens <= ledger_budget:
+                    candidate_ledger.setdefault("compaction", {})["ledger_budget_fitted"] = True
+                    candidate_ledger["compaction"].pop("ledger_budget_overrun_tokens", None)
+                    compacted_ledger = candidate_ledger
+                    if compression_profile != "standard":
+                        _report_progress(
+                            progress, phase="continuity", continuity_phase="adaptive_compression",
+                            iteration_current=iteration_state["current"],
+                            iteration_total=iteration_state["total"],
+                            iteration_phase="CONTINUITY",
+                            iteration_label=f"Continuity ledger fitted using {compression_profile} compression",
+                        )
+                    break
+
+                over_by = candidate_tokens - ledger_budget
+                last_ledger_error = ContinuityError(
+                    f"Compacted continuity ledger requires {candidate_tokens} tokens, exceeding its "
+                    f"{ledger_budget}-token budget by {over_by} tokens."
+                )
+                if profile_index < 2:
+                    continuity_source_ledger = candidate_ledger
+                    next_profile = ("compact" if compression_profile == "standard" else "dense")
                     _report_progress(
                         progress, phase="continuity", continuity_phase="adaptive_compression",
                         iteration_current=iteration_state["current"],
                         iteration_total=iteration_state["total"],
                         iteration_phase="CONTINUITY",
-                        iteration_label=f"Continuity ledger fitted using {compression_profile} compression",
+                        iteration_label=f"Ledger exceeds budget; progressively compressing existing candidate with {next_profile} profile",
                     )
-                break
             except (ContinuityError, CompactionError) as exc:
                 message = str(exc)
                 retryable = (
@@ -2486,15 +2548,9 @@ INPUT SEGMENTS:
                 if not retryable:
                     raise
                 last_ledger_error = exc
-                if compression_profile == "dense":
-                    break
-                _report_progress(
-                    progress, phase="continuity", continuity_phase="adaptive_compression",
-                    iteration_current=iteration_state["current"],
-                    iteration_total=iteration_state["total"],
-                    iteration_phase="CONTINUITY",
-                    iteration_label=f"Ledger exceeds budget; retrying with {('compact' if compression_profile == 'standard' else 'dense')} compression",
-                )
+                # A failure before a complete candidate is produced cannot be
+                # progressively compressed from that attempt, but the next
+                # profile may still succeed against the same last complete input.
         if compacted_ledger is None:
             if last_ledger_error is not None:
                 raise CompactionError(

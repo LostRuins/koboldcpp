@@ -10,6 +10,7 @@ the provider protocols below to index requests and research topics across sessio
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
@@ -76,6 +77,9 @@ class ContinuityCompactionConfig:
     response_verbatim_max_tokens: int = 128
     max_tasks: int = 512
     max_events_per_task: int = 4096
+    # Avoid duplicating a verified Context Focus manifest already carried in
+    # the top-level checkpoint metadata. Lite rehydrates it after rollover.
+    externalize_context_focus_state: bool = False
 
     def validate(self) -> None:
         if self.ledger_token_budget < 256:
@@ -208,6 +212,38 @@ def validate_raw_ledger(raw: Mapping[str, Any], config: ContinuityCompactionConf
         if previous_response is not None and not isinstance(previous_response, Mapping):
             raise ContinuityError(f"Task {task_id} prior response summary must be an object")
         previous_response_obj = dict(previous_response or {})
+
+        # A model-authored plan is application-owned execution state. Preserve
+        # it opaquely (including step ids, status, dependencies, focus refs and
+        # revisions); never pass it through an LLM summarizer or reconstruct it
+        # from transcript prose. A JSON round-trip both validates serializability
+        # and detaches it from caller-owned mutable objects without dropping keys.
+        plan_obj = None
+        plan_ref = str(item.get("plan_ref") or "").strip()
+        plan_sha256 = str(item.get("plan_sha256") or "").strip().lower()
+        plan_step_count = item.get("plan_step_count")
+        plan_raw = item.get("plan")
+        if plan_raw is not None:
+            if not isinstance(plan_raw, Mapping):
+                raise ContinuityError(f"Task {task_id} plan must be an object")
+            if not isinstance(plan_raw.get("steps"), list):
+                raise ContinuityError(f"Task {task_id} plan.steps must be an array")
+            try:
+                canonical_plan = _json_text(dict(plan_raw), f"Task {task_id} plan")
+                plan_obj = json.loads(canonical_plan)
+            except (TypeError, ValueError) as exc:
+                raise ContinuityError(f"Task {task_id} plan must be JSON-serializable") from exc
+            plan_ref = plan_ref or f"conversation:{conversation_id}:task:{task_id}:plan"
+            plan_sha256 = hashlib.sha256(canonical_plan.encode("utf-8")).hexdigest()
+            plan_step_count = len(plan_obj["steps"])
+        elif plan_ref:
+            # Recompaction can receive only the plan pointer. Preserve it across
+            # profiles; Lite verifies and rehydrates the full plan from IndexedDB.
+            if len(plan_sha256) != 64 or any(ch not in "0123456789abcdef" for ch in plan_sha256):
+                raise ContinuityError(f"Task {task_id} plan_sha256 must be a lowercase SHA-256 digest")
+            if isinstance(plan_step_count, bool) or not isinstance(plan_step_count, int) or plan_step_count < 0:
+                raise ContinuityError(f"Task {task_id} plan_step_count must be a non-negative integer")
+
         task_state = str(item.get("task_state") or "unassessed")[:48]
         execution_raw = item.get("execution")
         execution = None
@@ -265,6 +301,12 @@ def validate_raw_ledger(raw: Mapping[str, Any], config: ContinuityCompactionConf
         }
         if execution is not None:
             normalized_task["execution"] = execution
+        if plan_obj is not None:
+            normalized_task["plan"] = plan_obj
+        if plan_ref:
+            normalized_task["plan_ref"] = plan_ref
+            normalized_task["plan_sha256"] = plan_sha256
+            normalized_task["plan_step_count"] = int(plan_step_count)
         normalized.append(normalized_task)
 
     active_task_id = str(raw.get("active_task_id") or "").strip()
@@ -275,6 +317,25 @@ def validate_raw_ledger(raw: Mapping[str, Any], config: ContinuityCompactionConf
     if not isinstance(topics, list):
         raise ContinuityError("continuity ledger topics must be an array")
     _json_text(topics, "continuity ledger topics")
+
+    # Context Focus recovery metadata is also application-owned. It contains
+    # durable references/hashes for offloaded tasks and the active focus id.
+    # Losing either field during compaction breaks later verification and can
+    # cause Lite to rediscover or re-offload already archived work.
+    offloaded_tasks_raw = raw.get("offloaded_tasks", [])
+    if offloaded_tasks_raw is None:
+        offloaded_tasks_raw = []
+    if not isinstance(offloaded_tasks_raw, list):
+        raise ContinuityError("continuity ledger offloaded_tasks must be an array")
+    _json_text(offloaded_tasks_raw, "continuity ledger offloaded_tasks")
+    offloaded_tasks = json.loads(_json_text(offloaded_tasks_raw, "continuity ledger offloaded_tasks"))
+    context_focus_raw = raw.get("context_focus")
+    context_focus = None
+    if context_focus_raw is not None:
+        if not isinstance(context_focus_raw, Mapping):
+            raise ContinuityError("continuity ledger context_focus must be an object")
+        context_focus = json.loads(_json_text(dict(context_focus_raw), "continuity ledger context_focus"))
+
     return {
         "schema_version": 1,
         "conversation_id": conversation_id,
@@ -282,6 +343,8 @@ def validate_raw_ledger(raw: Mapping[str, Any], config: ContinuityCompactionConf
         "active_task_id": active_task_id,
         "tasks": normalized,
         "topics": topics,
+        "offloaded_tasks": offloaded_tasks,
+        **({"context_focus": context_focus} if context_focus is not None else {}),
     }
 
 
@@ -290,15 +353,25 @@ def _response_source(events: list[dict[str, str]], prior: Mapping[str, Any]) -> 
     refs: list[str] = []
     prior_summary = str(prior.get("summary") or "").strip()
     if prior_summary or prior:
+        # Exact event identifiers are carried separately as an archive pointer
+        # plus digest; repeating a long UUID list inside the model prompt burns
+        # context without helping it interpret the evidence.
+        prior_for_prompt = dict(prior)
+        prior_event_refs = prior_for_prompt.pop("source_event_refs", [])
+        for metadata_key in (
+            "source_event_refs_ref", "source_event_refs_sha256",
+            "source_event_ref_count", "source_event_count",
+        ):
+            prior_for_prompt.pop(metadata_key, None)
         chunks.append(
             "[PREVIOUS COMPACTED RESULT RECORD — preserve its conclusions and evidence; "
             "integrate only new information from subsequent events]\n" +
-            _json_text(dict(prior), "previous task response")
+            _json_text(prior_for_prompt, "previous task response")
         )
-        refs.extend(str(x) for x in prior.get("source_event_refs", []) if isinstance(x, str))
-    for event in events:
+        refs.extend(str(x) for x in prior_event_refs if isinstance(x, str))
+    for event_index, event in enumerate(events, 1):
         refs.append(event["event_id"])
-        chunks.append(f"[EVENT {event['event_id']} KIND={event['kind']}]\n{event['content']}")
+        chunks.append(f"[EVENT {event_index} KIND={event['kind']}]\n{event['content']}")
     return "\n\n".join(chunks), refs
 
 
@@ -306,6 +379,60 @@ def _bounded_items(value: Any, *, max_items: int = 24) -> list[str]:
     if not isinstance(value, list):
         return []
     return [str(item) for item in value[:max_items] if isinstance(item, (str, int, float))]
+
+
+def _source_event_reference_metadata(
+    conversation_id: str,
+    task_id: str,
+    prior: Mapping[str, Any],
+    events: list[dict[str, str]],
+    event_refs: list[str],
+) -> dict[str, Any]:
+    """Keep event provenance without copying hundreds of UUIDs into the prompt.
+
+    Exact event IDs and payloads remain in Lite's original IndexedDB ledger and
+    immutable transcript archive. The compact checkpoint carries a stable
+    archive locator, count and digest. If another compaction appends events, the
+    digest is chained to the previous digest rather than expanding the list.
+    """
+    previous_digest = str(prior.get("source_event_refs_sha256") or "").strip().lower()
+    previous_ref_count = prior.get("source_event_ref_count")
+    previous_refs = prior.get("source_event_refs", [])
+    if isinstance(previous_refs, list):
+        previous_refs = list(dict.fromkeys(str(value) for value in previous_refs if isinstance(value, str)))
+    else:
+        previous_refs = []
+    if isinstance(previous_ref_count, bool) or not isinstance(previous_ref_count, int):
+        previous_ref_count = len(previous_refs) if previous_refs else int(prior.get("source_event_count", 0) or 0)
+    appended_refs = list(dict.fromkeys(
+        str(event.get("event_id")) for event in events
+        if isinstance(event, Mapping) and str(event.get("event_id") or "").strip()
+    ))
+
+    if previous_digest and not appended_refs:
+        digest = previous_digest
+        ref_count = previous_ref_count
+    elif previous_digest:
+        material = _json_text({
+            "previous_sha256": previous_digest,
+            "previous_count": previous_ref_count,
+            "appended_event_ids": appended_refs,
+        }, f"task {task_id} event-reference digest chain")
+        digest = hashlib.sha256(material.encode("utf-8")).hexdigest()
+        ref_count = previous_ref_count + len(appended_refs)
+    else:
+        combined = list(dict.fromkeys(previous_refs + [str(value) for value in event_refs if isinstance(value, str)]))
+        if not combined:
+            return {}
+        material = _json_text(combined, f"task {task_id} event references")
+        digest = hashlib.sha256(material.encode("utf-8")).hexdigest()
+        ref_count = len(combined)
+
+    return {
+        "source_event_refs_ref": f"conversation:{conversation_id}:task:{task_id}:events",
+        "source_event_refs_sha256": digest,
+        "source_event_ref_count": int(ref_count),
+    }
 
 
 def _compact_optional_ledger_fields(compacted: dict[str, Any], *, omit_reference_index: bool = False) -> int:
@@ -358,6 +485,7 @@ def compact_continuity_ledger(
     recompact_existing: bool = False,
     compression_profile: str = "standard",
     summarize_many: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+    allow_over_budget: bool = False,
 ) -> dict[str, Any]:
     """Produce independent request and result entries for every captured task.
 
@@ -502,10 +630,8 @@ def compact_continuity_ledger(
                 "evidence_refs": _bounded_items(prior.get("evidence_refs")),
                 "tool_results": _bounded_items(prior.get("tool_results")),
                 "warnings": _bounded_items(prior.get("warnings")),
-                "source_event_refs": list(dict.fromkeys(
-                    [x for x in prior.get("source_event_refs", []) if isinstance(x, str)]
-                )),
-                "source_event_count": int(prior.get("source_event_count", 0) or 0),
+                **_source_event_reference_metadata(ledger["conversation_id"], task_id, prior, task["events"], event_refs),
+                "source_event_count": int(prior.get("source_event_count", 0) or 0) + len(task["events"]),
                 "representation": str(prior.get("representation") or "summarized"),
             }
             reused_results += 1
@@ -522,8 +648,8 @@ def compact_continuity_ledger(
                 "evidence_refs": [],
                 "tool_results": [],
                 "warnings": [],
-                "source_event_refs": list(dict.fromkeys(event_refs)),
-                "source_event_count": len(task["events"]),
+                **_source_event_reference_metadata(ledger["conversation_id"], task_id, prior, task["events"], event_refs),
+                "source_event_count": int(prior.get("source_event_count", 0) or 0) + len(task["events"]),
                 "representation": "verbatim",
             }
             verbatim_results += 1
@@ -584,7 +710,7 @@ def compact_continuity_ledger(
                 "evidence_refs": _bounded_items(result.get("evidence_refs")),
                 "tool_results": _bounded_items(result.get("tool_results")),
                 "warnings": _bounded_items(result.get("warnings")),
-                "source_event_refs": list(dict.fromkeys(event_refs)),
+                **_source_event_reference_metadata(ledger["conversation_id"], task_id, prior, task["events"], event_refs),
                 "source_event_count": int(prior.get("source_event_count", 0) or 0) + len(task["events"]),
                 "representation": "summarized",
             }
@@ -600,8 +726,8 @@ def compact_continuity_ledger(
                 "evidence_refs": _bounded_items(prior.get("evidence_refs")),
                 "tool_results": _bounded_items(prior.get("tool_results")),
                 "warnings": _bounded_items(prior.get("warnings")),
-                "source_event_refs": _bounded_items(prior.get("source_event_refs")),
-                "source_event_count": int(prior.get("source_event_count", 0) or 0),
+                **_source_event_reference_metadata(ledger["conversation_id"], task_id, prior, task["events"], event_refs),
+                "source_event_count": int(prior.get("source_event_count", 0) or 0) + len(task["events"]),
                 "representation": str(prior.get("representation") or "summarized"),
             }
 
@@ -618,6 +744,13 @@ def compact_continuity_ledger(
             "response": response_out,
             "related_task_ids": task["related_task_ids"],
         }
+        if task.get("plan_ref"):
+            # Full plan state remains in Lite's independently verified IndexedDB.
+            # The model-visible checkpoint carries only a digest-bearing pointer;
+            # Lite rehydrates the plan before continuation or further task work.
+            task_output["plan_ref"] = task["plan_ref"]
+            task_output["plan_sha256"] = task["plan_sha256"]
+            task_output["plan_step_count"] = task["plan_step_count"]
         # Autonomous execution control is application-owned metadata, not an
         # LLM-inferred task status. Preserve it verbatim through compaction.
         if task.get("execution") is not None:
@@ -635,11 +768,18 @@ def compact_continuity_ledger(
             "Use task_id.RESULT to retrieve only the corresponding assistant conclusions and evidence.",
             "If request.representation is summarized, the original wording remains in the immutable session archive at original_ref.",
             "Do not infer task completion from the summary; task_state is application-owned.",
+            "The full model-authored plan is authoritative application state in Lite IndexedDB, not prose to summarize. plan_ref and plan_sha256 identify it; Lite verifies and rehydrates it before continuation.",
+            "Exact source event IDs and payloads remain in the immutable browser archive; source_event_refs_ref and source_event_refs_sha256 identify that provenance without repeating UUIDs here.",
+            "When context_focus_state_externalized is true, the verified Context Focus manifest is carried once in top-level checkpoint metadata, not duplicated here.",
             "Do not merge requests or results from different task_ids unless the user explicitly asks for a cross-task synthesis.",
             "Missing optional arrays mean empty; per-task request_ref/result_ref remain canonical if the top-level references index is omitted."
         ],
         "tasks": task_outputs,
         "topics": ledger["topics"],
+        **({
+            "offloaded_tasks": ledger.get("offloaded_tasks", []),
+            **({"context_focus": ledger["context_focus"]} if "context_focus" in ledger else {}),
+        } if not config.externalize_context_focus_state else {}),
         "references": [
             {"ref": task["task_id"] + ".REQUEST", "task_id": task["task_id"], "kind": "request"}
             for task in task_outputs
@@ -662,6 +802,8 @@ def compact_continuity_ledger(
             "compression_profile": str(compression_profile or "standard"),
             "recompacted_existing_summaries": bool(recompact_existing),
             "task_state_is_model_inferred": False,
+            "task_plans_externalized_to_lite_indexeddb": True,
+            "context_focus_state_externalized": bool(config.externalize_context_focus_state),
             "original_transcript_archived": True,
         },
     }
@@ -685,13 +827,57 @@ def compact_continuity_ledger(
 
     if used_tokens > config.ledger_token_budget:
         over_by = used_tokens - config.ledger_token_budget
+        if allow_over_budget:
+            # The caller may use this complete, loss-preserving candidate as
+            # the input to a stricter subsequent compression profile. Returning
+            # it is safe because the immutable source archive remains intact;
+            # it must not be installed as the final compacted state until the
+            # caller verifies that it fits its ledger budget.
+            compacted.setdefault("compaction", {})["ledger_budget_overrun_tokens"] = over_by
+            compacted["compaction"]["ledger_budget_fitted"] = False
+            return compacted
+        def _component_tokens(value: Any, label: str) -> int:
+            return token_count(_json_text(value, label))
+
+        task_diagnostics: list[dict[str, Any]] = []
+        for task in compacted.get("tasks", []):
+            if not isinstance(task, dict):
+                continue
+            task_diagnostics.append({
+                "task_id": str(task.get("task_id") or ""),
+                "total_tokens": _component_tokens(task, "continuity diagnostic task"),
+                "request_tokens": _component_tokens(task.get("request", {}), "continuity diagnostic request"),
+                "response_tokens": _component_tokens(task.get("response", {}), "continuity diagnostic response"),
+                "metadata_tokens": _component_tokens({
+                    key: value for key, value in task.items()
+                    if key not in {"request", "response"}
+                }, "continuity diagnostic task metadata"),
+            })
+        task_diagnostics.sort(key=lambda item: item["total_tokens"], reverse=True)
+        component_diagnostics = {
+            "tasks_total_tokens": _component_tokens(compacted.get("tasks", []), "continuity diagnostic tasks"),
+            "requests_total_tokens": _component_tokens(
+                [task.get("request", {}) for task in compacted.get("tasks", []) if isinstance(task, dict)],
+                "continuity diagnostic requests",
+            ),
+            "responses_total_tokens": _component_tokens(
+                [task.get("response", {}) for task in compacted.get("tasks", []) if isinstance(task, dict)],
+                "continuity diagnostic responses",
+            ),
+            "top_level_tokens": _component_tokens({
+                key: value for key, value in compacted.items() if key != "tasks"
+            }, "continuity diagnostic top level"),
+            "largest_tasks": task_diagnostics[:8],
+        }
+        breakdown = json.dumps(component_diagnostics, ensure_ascii=False, separators=(",", ":"))
         raise ContinuityError(
             f"Compacted continuity ledger requires {used_tokens} tokens, exceeding its "
             f"{config.ledger_token_budget}-token budget by {over_by} tokens, even after "
             "lossless removal of empty optional fields and the redundant top-level reference index. "
-            "No task records or non-empty request/result content were dropped; increase the "
-            "maintenance reserve or reduce the main transcript summary."
+            "No task records or non-empty request/result content were dropped. "
+            f"Token breakdown (counts only): {breakdown}"
         )
+    compacted.setdefault("compaction", {})["ledger_budget_fitted"] = True
     return compacted
 
 
