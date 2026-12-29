@@ -4816,6 +4816,7 @@ Current version indicated by LITEVER below.
 		saved_xtts_url: true,
 		generate_images_mode: true,
 		saved_mcp_urls: true,
+		cached_mcp_tools: true,
 		custom_tools: true,
 		custom_tools_AI_enabled: true
 	};
@@ -11862,6 +11863,8 @@ Current version indicated by LITEVER below.
 			new_save_storyobj.savedsettings.saved_comfy_bearer_token = "";
 			new_save_storyobj.savedsettings.saved_xtts_url = "";
 			new_save_storyobj.savedsettings.saved_mcp_urls = "";
+			// Cache entries contain API keys and are indexed by private server URLs.
+			new_save_storyobj.savedsettings.cached_mcp_tools = {};
 			new_save_storyobj.savedsettings.custom_tools = [];
 			new_save_storyobj.savedsettings.custom_tools_AI_enabled = false;
 
