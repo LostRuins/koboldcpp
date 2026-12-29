@@ -24,7 +24,7 @@ bool is_unix_socket_path(const std::string& address);
 
 struct SDSvrParams {
     std::string listen_ip     = "127.0.0.1";
-    int listen_port           = 1234;
+    int listen_port           = 8368;
     int max_pending_jobs      = 64;
     int completed_ttl_seconds = 600;
     int weight_residency_ttl  = -1;

@@ -490,7 +490,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `diffusion_flash_attn` | `bool` | context |
 | `diffusion_model_path` | `string` | context |
 | `disable_prefetch` | `bool` | context |
-| `disable_segmented_compute` | `bool` | context |
+| `disable_segmented_compute` | `bool` | context. Deprecated alias for `segmented_compute`: `true` is `off`, `false` is `auto`; `segmented_compute` wins if both are set |
 | `eager_load` | `bool` | context |
 | `embeddings` | `embeddings` | context |
 | `embeddings_connectors_path` | `string` | context |
@@ -550,6 +550,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `sample.steps` | `int` | image, video |
 | `sampler_rng_type` | `string` | context |
 | `seed` | `int` | image, video |
+| `segmented_compute` | `string` | context. `auto` (default), `on`, or `off` |
 | `split_mode` | `string` | context |
 | `strength` | `float` | image, video |
 | `t5xxl_path` | `string` | context |

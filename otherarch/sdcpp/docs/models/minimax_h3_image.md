@@ -116,8 +116,8 @@ CLI examples use the [shared path and shell conventions](README.md#example-conve
   --steps 6 `
   --sampling-method euler `
   --sigmas minimax-h3-image `
-  -W 1024 `
-  -H 1024 `
+  -W 2048 `
+  -H 2048 `
   --rng cpu `
   --offload-to-cpu `
   --diffusion-fa `
@@ -137,8 +137,8 @@ CLI examples use the [shared path and shell conventions](README.md#example-conve
   --steps 6 \
   --sampling-method euler \
   --sigmas minimax-h3-image \
-  -W 1024 \
-  -H 1024 \
+  -W 2048 \
+  -H 2048 \
   --rng cpu \
   --offload-to-cpu \
   --diffusion-fa \
@@ -179,7 +179,10 @@ encoder plus the matching matrix:
 
 Use Euler, CFG 1, and `--sigmas minimax-h3-image` for the model's six-step
 schedule. The default discrete scheduler also produces this schedule with
-`--steps 6`. Prompt expansion is not included.
+`--steps 6`. Prompt expansion is not included. Omitting the CFG scale and step
+count defaults to 1 and 6 for this checkpoint. Other CFG values, APG/guidance
+schedules, and step counts are not rejected, but they may degrade output
+because the checkpoint is distilled for CFG 1 and exactly six steps.
 
 #### Reference-image editing
 
@@ -198,8 +201,8 @@ Add `--ref-image` (or `-r`) for reference-image editing:
   --steps 6 `
   --sampling-method euler `
   --sigmas minimax-h3-image `
-  -W 1024 `
-  -H 1024 `
+  -W 2048 `
+  -H 2048 `
   --rng cpu `
   --offload-to-cpu `
   --diffusion-fa `
@@ -220,8 +223,8 @@ Add `--ref-image` (or `-r`) for reference-image editing:
   --steps 6 \
   --sampling-method euler \
   --sigmas minimax-h3-image \
-  -W 1024 \
-  -H 1024 \
+  -W 2048 \
+  -H 2048 \
   --rng cpu \
   --offload-to-cpu \
   --diffusion-fa \
@@ -240,6 +243,19 @@ Small references are enlarged and dimensions are rounded to multiples of 32.
 ## Notes and limitations
 
 - Width and height are aligned upward to a multiple of 32.
-- Start at 1024 × 1024. Larger canvases and more references increase memory use.
+- The model's working range is about 4–20 megapixels (best around 16 MP, for
+  example 4096 × 4096). Start at 2048 × 2048; smaller canvases (for example
+  1024 × 1024) are below the model's operating range and can produce grainy,
+  under-denoised output at any quantization. Larger canvases and more
+  references increase memory use.
 - Use quantized weights, `--offload-to-cpu`, and `--vae-tiling` to reduce GPU
   memory requirements.
+- On AMD Vulkan, a multi-megapixel diffusion step is a single long-running GPU
+  job that can exceed the amdgpu job watchdog (`ring comp_* timeout`, followed
+  by `ErrorDeviceLost`). `--segmented-compute on` runs each transformer block
+  as a separate submission and may help avoid the timeout without raising
+  `amdgpu/parameters/timeout_period`, but it does not guarantee avoidance: an
+  individual segment may still exceed the watchdog timeout, so raising
+  `timeout_period` remains an alternative. This was not tested on the affected
+  hardware. The VAE decoder can take about half of the total render time at
+  large sizes; keep `--vae-tiling` enabled.

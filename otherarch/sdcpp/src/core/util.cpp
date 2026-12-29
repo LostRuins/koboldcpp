@@ -148,9 +148,16 @@ private:
     HANDLE hmapping_;
 };
 
-std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, bool writable) {
-    void* mapped_data = nullptr;
-    size_t file_size  = 0;
+size_t MmapWrapper::page_size() {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+}
+
+std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, Mode mode) {
+    const bool writable = mode == Mode::CopyOnWrite;
+    void* mapped_data   = nullptr;
+    size_t file_size    = 0;
 
     HANDLE file_handle = CreateFileW(
         std::filesystem::u8path(filename).c_str(),
@@ -244,13 +251,11 @@ static MmapFlags get_mmap_flags() {
 
 class MmapWrapperImpl : public MmapWrapper {
 public:
-    MmapWrapperImpl(void* data, size_t size, int fd)
-        : MmapWrapper(data, size), fd_(fd) {}
+    MmapWrapperImpl(void* data, size_t size, int fd, bool drop_cache)
+        : MmapWrapper(data, size), fd_(fd), drop_cache_(drop_cache) {}
 
     ~MmapWrapperImpl() override {
 #ifdef __linux__
-        auto cfg_flags = get_mmap_flags();
-
         // Drop the kernel pagecache pages for this file. madvise(DONTNEED)
         // alone only unmaps from the process address space; pagecache
         // entries persist (`free` reports them as buff/cache and the OOM
@@ -258,7 +263,7 @@ public:
         // overcommit and can starve other allocations on tight-RAM
         // systems). posix_fadvise(POSIX_FADV_DONTNEED) is the documented
         // way to evict pagecache for a specific fd's pages.
-        if (cfg_flags.dontneed) {
+        if (drop_cache_) {
             madvise(data_, size_, MADV_DONTNEED);
             posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
         }
@@ -269,15 +274,21 @@ public:
 
 private:
     int fd_;
+    bool drop_cache_;
 };
 
-std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, bool writable) {
+size_t MmapWrapper::page_size() {
+    return static_cast<size_t>(sysconf(_SC_PAGESIZE));
+}
+
+std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, Mode mode) {
     int file_descriptor = open(filename.c_str(), O_RDONLY);
     if (file_descriptor == -1) {
         return nullptr;
     }
 
-    auto cfg_flags = get_mmap_flags();
+    // A segment read must not populate or evict the entire file for every batch.
+    const auto cfg_flags = mode == Mode::OnDemand ? MmapFlags{} : get_mmap_flags();
 
     int mmap_flags = MAP_PRIVATE;
 
@@ -306,7 +317,7 @@ std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, bo
         return nullptr;
     }
 
-    int mmap_prot = PROT_READ | (writable ? PROT_WRITE : 0);
+    int mmap_prot = PROT_READ | (mode == Mode::CopyOnWrite ? PROT_WRITE : 0);
 
     void* mapped_data = mmap(nullptr, file_size, mmap_prot, mmap_flags, file_descriptor, 0);
 
@@ -321,7 +332,7 @@ std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, bo
     }
 #endif
 
-    return std::make_unique<MmapWrapperImpl>(mapped_data, file_size, file_descriptor);
+    return std::make_unique<MmapWrapperImpl>(mapped_data, file_size, file_descriptor, cfg_flags.dontneed);
 }
 
 #endif

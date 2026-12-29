@@ -275,7 +275,7 @@ ArgOptions SDSvrParams::get_options() {
     };
 
     options.int_options = {
-        {"", "--listen-port", "server listen port, ignored for unix sockets (default: 1234)", &listen_port},
+        {"", "--listen-port", "server listen port, ignored for unix sockets (default: 8368)", &listen_port},
         {"", "--max-pending-jobs",
          "maximum number of pending async jobs (default: 64)",
          &max_pending_jobs},

@@ -32,7 +32,7 @@ namespace sd::dgl::models {
         model_weights->set_n_threads(n_threads);
         model_weights->set_enable_mmap(options.enable_mmap);
         model_weights->set_prefetch_disabled(options.disable_prefetch);
-        model_weights->set_segmented_compute_disabled(options.disable_segmented_compute);
+        model_weights->set_segmented_compute_mode(options.segmented_compute);
     }
 
     bool Model::load_weights_eagerly() const {

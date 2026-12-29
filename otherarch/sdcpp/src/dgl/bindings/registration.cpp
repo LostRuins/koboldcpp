@@ -661,7 +661,8 @@ namespace sd::dgl {
              number("scale", 0, 1000), start_sigma, end_sigma, std::move(start_step_fraction), std::move(stop_step_fraction)},
             {Kind::Predictor}, make_slg);
         registry["preview"] = make_operation(
-            {optional("decoder", Kind::VAE), optional("circular_x", Kind::Boolean, false), optional("circular_y", Kind::Boolean, false)},
+            {optional("decoder", Kind::VAE), optional("circular_x", Kind::Boolean, false), optional("circular_y", Kind::Boolean, false),
+             integer("downsample", 1, 8, 1)},
             {Kind::SamplingObserver}, make_preview);
         std::vector<std::string> sample_methods;
         for (int i = 0; i < SAMPLE_METHOD_COUNT; ++i)

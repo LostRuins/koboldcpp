@@ -59,6 +59,8 @@ namespace sd::weights {
         void clear();
 
         const PrefetchReservations& reservations() const { return reservations_; }
+        size_t spare_host_bytes() const;
+        bool release_spare_host();
 
     private:
         using Segment = std::pair<uintptr_t, size_t>;
@@ -80,6 +82,9 @@ namespace sd::weights {
         WeightTransfer transfers_;
         WeightTransfer file_transfers_;
         FileReadQueue reader_;
+        WeightTransfer streaming_transfers_;
+        FileReadQueue streaming_reader_;
+        PrefetchHostPool host_pool_;
         Jobs jobs_;
         struct ModelPhase {
             size_t phase = SIZE_MAX;

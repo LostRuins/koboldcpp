@@ -95,12 +95,27 @@ namespace sd::dgl {
             if (count == model_execution_.tensor_executor->num_threads())
                 return;
             model_execution_.tensor_executor = std::make_shared<sd::ParallelExecutor>(count);
+        } else if (key == "segmented_compute") {
+            const auto mode = str_to_sd_segmented_compute(value.c_str());
+            if (mode == SD_SEGMENTED_COMPUTE_COUNT)
+                throw std::runtime_error("segmented_compute expects auto, on or off");
+            if (mode == model_execution_.segmented_compute)
+                return;
+            model_execution_.segmented_compute = mode;
+        } else if (key == "disable_segmented_compute") {
+            // Deprecated alias for segmented_compute (true -> off, false -> auto).
+            bool disabled;
+            if (!parse_strict_bool(value, disabled))
+                throw std::runtime_error("disable_segmented_compute expects a boolean");
+            const auto mode = disabled ? SD_SEGMENTED_COMPUTE_OFF : SD_SEGMENTED_COMPUTE_AUTO;
+            if (mode == model_execution_.segmented_compute)
+                return;
+            model_execution_.segmented_compute = mode;
         } else {
             static constexpr std::pair<const char*, bool models::ModelExecutionOptions::*> flags[] = {
                 {"enable_mmap", &models::ModelExecutionOptions::enable_mmap},
                 {"eager_load", &models::ModelExecutionOptions::eager_load},
                 {"disable_prefetch", &models::ModelExecutionOptions::disable_prefetch},
-                {"disable_segmented_compute", &models::ModelExecutionOptions::disable_segmented_compute},
             };
             auto flag = std::find_if(std::begin(flags), std::end(flags), [&](const auto& item) { return key == item.first; });
             if (flag == std::end(flags))

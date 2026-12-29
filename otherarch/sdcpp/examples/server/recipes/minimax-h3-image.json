@@ -35,8 +35,8 @@
     "sampling_method": "euler",
     "cfg_scale": 1,
     "steps": 6,
-    "width": 1024,
-    "height": 1024,
+    "width": 2048,
+    "height": 2048,
     "custom_sigmas": [
       1.0,
       0.9675236940383911,

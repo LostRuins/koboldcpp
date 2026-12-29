@@ -224,7 +224,11 @@ components to another GPU even when a split layout would fit; use
 For example, a diffusion model whose full weights exceed the main GPU's budget
 keeps the weights that fit on the GPU and stores the rest in RAM. Automatic graph
 segmentation then loads the required weights for each segment.
-`--disable-segmented-compute` still disables segmentation. Actual segment weights,
+`--segmented-compute off` disables segmentation, while
+`--segmented-compute on` selects the segmented plan even when the whole
+graph fits in device memory. `on` has no effect — execution remains
+monolithic — when the graph has no valid multi-segment cut plan, on CPU, or
+in a multi-backend session. Actual segment weights,
 compute buffers and caches must fit in device memory and within any configured
 VRAM limit. Auto-fit does not change a component to CPU computation solely because
 its full weights exceed VRAM.

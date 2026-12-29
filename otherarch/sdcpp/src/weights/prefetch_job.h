@@ -2,6 +2,7 @@
 #define __SD_WEIGHTS_PREFETCH_JOB_H__
 
 #include <functional>
+#include <list>
 
 #include "weights/file_read_queue.h"
 #include "weights/prefetch_reservations.h"
@@ -37,6 +38,7 @@ namespace sd::weights {
         PrefetchPublication file_publication = PrefetchPublication::ReadAheadOnly;
         size_t file_scratch = 0;
         bool reclaim_host = false;
+        bool stream_file = false;
         ggml_backend_buffer_type_t reusable_type = nullptr;
         size_t reusable_bytes = 0;
     };
@@ -65,6 +67,7 @@ namespace sd::weights {
         const std::vector<ggml_tensor*>& tensors;
         const std::vector<ggml_tensor*>& protected_params;
         const std::vector<std::vector<ggml_tensor*>>& eviction_order;
+        bool file_upload = false;
     };
 
     class PrefetchPolicy {
@@ -73,6 +76,7 @@ namespace sd::weights {
         virtual PrefetchPlan plan_prefetch(const std::vector<ggml_tensor*>& tensors, bool files_only) const = 0;
         virtual bool admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states = nullptr) = 0;
         virtual bool admit_device(const DeviceAdmission& device) = 0;
+        virtual bool retain_file_storage(size_t bytes) const = 0;
         virtual void pin_host(const TensorState& state, ggml_backend_buffer_t buffer, HostPin& pin) = 0;
         virtual bool still_current(const TensorState& state, const PrefetchExpectation& expected) const = 0;
     };
@@ -84,12 +88,23 @@ namespace sd::weights {
         size_t queued = 0;
     };
 
+    struct PrefetchHostBuffer {
+        PrefetchReservations::Reservation memory;
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
+        HostPin pin;
+
+        size_t bytes() const { return buffer ? ggml_backend_buffer_get_size(buffer.get()) : 0; }
+    };
+
+    using PrefetchHostPool = std::list<PrefetchHostBuffer>;
+
     struct PrefetchResources {
         PrefetchReservations& reservations;
         WeightTransfer& transfers;
         WeightTransfer& file_transfers;
         FileReadQueue& reader;
         ModelReadPlan* model = nullptr;
+        PrefetchHostPool* pool = nullptr;
     };
 
     // After enqueue, the reader releases reading_memory and submits File groups under upload_mutex_, reading only File entries.
@@ -100,7 +115,7 @@ namespace sd::weights {
         PrefetchJob();
         ~PrefetchJob();
         void read_ahead(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan);
-        std::vector<ggml_tensor*> file_uploads(const PrefetchPolicy& policy) const;
+        std::vector<ggml_tensor*> file_uploads(const PrefetchPolicy& policy, PrefetchBuffer* reuse) const;
         void prepare_uploads(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer, bool upload_file);
         void defer_release(PrefetchReservations& reservations, ggml_backend_t backend, PrefetchBuffer& buffer);
         bool has_uploads() const { return !uploads_.empty(); }
@@ -112,6 +127,7 @@ namespace sd::weights {
         bool drop_host_staging();
 
         bool empty() const { return entries_.empty() && !deferred_release_; }
+        bool streams_file() const;
         bool has_file() const { return host_ != nullptr; }
         bool has_completed_host_read() const;
         bool has_queued_host_read() const;
@@ -138,6 +154,7 @@ namespace sd::weights {
 
         bool prepare_resident(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer);
         void prepare_file(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan);
+        size_t submit_file_upload(WeightTransfer& uploader);
         std::vector<WeightTransfer::Copy> upload_copies(const UploadGroup& group);
         bool wait_host();
         bool adopt_storage(WeightStore& store, const PrefetchPolicy& policy, ggml_backend_buffer_t buffer, const LoadedTensors& tensors);

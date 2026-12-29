@@ -55,7 +55,7 @@ namespace sd {
         lora_apply_mode           = LORA_APPLY_AUTO;
         max_vram                  = nullptr;
         disable_prefetch          = false;
-        disable_segmented_compute = false;
+        segmented_compute         = SD_SEGMENTED_COMPUTE_AUTO;
         batched_cfg               = true;
         eager_load                = false;
         enable_mmap               = false;
