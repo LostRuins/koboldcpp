@@ -1,11 +1,14 @@
 #ifndef __SD_MODEL_DIFFUSION_LTXV_HPP__
 #define __SD_MODEL_DIFFUSION_LTXV_HPP__
 
+#include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <fstream>
 #include <functional>
 #include <optional>
 #include <tuple>
+#include <unordered_map>
 
 #include "core/pe_cache.h"
 #include "model/common/ltx.hpp"
@@ -125,6 +128,47 @@ namespace LTXV {
         }
     };
 
+    struct FrameTimesteps {
+        sd::Tensor<float> values;
+        sd::Tensor<int32_t> indices;
+    };
+
+    inline FrameTimesteps compact_frame_timesteps(const sd::Tensor<float>& times, int64_t spatial, int64_t frames) {
+        if (times.numel() <= 1 || times.numel() != spatial * frames || frames > INT32_MAX) {
+            return {};
+        }
+
+        std::unordered_map<float, int32_t> rows;
+        std::vector<float> values;
+        std::vector<int32_t> indices;
+        for (int64_t frame = 0; frame < frames; ++frame) {
+            const float* start = times.data() + frame * spatial;
+            if (!std::isfinite(*start) || !std::all_of(start + 1, start + spatial, [&](float t) { return t == *start; })) {
+                return {};
+            }
+            const auto [row, inserted] = rows.emplace(*start, static_cast<int32_t>(values.size()));
+            if (inserted) {
+                values.push_back(*start);
+            }
+            indices.push_back(row->second);
+        }
+        FrameTimesteps result;
+        if (values.size() > 1) {
+            result.indices = sd::Tensor<int32_t>::from_vector(std::move(indices));
+        }
+        result.values = sd::Tensor<float>::from_vector(std::move(values));
+        return result;
+    }
+
+    // patchify_video flattens space before time. Expose that axis for [dim, 1, frames] broadcasting.
+    __STATIC_INLINE__ ggml_tensor* frame_view(ggml_context* ctx, ggml_tensor* x, ggml_tensor* mod) {
+        if (mod->ne[2] == 1 || !ggml_is_matrix(x)) {
+            return x;
+        }
+        GGML_ASSERT(mod->ne[1] == 1 && x->ne[1] % mod->ne[2] == 0);
+        return ggml_reshape_3d(ctx, ggml_is_contiguous(x) ? x : ggml_cont(ctx, x), x->ne[0], x->ne[1] / mod->ne[2], mod->ne[2]);
+    }
+
     __STATIC_INLINE__ ggml_tensor* align_token_modulation(ggml_context* ctx,
                                                           ggml_tensor* x,
                                                           ggml_tensor* mod) {
@@ -138,16 +182,20 @@ namespace LTXV {
                                             ggml_tensor* x,
                                             ggml_tensor* shift,
                                             ggml_tensor* scale) {
-        shift = align_token_modulation(ctx->ggml_ctx, x, shift);
-        scale = align_token_modulation(ctx->ggml_ctx, x, scale);
-        return ggml_ext_modulate(ctx, x, shift, scale);
+        shift      = align_token_modulation(ctx->ggml_ctx, x, shift);
+        scale      = align_token_modulation(ctx->ggml_ctx, x, scale);
+        auto input = frame_view(ctx->ggml_ctx, x, scale);
+        auto out   = ggml_ext_modulate(ctx, input, shift, scale);
+        return input == x ? out : ggml_reshape(ctx->ggml_ctx, out, x);
     }
 
     __STATIC_INLINE__ ggml_tensor* apply_gate(ggml_context* ctx,
                                               ggml_tensor* x,
                                               ggml_tensor* gate) {
-        gate = align_token_modulation(ctx, x, gate);
-        return ggml_mul(ctx, x, gate);
+        gate       = align_token_modulation(ctx, x, gate);
+        auto input = frame_view(ctx, x, gate);
+        auto out   = ggml_mul(ctx, input, gate);
+        return input == x ? out : ggml_reshape(ctx, out, x);
     }
 
     __STATIC_INLINE__ std::vector<float> build_video_rope_matrix(int64_t width,
@@ -830,15 +878,6 @@ namespace LTXV {
             return ax;
         }
 
-        ggml_tensor* repeat_scalar_timestep_like(GGMLRunnerContext* ctx, ggml_tensor* timestep, ggml_tensor* like) {
-            GGML_ASSERT(timestep != nullptr && like != nullptr);
-            if (timestep->ne[0] == like->ne[0]) {
-                return timestep;
-            }
-            GGML_ASSERT(timestep->ne[0] == 1);
-            return ggml_repeat(ctx->ggml_ctx, timestep, ggml_new_tensor_1d(ctx->ggml_ctx, timestep->type, like->ne[0]));
-        }
-
         ggml_tensor* unpatchify_audio(GGMLRunnerContext* ctx, ggml_tensor* ax, int64_t audio_length) {
             if (ax == nullptr) {
                 return nullptr;
@@ -902,7 +941,8 @@ namespace LTXV {
                                                       ggml_tensor* a_pe,
                                                       ggml_tensor* v_cross_pe,
                                                       ggml_tensor* a_cross_pe,
-                                                      ggml_tensor* audio_context = nullptr) {
+                                                      ggml_tensor* audio_context = nullptr,
+                                                      ggml_tensor* frame_indices = nullptr) {
             auto patchify_proj       = std::dynamic_pointer_cast<Linear>(blocks["patchify_proj"]);
             auto audio_patchify_proj = std::dynamic_pointer_cast<Linear>(blocks["audio_patchify_proj"]);
             auto adaln_single        = std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["adaln_single"]);
@@ -956,28 +996,25 @@ namespace LTXV {
                 a_prompt_timestep_mod          = audio_prompt_adaln_single->forward(ctx, prompt_timestep_scaled).first;
             }
 
-            // With audio conditioning, scale/shift follows each stream's tokens. Both gates use the shared sampling timestep.
-            auto av_ca_video_timestep  = global_timestep != nullptr ? v_timestep_scaled : repeat_scalar_timestep_like(ctx, effective_audio_timestep, timestep);
-            auto av_ca_audio_timestep  = global_timestep != nullptr ? a_timestep_scaled : effective_audio_timestep;
-            auto av_ca_factor          = config.av_ca_timestep_scale_multiplier / config.timestep_scale_multiplier;
-            auto av_ca_global_timestep = global_timestep != nullptr ? ggml_ext_scale(ctx, prompt_timestep_scaled, av_ca_factor) : nullptr;
-            // Scale/shift AdaLNs follow each stream's own (per-token) scaled timesteps, like every other AdaLN.
-            // Gates take the other stream's sigma * timestep_scale_multiplier * av_ca_factor (reference: transformer_args.py).
-            ggml_tensor* av_ca_a2v_gate_input = av_ca_global_timestep;
-            ggml_tensor* av_ca_v2a_gate_input = av_ca_global_timestep;
-            if (av_ca_global_timestep == nullptr) {
-                const float gate_scale = config.timestep_scale_multiplier * av_ca_factor;
-                av_ca_a2v_gate_input   = ggml_ext_scale(ctx, av_ca_video_timestep, gate_scale);
-                av_ca_v2a_gate_input   = ggml_ext_scale(ctx, av_ca_audio_timestep, gate_scale);
-            }
+            // Both gates use the shared sampling time, even when the video has masked frames.
+            auto av_ca_factor = config.av_ca_timestep_scale_multiplier / config.timestep_scale_multiplier;
+            auto gate_input   = global_timestep != nullptr
+                                    ? ggml_ext_scale(ctx, prompt_timestep_scaled, av_ca_factor)
+                                    : ggml_ext_scale(ctx, effective_audio_timestep, config.timestep_scale_multiplier * av_ca_factor);
             auto av_ca_video_scale_shift_timestep =
                 std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_video_scale_shift_adaln_single"])->forward(ctx, v_timestep_scaled).first;
             auto av_ca_a2v_gate_noise_timestep =
-                std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_a2v_gate_adaln_single"])->forward(ctx, av_ca_a2v_gate_input).first;
+                std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_a2v_gate_adaln_single"])->forward(ctx, gate_input).first;
             auto av_ca_audio_scale_shift_timestep =
                 std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_audio_scale_shift_adaln_single"])->forward(ctx, a_timestep_scaled).first;
             auto av_ca_v2a_gate_noise_timestep =
-                std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_v2a_gate_adaln_single"])->forward(ctx, av_ca_v2a_gate_input).first;
+                std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_v2a_gate_adaln_single"])->forward(ctx, gate_input).first;
+
+            if (frame_indices) {
+                v_timestep_mod                   = ggml_get_rows(ctx->ggml_ctx, v_timestep_mod, frame_indices);
+                v_embedded_time                  = ggml_get_rows(ctx->ggml_ctx, v_embedded_time, frame_indices);
+                av_ca_video_scale_shift_timestep = ggml_get_rows(ctx->ggml_ctx, av_ca_video_scale_shift_timestep, frame_indices);
+            }
 
             const std::string prelude = "ltxav.prelude";
             auto mark_prelude         = [&](ggml_tensor* tensor, const char* name) {
@@ -996,18 +1033,18 @@ namespace LTXV {
 
             // Per-token timestep projections can be too large to keep live across
             // the whole graph under the offload budget.
-            auto retain_timestep = [&](ggml_tensor* value, const char* name) {
-                if (value != nullptr && value->ne[1] == 1) {
+            auto retain_timestep = [&](ggml_tensor* value, const char* name, bool per_frame = false) {
+                if (value != nullptr && (value->ne[1] == 1 || per_frame)) {
                     mark_prelude(value, name);
                 }
             };
-            retain_timestep(v_timestep_mod, "v_timestep_mod");
+            retain_timestep(v_timestep_mod, "v_timestep_mod", frame_indices != nullptr);
             retain_timestep(a_timestep_mod, "a_timestep_mod");
-            retain_timestep(v_embedded_time, "v_embedded_time");
+            retain_timestep(v_embedded_time, "v_embedded_time", frame_indices != nullptr);
             retain_timestep(a_embedded_time, "a_embedded_time");
             retain_timestep(v_prompt_timestep_mod, "v_prompt_timestep_mod");
             retain_timestep(a_prompt_timestep_mod, "a_prompt_timestep_mod");
-            retain_timestep(av_ca_video_scale_shift_timestep, "v_cross_scale_shift");
+            retain_timestep(av_ca_video_scale_shift_timestep, "v_cross_scale_shift", frame_indices != nullptr);
             retain_timestep(av_ca_a2v_gate_noise_timestep, "v_cross_gate");
             retain_timestep(av_ca_audio_scale_shift_timestep, "a_cross_scale_shift");
             retain_timestep(av_ca_v2a_gate_noise_timestep, "a_cross_gate");
@@ -1203,7 +1240,8 @@ namespace LTXV {
                                  float frame_rate                                = 24.f,
                                  const sd::Tensor<float>& video_positions_tensor = {},
                                  const sd::Tensor<float>& audio_context_tensor   = {},
-                                 const sd::Tensor<float>& global_timestep_tensor = {}) {
+                                 const sd::Tensor<float>& global_timestep_tensor = {},
+                                 const sd::Tensor<int32_t>& frame_indices_tensor = {}) {
             auto split_inputs = split_av_latents(x_tensor, audio_length);
             vx_input_cache    = split_inputs.first;
             if (!audio_x_tensor.empty()) {
@@ -1227,6 +1265,7 @@ namespace LTXV {
             ggml_tensor* timesteps       = make_input(timesteps_tensor);
             ggml_tensor* a_timestep      = make_optional_input(audio_timesteps_tensor);
             ggml_tensor* global_timestep = make_optional_input(global_timestep_tensor);
+            ggml_tensor* frame_indices   = make_optional_input(frame_indices_tensor);
             ggml_tensor* context         = make_optional_input(context_tensor);
             ggml_tensor* audio_context   = make_optional_input(audio_context_tensor);
 
@@ -1359,7 +1398,8 @@ namespace LTXV {
                                             audio_pe,
                                             video_cross_pe,
                                             audio_cross_pe,
-                                            audio_context);
+                                            audio_context,
+                                            frame_indices);
             auto out        = merge_av_latents(&runner_ctx, out_pair.first, out_pair.second);
             ggml_build_forward_expand(gf, out);
             return gf;
@@ -1382,8 +1422,12 @@ namespace LTXV {
                                                     : sd::Tensor<float>{};
             const auto& audio_token_timesteps = masked_audio_timesteps.empty() ? audio_timesteps : masked_audio_timesteps;
             const auto& global_timestep       = masked_audio_timesteps.empty() ? empty : audio_timesteps;
+            const auto compact                = audio_timesteps.numel() == 1 && timesteps.numel() > 1
+                                                    ? compact_frame_timesteps(timesteps, x.shape()[0] * x.shape()[1], x.shape()[2])
+                                                    : FrameTimesteps{};
+            const auto& video_timesteps       = compact.values.empty() ? timesteps : compact.values;
             auto get_graph                    = [&]() -> ggml_cgraph* {
-                return build_graph(x, timesteps, context, audio_x, audio_token_timesteps, audio_length, frame_rate, video_positions, audio_context, global_timestep);
+                return build_graph(x, video_timesteps, context, audio_x, audio_token_timesteps, audio_length, frame_rate, video_positions, audio_context, global_timestep, compact.indices);
             };
             auto out = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
             if (out.empty() && device_pe_key_ && last_compute_status() == GGML_STATUS_ALLOC_FAILED) {

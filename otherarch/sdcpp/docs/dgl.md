@@ -1656,7 +1656,7 @@ fn main() {
   latent. [Wan I2V](../dgl-templates/wan/wan2-1-i2v-14b.dgl),
   [VACE](../dgl-templates/wan/wan2-1-vace-1-3b-video2video.dgl) and [S2V](../dgl-templates/wan/wan2-2-s2v-14b.dgl)
   show the vision, control and driving-audio ports respectively.
-- [LTX](../dgl-templates/ltx2/ltx-2-3-dev-txt2video.dgl) and [MiniMax-H3](../dgl-templates/minimax_h3/minimax-h3-text-to-av.dgl)
+- [LTX](../dgl-templates/ltx2/ltx-2-3-dev-1-stage.dgl) and [MiniMax-H3](../dgl-templates/minimax_h3/minimax-h3-text-to-av.dgl)
   build video and audio latents separately. Their `pack_av` and `unpack_audio`
   functions pack unbatched latents for joint prediction and recover the audio.
   Zero-padding the audio tail fills whole video channels. For a packed AV mask, broadcast
@@ -1725,7 +1725,7 @@ use `latent_frames = tensor::shape(base)[2]` to follow the generated video.
 - Image hires resizes the first-pass latent and chooses a second-pass sigma
   tail with tensor indexing. Keep the last `floor(steps * strength)` steps
   and the terminal sigma.
-  [Video Hires](../dgl-templates/ltx2/ltx-2-3-spatial-upscale.dgl) loads a separate
+  [Video Hires](../dgl-templates/ltx2/ltx-2-3-distilled-2-stage.dgl) loads a separate
   `load_latent_upscaler` resource, runs `upscale_latent`, then repacks
   the audio and samples a second time. LTX upscalers take and return VAE
   latents, with the scale inferred from the weights. MiniMax H3 upscalers

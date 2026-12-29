@@ -77,22 +77,53 @@ Select optional components when required by your checkpoint or task.
 
 ### DGL
 
-#### LTX-2.3
+| Workflow | LTX-2.3 | LTX-2.5 |
+| --- | --- | --- |
+| Dev single-stage video | [2.3 Dev](../../dgl-templates/ltx2/ltx-2-3-dev-1-stage.dgl) | [2.5 Dev](../../dgl-templates/ltx2/ltx-2-5-dev-1-stage.dgl) |
+| Distilled two-stage video | [2.3 Distilled](../../dgl-templates/ltx2/ltx-2-3-distilled-2-stage.dgl) | [2.5 Distilled](../../dgl-templates/ltx2/ltx-2-5-distilled-2-stage.dgl) |
 
-| Example | Description |
-| --- | --- |
-| [Text to video](../../dgl-templates/ltx2/ltx-2-3-dev-txt2video.dgl) | LTX-2.3 dev with audio. |
-| [Image to video](../../dgl-templates/ltx2/ltx-2-3-dev-img2video.dgl) | Condition the initial frame. |
-| [First/last-frame conditioning](../../dgl-templates/ltx2/ltx-2-3-dev-first-last-frame.dgl) | Set both endpoint images. |
-| [Spatial latent upscaling](../../dgl-templates/ltx2/ltx-2-3-spatial-upscale.dgl) | Refine a low-resolution draft with a learned upscaler. |
+Dev generates video and audio at the final resolution with a negative prompt
+and adjustable CFG. Choose width and height in multiples of 32. Distilled
+uses an 8-step draft, a 2× spatial upscaler and a 3-step refinement of both
+the video and the draft audio. Set the final width and height in multiples
+of 64. The default 1280 × 704 output starts with a 640 × 352 draft.
 
-#### LTX-2.5
+#### First and last frames
 
-| Example | Description |
-| --- | --- |
-| [Text to video](../../dgl-templates/ltx2/ltx-2-5-dev-txt2video.dgl) | LTX-2.5 dev with audio. |
-| [Image to video](../../dgl-templates/ltx2/ltx-2-5-dev-img2video.dgl) | Condition the initial frame. |
-| [Spatial latent upscaling](../../dgl-templates/ltx2/ltx-2-5-spatial-upscale.dgl) | Refine a low-resolution draft with a learned upscaler. |
+All four templates support text to video, image to video and first/last-frame
+conditioning (FLF2V). For text to video, leave `first_frame_paths` and `last_frame_paths` empty.
+Supply one image in either list to guide the start or end of the clip, or
+set both for a transition between two images. For example, set
+`first_frame_paths = ["input/start.png"]` and `last_frame_paths = ["input/end.png"]`.
+Each pass encodes the original images at its own resolution. Adjust
+`first_frame_strength` and `last_frame_strength` independently from `0` (ignore)
+to `1` (full strength). Both strengths default to `0.75` for Dev and `1` for Distilled.
+
+Use `first_frame_mode` to choose how the first image guides generation.
+The last image always acts as a guide. A guide steers generation at its
+frame position without replacing the generated frame.
+
+| First frame mode | First image only | Both images |
+| --- | --- | --- |
+| `0` Auto (default) | Replace the first latent frame | Guide both endpoints |
+| `1` Replace | Replace the first latent frame | Replace the first latent frame and guide the last |
+| `2` Guide | Guide the first frame | Guide both endpoints |
+
+Auto treats an image with zero strength as absent. If the first image is
+absent, the mode has no effect.
+
+#### Distilled sampling
+
+Both passes use the same distilled checkpoint and the matching version's
+spatial upscaler. No distillation LoRA or negative prompt is required.
+The templates follow the [Lightricks sampler selection](https://github.com/Lightricks/LTX-2/blob/main/packages/ltx-pipelines/src/ltx_pipelines/distilled.py)
+and [sigma schedules](https://github.com/Lightricks/LTX-2/blob/main/packages/ltx-pipelines/src/ltx_pipelines/utils/constants.py).
+
+- LTX-2.3 uses `ltx-2.3-22b-distilled-1.1-UD-Q4_K_M.gguf` and Euler.
+  Its refinement starts at sigma `0.909375`. The [LTX-2.3 ComfyUI two-stage workflow](https://github.com/Lightricks/ComfyUI-LTXVideo/blob/master/example_workflows/2.3/LTX-2.3_T2V_I2V_Two_Stage_Distilled.json)
+  starts refinement at `0.85`.
+- LTX-2.5 uses [`ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors`](https://huggingface.co/Lightricks/LTX-2.5/tree/main/diffusion_models)
+  and Euler ancestral with separate noise seeds for each pass.
 
 #### Run a script
 
@@ -102,13 +133,13 @@ the repository root. Paths inside the script resolve from the working directory.
 **Windows (PowerShell)**
 
 ```powershell
-.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\ltx2\ltx-2-3-dev-txt2video.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\ltx2\ltx-2-3-dev-1-stage.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./build/bin/sd-cli -M dgl --script dgl-templates/ltx2/ltx-2-3-dev-txt2video.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/ltx2/ltx-2-3-dev-1-stage.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -130,7 +161,7 @@ with `dit_to_vae_latents`, run `upscale_latent`, then convert back
 with `vae_to_dit_latents` before the refine pass. The checkpoint
 determines the scale and which axis to upscale. Repack the audio in the
 script when the refine pass uses both video and audio latents.
-See the [Video Hires example](../../dgl-templates/ltx2/ltx-2-3-spatial-upscale.dgl).
+See the [Video Hires example](../../dgl-templates/ltx2/ltx-2-3-distilled-2-stage.dgl).
 The CLI/C API render the same stages for `--hires`. LTX-2.3 temporal
 upscaling also adjusts the output frame count and audio latent duration;
 spatial or temporal refinement re-encodes supplied keyframes at the output size.
@@ -531,7 +562,7 @@ contains additional static conditioning weights, including LTX-2.5 connectors.
 The CLI/C API and DGL share this text conditioner. Connector computation
 runs during prompt encoding. The text encoder caches the final video and audio conditions;
 `load_dit` only loads the diffusion network. See the
-[LTX DGL example](../../dgl-templates/ltx2/ltx-2-3-dev-txt2video.dgl).
+[LTX DGL example](../../dgl-templates/ltx2/ltx-2-3-dev-1-stage.dgl).
 
 Not implemented:
 

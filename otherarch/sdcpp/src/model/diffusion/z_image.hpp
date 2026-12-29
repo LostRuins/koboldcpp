@@ -905,7 +905,7 @@ namespace ZImage {
             auto txt_img = ggml_concat(ctx->ggml_ctx, txt, img, 1);  // [N, n_txt_token + n_txt_pad_token + n_img_token + n_img_pad_token, hidden_size]
             sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.prelude", "txt_img");
 
-            std::vector<ggml_tensor*> main_hints;
+            std::vector<ggml_tensor*> main_hints(config.num_layers, nullptr);
             for (size_t i = 0; i < controls.size(); ++i) {
                 const auto& control = controls[i];
                 const auto& feature = features[i];
@@ -916,17 +916,20 @@ namespace ZImage {
                     control.runner->configure_branch(control_ctx);
                 auto hints = control.model->forward_main(&control_ctx, feature.context, img_c, txt, pe, t_emb,
                                                          control.strength, feature.group);
-                main_hints.resize(std::max(main_hints.size(), hints.size()), nullptr);
-                for (size_t j = 0; j < hints.size(); ++j)
-                    main_hints[j] = main_hints[j] ? ggml_add(ctx->ggml_ctx, main_hints[j], hints[j]) : hints[j];
+                // Checkpoints do not store the block placement; it is evenly spaced over the DiT layers.
+                const size_t layer_stride = main_hints.size() / hints.size();
+                for (size_t j = 0; j < hints.size(); ++j) {
+                    auto& hint = main_hints[j * layer_stride];
+                    hint       = hint ? ggml_add(ctx->ggml_ctx, hint, hints[j]) : hints[j];
+                }
             }
 
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<JointTransformerBlock>(blocks["layers." + std::to_string(i)]);
 
                 txt_img = block->forward(ctx, txt_img, pe, nullptr, t_emb);
-                if (i % 2 == 0 && (i / 2) < static_cast<int>(main_hints.size())) {
-                    txt_img = ggml_add(ctx->ggml_ctx, txt_img, main_hints[i / 2]);
+                if (main_hints[i]) {
+                    txt_img = ggml_add(ctx->ggml_ctx, txt_img, main_hints[i]);
                 }
                 sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.layers." + std::to_string(i), "txt_img");
             }
