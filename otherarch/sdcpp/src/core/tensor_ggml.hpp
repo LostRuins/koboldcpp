@@ -56,13 +56,17 @@ namespace sd {
             GGML_ABORT("ggml tensor type does not match sd::Tensor type");
         }
         Tensor<T> result(shape_from_ggml(tensor));
+        auto buffer = tensor->view_src != nullptr ? tensor->view_src->buffer : tensor->buffer;
+        // Dry runs leave graph outputs unallocated; they read as zeros.
+        if (buffer == nullptr && tensor->data == nullptr) {
+            return result;
+        }
         std::vector<uint8_t> strided_data;
         void* destination = result.data();
         if (!ggml_is_contiguous(tensor)) {
             strided_data.resize(ggml_nbytes(tensor));
             destination = strided_data.data();
         }
-        auto buffer = tensor->view_src != nullptr ? tensor->view_src->buffer : tensor->buffer;
         if (buffer != nullptr) {
             ggml_backend_tensor_get(tensor, destination, 0, ggml_nbytes(tensor));
         } else {

@@ -243,6 +243,11 @@ protected:
     bool prepare_compute_graph(get_graph_cb_t get_graph,
                                ggml_cgraph** gf_out);
 
+    std::optional<sd::Tensor<float>> dry_run_compute(sd::DryRun& dry_run,
+                                                     get_graph_cb_t get_graph,
+                                                     bool no_return,
+                                                     const std::function<bool()>& read_outputs);
+
     bool can_segment_graph() const {
         return execution_session_.can_segment_graph();
     }

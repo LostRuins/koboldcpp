@@ -44,6 +44,7 @@ namespace sd::ggml_graph_cut {
         std::vector<std::string> leaf_names;
         std::vector<std::pair<int, std::string>> cut_markers;
         std::vector<Segment> segments;
+        std::unordered_map<int, std::string> shared_inputs;
         // A scheduling hint only. Bindings may differ on the next execution.
         mutable size_t full_graph_bytes_hint = 0;
     };

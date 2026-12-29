@@ -335,6 +335,7 @@ namespace Lens {
 
             sd::ggml_graph_cut::mark_graph_cut(img, "lens.prelude", "img");
             sd::ggml_graph_cut::mark_graph_cut(txt, "lens.prelude", "txt");
+            sd::ggml_graph_cut::mark_graph_cut(t_emb, "lens.prelude", "t_emb");
 
             for (int i = 0; i < config.num_layers; ++i) {
                 auto block = std::dynamic_pointer_cast<LensTransformerBlock>(blocks["transformer_blocks." + std::to_string(i)]);

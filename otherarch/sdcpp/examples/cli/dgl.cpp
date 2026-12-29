@@ -267,6 +267,7 @@ public:
 
 int DGLModeParams::run(const SDContextParams& options,
                        bool embed_metadata,
+                       bool dry_run,
                        sd_generation_progress_cb_t callback,
                        void* userdata,
                        const sd_progress_options_t& progress,
@@ -330,7 +331,7 @@ int DGLModeParams::run(const SDContextParams& options,
             std::cout << "DGL syntax and types are valid. Models were not loaded.\n";
             return 0;
         }
-        if (download.autodl.value_or(false)) {
+        if (!dry_run && download.autodl.value_or(false)) {
             DownloadDisplay display;
             sd::download::Events events;
             events.log = [&display](const std::string& message) {
@@ -346,6 +347,8 @@ int DGLModeParams::run(const SDContextParams& options,
         check_dgl(raw_context != nullptr);
         std::unique_ptr<sd_dgl_ctx_t, decltype(&sd_dgl_ctx_free)> context(raw_context, sd_dgl_ctx_free);
         check_dgl(options.configure_dgl(context.get()));
+        if (dry_run)
+            check_dgl(sd_dgl_ctx_set(context.get(), "dry_run", "on"));
         if (callback) {
             check_dgl(sd_dgl_ctx_set_progress_callback(context.get(), callback, userdata, &progress) == SD_STATUS_OK);
         }
@@ -355,6 +358,8 @@ int DGLModeParams::run(const SDContextParams& options,
         log_callback.flush();
         check_dgl(status == SD_STATUS_OK);
         std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_free)> result(raw_result, sd_dgl_result_free);
+        if (dry_run)
+            return 0;
         for (const auto& [name, output_path] : tensor_paths) {
             auto tensor = sd_dgl_result_tensor(result.get(), name.c_str());
             if (!tensor)

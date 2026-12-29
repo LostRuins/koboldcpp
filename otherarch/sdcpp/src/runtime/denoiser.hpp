@@ -67,7 +67,7 @@ struct ExponentialScheduler : SigmaScheduler {
         // Calculate step size
         float log_sigma_min = std::log(sigma_min);
         float log_sigma_max = std::log(sigma_max);
-        float step          = (log_sigma_max - log_sigma_min) / (n - 1);
+        float step          = (log_sigma_max - log_sigma_min) / std::max((float)n - 1.f, 1.f);
 
         // Fill sigmas with exponential values
         for (uint32_t i = 0; i < n; ++i) {
@@ -226,7 +226,7 @@ struct AYSScheduler : SigmaScheduler {
  */
 struct GITSScheduler : SigmaScheduler {
     std::vector<float> get_sigmas(uint32_t n, float sigma_min, float sigma_max, t_to_sigma_t t_to_sigma) override {
-        if (sigma_max <= 0.0f) {
+        if (n == 0 || sigma_max <= 0.0f) {
             return std::vector<float>{};
         }
 
@@ -242,7 +242,10 @@ struct GITSScheduler : SigmaScheduler {
         index                                                 = std::max(0, std::min(index, static_cast<int>(GITS_NOISE.size() - 1)));
         const std::vector<std::vector<float>>& selected_noise = *GITS_NOISE[index];
 
-        if (n <= 20) {
+        if (n == 1) {
+            // The tables start at two steps.
+            sigmas = {selected_noise.front().front(), 0.0f};
+        } else if (n <= 20) {
             sigmas = (selected_noise)[n - 2];
         } else {
             sigmas = log_linear_interpolation(selected_noise.back(), n + 1);
@@ -305,7 +308,7 @@ struct KarrasScheduler : SigmaScheduler {
         float max_inv_rho = pow(sigma_max, (1.f / rho));
         for (uint32_t i = 0; i < n; i++) {
             // Eq. (5) from Karras et al 2022
-            result[i] = pow(max_inv_rho + (float)i / ((float)n - 1.f) * (min_inv_rho - max_inv_rho), rho);
+            result[i] = pow(max_inv_rho + (float)i / std::max((float)n - 1.f, 1.f) * (min_inv_rho - max_inv_rho), rho);
         }
         result[n] = 0.;
         return result;

@@ -298,6 +298,14 @@ namespace sd::weights {
         return false;
     }
 
+    bool Residency::host_memory_available(size_t pending) const {
+        size_t available = 0;
+        if (fits_host_capacity(pending, false, 0, available))
+            return true;
+        const auto raw_free = available_host_memory().available_bytes();
+        return raw_free < 0 || static_cast<uint64_t>(raw_free) >= pending;
+    }
+
     bool Residency::ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit, bool require_available) {
         std::vector<TensorState*> states;
         const auto policy = require_available ? HostCapacityPolicy::Required : HostCapacityPolicy::Advisory;
@@ -305,17 +313,20 @@ namespace sd::weights {
     }
 
     size_t Residency::compute_backend_alloc_size(const std::vector<TensorState*>& states,
-                                                    bool missing_only) const {
+                                                 bool missing_only,
+                                                 ggml_backend_t planned_backend) const {
         size_t total_size = 0;
         std::unordered_set<TensorState*> seen;
         for (TensorState* state : states) {
             if (state == nullptr || state->tensor == nullptr) {
                 continue;
             }
-            if (state->usage_op == GGML_OP_CUSTOM && !sd_backend_is_cpu(state->compute_backend) && !needs_lora_staging(*state)) {
+            const auto backend = planned_backend ? planned_backend : state->compute_backend;
+            if (state->usage_op == GGML_OP_CUSTOM && !sd_backend_is_cpu(backend) && !needs_lora_staging(*state)) {
                 continue;
             }
-            if (missing_only) {
+            const bool moving = backend != state->compute_backend;
+            if (missing_only && !moving) {
                 if (compute_params_resident(*state))
                     continue;
                 // Estimation credits a reserved destination. Actual allocations charge their
@@ -328,8 +339,10 @@ namespace sd::weights {
             }
 
             ggml_backend_buffer_type_t buffer_type = nullptr;
-            if (state->compute_backend == state->params_backend() && !needs_lora_staging(*state) &&
-                state->param_source() == ParamSource::Backend && !state->staged()) {
+            if (moving) {
+                buffer_type = ggml_backend_get_default_buffer_type(backend);
+            } else if (state->compute_backend == state->params_backend() && !needs_lora_staging(*state) &&
+                       state->param_source() == ParamSource::Backend && !state->staged()) {
                 buffer_type = params_buffer_type_for(*state);
             } else {
                 buffer_type = split_buffer_type_for(*state);
@@ -532,7 +545,7 @@ namespace sd::weights {
             return {};
         auto add = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
         CapacityDemand demand;
-        demand.missing_weights = compute_backend_alloc_size(states, true);
+        demand.missing_weights   = compute_backend_alloc_size(states, true, request.planned_placement ? request.compute_backend : nullptr);
         demand.pending_runtime   = request.pending_allocation_bytes;
         demand.resident_runtime  = request.runtime_resident_bytes;
         demand.reused_allocation = add(request.reused_buffer_bytes,
@@ -626,7 +639,7 @@ namespace sd::weights {
         const std::vector<ggml_tensor*>& required_params,
         DeviceMemoryCheck check) const {
         std::vector<TensorState*> states;
-        if (!resolve(required_params, states, request.compute_backend)) {
+        if (!resolve(required_params, states, request.planned_placement ? nullptr : request.compute_backend)) {
             return false;
         }
         if (check_capacity(request, states, DeviceMemoryCheck::Inspect).fits())

@@ -47,6 +47,19 @@ equivalent to `--log-level verbose`. If repeated, the last logging option wins.
 Native image/video generation and upscaling print the translated DGL program
 before execution at debug level (`--log-level debug`).
 
+Use `--dry-run` with `img_gen`, `vid_gen`, `upscale` or a DGL script to
+estimate memory before inference. From the build directory on Linux or macOS,
+run `./bin/sd-cli -m model.safetensors -p "a cat" -W 768 -H 768 --dry-run`.
+The default log shows each component's backend, weight size, peak compute
+memory and reserve. This works on CPU and single GPUs, including with
+`--auto-fit off`. Image batches measure the first image.
+
+The command needs local model files and inputs. It builds graphs and runs
+preprocessing, skips model inference, previews and output files, and exits
+with a nonzero status if the dry run fails. Memory figures are estimates.
+See [backend and memory planning](../../docs/guides/backend.md#automatic-placement---auto-fit-onoff)
+for how auto-fit uses them.
+
 Run a [DGL program](../../docs/dgl.md) with `sd-cli -M dgl --script program.dgl`.
 DGL mode accepts the same logging options and sends logs to stderr.
 

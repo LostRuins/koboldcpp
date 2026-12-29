@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -319,35 +320,38 @@ namespace MiniMaxH3VAE {
 
         std::array<ggml_tensor*, 3> project(GGMLRunnerContext* ctx,
                                             ggml_tensor* x,
-                                            ggml_tensor* pe) {
+                                            ggml_tensor* pe,
+                                            bool as_rows = false) {
+            constexpr float eps = 1e-5f;
+            auto ggml_ctx       = ctx->ggml_ctx;
             auto to_qkv         = std::dynamic_pointer_cast<Linear>(blocks["to_qkv"]);
-            auto qkv_projection = to_qkv->forward(ctx, x);
-            int64_t sequence    = x->ne[1];
-            int64_t batch_size  = x->ne[2] * x->ne[3];
-            qkv_projection      = ggml_reshape_4d(ctx->ggml_ctx,
-                                                  qkv_projection,
-                                                  3 * head_dim,
-                                                  num_head,
-                                                  sequence,
-                                                  batch_size);
-            auto qkv            = ggml_ext_chunk(ctx, qkv_projection, 3, 0, false);
-            auto q              = ggml_rms_norm(ctx->ggml_ctx, qkv[0], 1e-5f);
-            auto k              = ggml_rms_norm(ctx->ggml_ctx, qkv[1], 1e-5f);
-            return {Rope::apply_rope(ctx, q, pe, false),
-                    Rope::apply_rope(ctx, k, pe, false),
-                    qkv[2]};
-        }
+            auto projection     = to_qkv->forward(ctx, x);
+            auto qkv            = ggml_reshape_4d(ggml_ctx, projection, 3 * head_dim, num_head, x->ne[1], x->ne[2] * x->ne[3]);
+#ifndef SD_USE_UPSTREAM_GGML
+            if (as_rows && ctx->backend) {
+                sd_ggml_register_extensions(ctx->backend);
+                ggml_tensor* inputs[] = {qkv, pe};
+                auto packed           = ggml_ext_op_create(ggml_ctx, sd_ggml_qkv_rms_rope_op(), inputs, 2, &eps);
+                if (packed && ggml_backend_supports_op(ctx->backend, packed)) {
+                    auto plane = [&](int i) {
+                        return ggml_view_2d(ggml_ctx, packed, dim, x->ne[1], packed->nb[1], i * packed->nb[2]);
+                    };
+                    return {plane(0), plane(1), plane(2)};
+                }
+            }
+#endif
+            auto parts = ggml_ext_chunk(ctx, qkv, 3, 0, false);
+            auto q     = Rope::apply_rope(ctx, ggml_rms_norm(ggml_ctx, parts[0], eps), pe, false);
+            auto k     = Rope::apply_rope(ctx, ggml_rms_norm(ggml_ctx, parts[1], eps), pe, false);
+            if (!as_rows)
+                return {q, k, parts[2]};
 
-        std::array<ggml_tensor*, 3> project_sol(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe) {
-            auto to_qkv         = std::dynamic_pointer_cast<Linear>(blocks["to_qkv"]);
-            auto qkv_projection = to_qkv->forward(ctx, x);
-            qkv_projection      = ggml_reshape_4d(ctx->ggml_ctx, qkv_projection, 3 * head_dim, num_head, x->ne[1], x->ne[2] * x->ne[3]);
-            auto qkv            = ggml_ext_chunk(ctx, qkv_projection, 3, 0, false);
-            auto q              = ggml_rms_norm(ctx->ggml_ctx, qkv[0], 1e-5f);
-            auto k              = ggml_rms_norm(ctx->ggml_ctx, qkv[1], 1e-5f);
-            return {Rope::apply_rope(ctx, q, pe, false),
-                    Rope::apply_rope(ctx, k, pe, false),
-                    ggml_ext_cont(ctx, qkv[2])};
+            auto rows = [&](ggml_tensor* t) {
+                return ggml_reshape_2d(ggml_ctx, ggml_ext_cont(ctx, t), dim, x->ne[1]);
+            };
+            return {rows(ggml_permute(ggml_ctx, q, 0, 2, 1, 3)),
+                    rows(ggml_permute(ggml_ctx, k, 0, 2, 1, 3)),
+                    rows(parts[2])};
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx,
@@ -358,14 +362,7 @@ namespace MiniMaxH3VAE {
             auto to_out = std::dynamic_pointer_cast<Linear>(blocks["to_out"]);
             if (sol != nullptr) {
                 auto project_rows = [&](ggml_tensor* rows, ggml_tensor* local_pe) {
-                    auto [q, k, v] = project_sol(ctx, norm.forward(ctx, rows), local_pe);
-                    auto as_rows   = [&](ggml_tensor* tensor) {
-                        return ggml_reshape_2d(ctx->ggml_ctx, ggml_cont(ctx->ggml_ctx, tensor), dim, rows->ne[1]);
-                    };
-                    return std::array<ggml_tensor*, 3>{
-                        as_rows(ggml_permute(ctx->ggml_ctx, q, 0, 2, 1, 3)),
-                        as_rows(ggml_permute(ctx->ggml_ctx, k, 0, 2, 1, 3)),
-                        as_rows(v)};
+                    return project(ctx, norm.forward(ctx, rows), local_pe, true);
                 };
                 return to_out->forward(ctx, sol->forward(ctx, x, pe, num_head, project_rows));
             }

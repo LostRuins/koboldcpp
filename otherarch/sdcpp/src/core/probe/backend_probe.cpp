@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <exception>
+#include <string>
 
 #include "core/ggml_extend_backend.h"
 #include "core/probe/conv_direct.h"
@@ -95,25 +97,40 @@ double BackendProbeGraph::run() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
-static bool backend_probe_outputs_match(const BackendProbeGraph& reference,
-                                        const BackendProbeGraph& candidate,
-                                        const BackendProbeOptions& options) {
+// Empty if the outputs match; otherwise why not.
+static std::string backend_probe_outputs_mismatch(const BackendProbeGraph& reference,
+                                                  const BackendProbeGraph& candidate,
+                                                  const BackendProbeOptions& options) {
     if (!ggml_are_same_shape(reference.output, candidate.output) ||
         reference.output->type != GGML_TYPE_F32 || candidate.output->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(reference.output) || !ggml_is_contiguous(candidate.output)) {
-        return false;
+        return "probe output check failed: unexpected output shape or type";
     }
     const size_t count = static_cast<size_t>(ggml_nelements(reference.output));
     std::vector<float> expected(count), actual(count);
     ggml_backend_tensor_get(reference.output, expected.data(), 0, count * sizeof(float));
     ggml_backend_tensor_get(candidate.output, actual.data(), 0, count * sizeof(float));
+    double max_abs = 0., squared_error = 0., squared_reference = 0.;
+    size_t outside = 0;
     for (size_t i = 0; i < count; ++i) {
-        if (!std::isfinite(expected[i]) || !std::isfinite(actual[i]) ||
-            std::abs(expected[i] - actual[i]) > options.absolute_tolerance + options.relative_tolerance * std::abs(expected[i])) {
-            return false;
+        if (!std::isfinite(expected[i]) || !std::isfinite(actual[i])) {
+            return "probe output check failed: non-finite output";
+        }
+        const double difference = std::abs(double(expected[i]) - double(actual[i]));
+        max_abs                 = std::max(max_abs, difference);
+        squared_error += difference * difference;
+        squared_reference += double(expected[i]) * double(expected[i]);
+        if (difference > options.absolute_tolerance + options.relative_tolerance * std::abs(expected[i])) {
+            ++outside;
         }
     }
-    return true;
+    const double nmse = squared_reference > 0. ? squared_error / squared_reference : (squared_error > 0. ? INFINITY : 0.);
+    if (options.max_nmse > 0. ? nmse <= options.max_nmse : outside == 0) {
+        return "";
+    }
+    char reason[128];
+    snprintf(reason, sizeof(reason), "probe output check failed: max abs diff %.2e, NMSE %.2e", max_abs, nmse);
+    return reason;
 }
 
 BackendProbeResult sd_run_backend_probe(ggml_backend_t backend,
@@ -125,7 +142,8 @@ BackendProbeResult sd_run_backend_probe(ggml_backend_t backend,
         !std::isfinite(options.time_budget_ms) || options.time_budget_ms < 0. ||
         !std::isfinite(options.min_improvement) || options.min_improvement < 0. || options.min_improvement >= 1. ||
         !std::isfinite(options.absolute_tolerance) || options.absolute_tolerance < 0.f ||
-        !std::isfinite(options.relative_tolerance) || options.relative_tolerance < 0.f) {
+        !std::isfinite(options.relative_tolerance) || options.relative_tolerance < 0.f ||
+        !std::isfinite(options.max_nmse) || options.max_nmse < 0.) {
         result.error = "invalid probe configuration";
         return result;
     }
@@ -172,9 +190,17 @@ BackendProbeResult sd_run_backend_probe(ggml_backend_t backend,
                     return result;
                 }
             }
-            if (!(test.compare ? test.compare(reference, candidate) : backend_probe_outputs_match(reference, candidate, options))) {
-                result.error = "probe output check failed";
-                return result;
+            if (test.compare) {
+                if (!test.compare(reference, candidate)) {
+                    result.error = "probe output check failed";
+                    return result;
+                }
+            } else {
+                const std::string mismatch = backend_probe_outputs_mismatch(reference, candidate, options);
+                if (!mismatch.empty()) {
+                    result.error = mismatch;
+                    return result;
+                }
             }
             std::vector<double> reference_times(options.measurement_runs), candidate_times(options.measurement_runs);
             for (int i = 0; i < options.measurement_runs; ++i) {

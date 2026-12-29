@@ -55,6 +55,9 @@ namespace sd::dgl {
         std::vector<Argument> arguments;
         OutputSignature output;
         std::function<Value(Values&, RunState&)> execute;
+        // Replaces execute in a dry run, for operations with effects outside the run, such as
+        // writing files, or that are expensive and feed no model.
+        std::function<Value(Values&, RunState&)> dry_run;
         bool sampling = false;
         std::function<PreparedResource(Values&)> prepare;
         ModelUse model_use = ModelUse::Automatic;

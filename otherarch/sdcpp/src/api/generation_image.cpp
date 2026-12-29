@@ -62,10 +62,10 @@ namespace sd::api {
                 }
             }
         }
-        const auto pixels        = name + "_pixels";
-        const auto scale         = std::max(double(width) / sd_tensor_dim(tensor, 1), double(height) / sd_tensor_dim(tensor, 2));
-        const auto resize_width  = int(std::ceil(sd_tensor_dim(tensor, 1) * scale));
-        const auto resize_height = int(std::ceil(sd_tensor_dim(tensor, 2) * scale));
+        const auto pixels            = name + "_pixels";
+        const auto scale             = std::max(double(width) / sd_tensor_dim(tensor, 1), double(height) / sd_tensor_dim(tensor, 2));
+        const auto resize_width      = int(std::ceil(sd_tensor_dim(tensor, 1) * scale));
+        const auto resize_height     = int(std::ceil(sd_tensor_dim(tensor, 2) * scale));
         const auto mode              = version == VERSION_IDEOGRAM4_6 ? "bicubic" : h3_image ? "lanczos"
                                                                                              : "bilinear";
         const bool resize_vision     = h3_image && (vision_width != width || vision_height != height);
@@ -211,6 +211,43 @@ namespace sd::api {
         request.fields["negative_condition"] = "controlled_negative";
     }
 
+    static void image_strength(GenerationTemplate& request, prediction_t prediction) {
+        request.flags["strength_as_noise_level"] = false;
+        request.flags["force_first_sigma"]       = false;
+        if (!request.image.init_image.data)
+            return;
+        bool as_noise_level = false;
+        bool force_first    = false;
+        for (const auto& [key, value] : parse_key_value_args(request.image.sample_params.extra_sample_args, "img2img arg")) {
+            if (key != "strength_as_noise_level" && key != "force_first_sigma")
+                continue;
+            if (!parse_strict_bool(value, key == "force_first_sigma" ? force_first : as_noise_level))
+                LOG_WARN("ignoring invalid img2img sample arg '%s=%s'", key.c_str(), value.c_str());
+        }
+        if (!as_noise_level)
+            return;
+        // The strength is not read here because a DGL var can still change after rendering. slice_sigmas_by_strength
+        // checks its range when it runs, and these expressions turn its noise level `level` into the target sigma.
+        // x_noised = K * lerp(x, noise, noise_level) with K = 1 and sigma = noise_level for flow models,
+        // K = 1 + sigma and noise_level = sigma / (1 + sigma) for diffusion models.
+        switch (prediction) {
+            case EPS_PRED:
+            case V_PRED:
+            case EDM_V_PRED:
+                request.fields["strength_sigma"] = "tensor::div(level, tensor::affine(level, scale = -1, offset = 1))";
+                break;
+            case MINIT2I_FLOW_PRED:
+            case SENSENOVA_U1_FLOW_PRED:
+                // As in noise_level_to_sigma() of their denoisers, which start from pure noise.
+                request.fields["strength_sigma"] = "tensor::vector([1], dtype = \"f32\")";
+                break;
+            default:
+                request.fields["strength_sigma"] = "level";
+        }
+        request.flags["strength_as_noise_level"] = true;
+        request.flags["force_first_sigma"]       = force_first;
+    }
+
     void prepare_image_program(GenerationTemplate& request) {
         const auto version            = request.definition.version;
         const auto& settings          = request.context.model.config.context;
@@ -242,6 +279,7 @@ namespace sd::api {
         request.flags["reference_image_guidance"] = reference_guidance && image_guidance;
         request.flags["hidream_o1"]               = version == VERSION_HIDREAM_O1;
         request.flags["control_image_guidance"]   = image_guidance && version == VERSION_FLUX_CONTROLS;
+        image_strength(request, prediction);
         if (version == VERSION_MOSS_IMAGE)
             request.fields["negative_predictor_options"] += ", skip_layers = [22]";
         if (sd_version_is_sensenova_u1(version)) {

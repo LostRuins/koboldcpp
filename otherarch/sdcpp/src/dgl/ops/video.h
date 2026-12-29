@@ -27,6 +27,8 @@ namespace sd::dgl::ops {
     };
 
     void validate_video_frames(const sd_tensor_t& frames);
+    // Applies trim_audio. The view has no data when there is no soundtrack to write.
+    sd::Audio video_audio_view(const VideoSaveOptions& options, size_t frame_count);
     sd::Image video_frame_view(const sd_tensor_t& frames, size_t index);
     VideoReadResult load_frame_directory(const std::filesystem::path& path, size_t max_frames, int64_t fps_num, int64_t fps_den);
     VideoReadResult load_video(const std::filesystem::path& path, size_t max_frames, int64_t fps_num, int64_t fps_den, bool include_audio);

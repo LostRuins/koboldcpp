@@ -32,6 +32,8 @@ namespace sd::dgl {
         };
 
         std::atomic<bool> cancelled_{false};
+        // A quiet run reports nothing and is cancelled with its parent.
+        const RunEvents* parent_ = nullptr;
         RunCallbacks callbacks_;
         PreviewFrames denoised_;
         PreviewFrames noisy_;
@@ -42,7 +44,7 @@ namespace sd::dgl {
         ConsoleProgressLine sampling_line_;
         std::set<std::string> reported_segment_models_;
 
-        bool uses_console_progress() const { return !callbacks_.progress || callbacks_.console_progress; }
+        bool uses_console_progress() const { return !parent_ && (!callbacks_.progress || callbacks_.console_progress); }
         void emit(const sd_generation_progress_t& progress) const;
         void render_step(int completed, int total, float seconds, ConsoleProgressLine* line = nullptr);
         static void report_tiles(int completed, int total, float seconds, void* data);
@@ -53,9 +55,14 @@ namespace sd::dgl {
     public:
         explicit RunEvents(const RunCallbacks& callbacks)
             : callbacks_(callbacks) {}
+        struct Quiet {};
+        RunEvents(Quiet, const RunEvents& parent)
+            : parent_(&parent) {}
         void cancel() noexcept { cancelled_.store(true, std::memory_order_relaxed); }
         void set_cancelled(bool cancelled) noexcept { cancelled_.store(cancelled, std::memory_order_relaxed); }
-        bool cancelled() const noexcept { return cancelled_.load(std::memory_order_relaxed); }
+        bool cancelled() const noexcept {
+            return cancelled_.load(std::memory_order_relaxed) || (parent_ && parent_->cancelled());
+        }
         void check_cancelled() const;
         void report(const char* stage, const char* detail = "", int64_t completed = 0, int64_t total = 0, const char* unit = "") const;
         void report_frames(const char* stage, int completed, int total) const;

@@ -4,6 +4,7 @@
 #include <iterator>
 #include <unordered_set>
 
+#include "core/dry_run.h"
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_graph_cut.h"
 #include "core/util.h"
@@ -107,8 +108,23 @@ namespace sd {
         return bytes;
     }
 
+    const CachedTensors* RunnerCache::active_dry_run() const {
+        const auto* dry_run = DryRun::active();
+        return dry_run != nullptr && dry_run->id() == dry_run_id_ ? &dry_run_ : nullptr;
+    }
+
     ggml_tensor* RunnerCache::get(const std::string& name) const {
+        if (const auto* shapes = active_dry_run()) {
+            if (auto tensor = cached_tensor(*shapes, name)) {
+                return tensor;
+            }
+        }
         return cached_tensor(committed_, name);
+    }
+
+    bool RunnerCache::empty() const {
+        const auto* shapes = active_dry_run();
+        return committed_.empty() && (shapes == nullptr || shapes->empty());
     }
 
     void RunnerCache::stage(const std::string& name, ggml_tensor* tensor) {
@@ -118,7 +134,22 @@ namespace sd {
         }
     }
 
-    size_t RunnerCache::pending_bytes(ggml_cgraph* graph) const {
+    size_t RunnerCache::dry_run_inputs(std::unordered_set<const ggml_tensor*>& inputs) const {
+        const auto* shapes = active_dry_run();
+        if (!shapes || shapes->empty())
+            return 0;
+        auto buft    = ggml_backend_get_default_buffer_type(backend_);
+        size_t bytes = 0;
+        for (const auto& entry : *shapes) {
+            auto* tensor = entry.second->tensor;
+            inputs.insert(tensor);
+            const size_t size = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, tensor), ggml_backend_buft_get_alignment(buft));
+            bytes             = size > SIZE_MAX - bytes ? SIZE_MAX : bytes + size;
+        }
+        return bytes;
+    }
+
+    size_t RunnerCache::pending_bytes(ggml_cgraph* graph, std::unordered_set<std::string>* staged) const {
         if (outputs_.empty()) {
             return 0;
         }
@@ -126,7 +157,7 @@ namespace sd {
         auto buft    = ggml_backend_get_default_buffer_type(backend_);
         size_t bytes = 0;
         for (const auto& output : outputs_) {
-            if (pending_.count(output.first) || !tensors.count(output.second)) {
+            if (pending_.count(output.first) || !tensors.count(output.second) || (staged && !staged->insert(output.first).second)) {
                 continue;
             }
             const size_t size = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, output.second),
@@ -174,13 +205,55 @@ namespace sd {
         outputs_.clear();
     }
 
+    void RunnerCache::dry_run_end(ggml_cgraph* graph) {
+        const auto* dry_run = DryRun::active();
+        GGML_ASSERT(dry_run != nullptr);
+        if (dry_run_id_ != dry_run->id()) {
+            dry_run_.clear();
+            dry_run_id_ = dry_run->id();
+        }
+        const auto tensors = outputs_.empty() ? std::unordered_set<const ggml_tensor*>{} : cache_graph_tensors(graph);
+        for (const auto& output : outputs_) {
+            if (!tensors.count(output.second)) {
+                continue;
+            }
+            auto entry     = std::make_unique<CachedTensor>();
+            entry->context = ggml_init({2 * ggml_tensor_overhead(), nullptr, true});
+            GGML_ASSERT(entry->context != nullptr);
+            entry->tensor = ggml_dup_tensor(entry->context, output.second);
+            ggml_set_name(entry->tensor, output.first.c_str());
+            dry_run_[output.first] = std::move(entry);
+        }
+    }
+
     void RunnerCache::clear() {
         graph_end(false);
-        committed_.clear();
+        dry_run_.clear();
+        if (DryRun::active() == nullptr) {
+            committed_.clear();
+        }
     }
 
     ggml_tensor* GraphCutTensorCache::get(const std::string& name) const {
         return cached_tensor(tensors_, name);
+    }
+
+    AllocStatus GraphCutTensorCache::bind_input(const std::string& key, ggml_tensor* input, const void* data) {
+        auto* cached = get(key);
+        if (cached == nullptr) {
+            AllocStatus status;
+            auto entry = CachedTensor::allocate(backend_, key, input, status);
+            if (!entry) {
+                return status;
+            }
+            cached = entry->tensor;
+            ggml_backend_tensor_set(cached, data, 0, ggml_nbytes(input));
+            tensors_.emplace(key, std::move(entry));
+        }
+        input->buffer = cached->buffer;
+        input->data   = cached->data;
+        input->extra  = cached->extra;
+        return AllocStatus::Success;
     }
 
     size_t GraphCutTensorCache::resident_bytes(ggml_backend_dev_t device) const {

@@ -112,6 +112,7 @@ namespace sd {
         const char* params_backend{};
         const char* split_mode{};  // weight distribution for multi-device modules: layer (default) or row, or per-module assignments e.g. "diffusion=row"
         bool auto_fit{};
+        bool dry_run{};
         const char* rpc_servers{};
         const char* model_args{};
         enum sd_segmented_compute_t segmented_compute {};  // auto: memory-based selection; on: force segmented execution when supported; off: monolithic execution

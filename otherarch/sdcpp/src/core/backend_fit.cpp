@@ -7,6 +7,21 @@
 
 namespace sd::backend_fit {
 
+    static int smaller_tile(int size) {
+        return std::min(size, std::max(4, size / 2));
+    }
+
+    bool can_retry_vae_tiling(const sd::TilingConfig& tiling_params,
+                              bool prefer_temporal_tiling,
+                              int latent_tile_size_w,
+                              int latent_tile_size_h,
+                              int scale_factor) {
+        if (prefer_temporal_tiling && !tiling_params.temporal_tiling)
+            return true;
+        return latent_tile_size_w > 0 && latent_tile_size_h > 0 && scale_factor > 0 &&
+               (smaller_tile(latent_tile_size_w) < latent_tile_size_w || smaller_tile(latent_tile_size_h) < latent_tile_size_h);
+    }
+
     bool prepare_vae_tiling_retry(sd::TilingConfig& tiling_params,
                                   bool prefer_temporal_tiling,
                                   ggml_status status,
@@ -14,7 +29,8 @@ namespace sd::backend_fit {
                                   int latent_tile_size_h,
                                   int scale_factor) {
         // Execution failures can leave the device unusable; tiling only helps with allocation failures.
-        if (status != GGML_STATUS_ALLOC_FAILED) {
+        if (status != GGML_STATUS_ALLOC_FAILED ||
+            !can_retry_vae_tiling(tiling_params, prefer_temporal_tiling, latent_tile_size_w, latent_tile_size_h, scale_factor)) {
             return false;
         }
         const char* retry_mode = nullptr;
@@ -22,17 +38,8 @@ namespace sd::backend_fit {
             tiling_params.temporal_tiling = true;
             retry_mode                    = tiling_params.enabled ? "spatial+temporal" : "temporal";
         } else {
-            if (latent_tile_size_w <= 0 || latent_tile_size_h <= 0 || scale_factor <= 0) {
-                return false;
-            }
-            auto smaller_tile = [&](int size) {
-                return std::min(size, std::max(4, size / 2));
-            };
-            const int tile_size_w = smaller_tile(latent_tile_size_w);
-            const int tile_size_h = smaller_tile(latent_tile_size_h);
-            if (tile_size_w == latent_tile_size_w && tile_size_h == latent_tile_size_h) {
-                return false;
-            }
+            const int tile_size_w     = smaller_tile(latent_tile_size_w);
+            const int tile_size_h     = smaller_tile(latent_tile_size_h);
             tiling_params.enabled     = true;
             tiling_params.rel_size_w  = 0.0f;
             tiling_params.rel_size_h  = 0.0f;

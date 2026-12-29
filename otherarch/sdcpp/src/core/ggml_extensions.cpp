@@ -221,6 +221,41 @@ bool sd_ggml_rope_describe(const ggml_tensor* node) {
            std::memcmp(output.ne, node->ne, sizeof(output.ne)) == 0;
 }
 
+static bool qkv_rms_rope_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 2 || !inputs[0] || !inputs[1] || !attributes)
+        return false;
+    const auto* x  = inputs[0];
+    const auto* pe = inputs[1];
+    float eps;
+    std::memcpy(&eps, attributes, sizeof(eps));
+    if (!std::isfinite(eps) || eps < 0.f || x->type != GGML_TYPE_F32 || pe->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(pe) || x->ne[3] != 1 ||
+        x->ne[0] <= 0 || x->ne[0] % 3 || x->ne[1] <= 0 || x->ne[2] <= 0 ||
+        pe->ne[0] != 2 || pe->ne[1] != 2 || pe->ne[2] <= 0 || pe->ne[2] > (x->ne[0] / 3) / 2 ||
+        pe->ne[3] != x->ne[2])
+        return false;
+    *out = {GGML_TYPE_F32, {x->ne[0] / 3 * x->ne[1], x->ne[2], 3, 1}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_qkv_rms_rope_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.qkv_rms_rope.v1", sizeof(float), qkv_rms_rope_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_qkv_rms_rope_describe(const ggml_tensor* node) {
+    if (ggml_ext_op_get(node) != sd_ggml_qkv_rms_rope_op() || !ggml_is_contiguous(node))
+        return false;
+    ggml_ext_tensor_desc out;
+    return qkv_rms_rope_infer(node->src, 2, ggml_ext_op_attributes(node), &out) &&
+           node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
+}
+
 static bool vae_pad_3d_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
     if (count != 1 || !attributes || !inputs[0] || inputs[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[0]))
         return false;
@@ -257,6 +292,54 @@ bool sd_ggml_vae_pad_3d_describe(const ggml_tensor* node, SDVAEPad3DParams* para
         return false;
     std::memcpy(params, attributes, sizeof(*params));
     return true;
+}
+
+static bool audio_activation1d_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 5)
+        return false;
+    const auto* x      = inputs[0];
+    const auto* up_f   = inputs[1];
+    const auto* down_f = inputs[2];
+    const auto* alpha  = inputs[3];
+    const auto* beta   = inputs[4];
+    for (int i = 0; i < count; ++i) {
+        if (!inputs[i] || !ggml_is_contiguous(inputs[i]))
+            return false;
+    }
+    if (x->type != GGML_TYPE_F32 || up_f->type != GGML_TYPE_F32 ||
+        (down_f->type != GGML_TYPE_F32 && down_f->type != GGML_TYPE_F16) ||
+        alpha->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32)
+        return false;
+    if (!ggml_is_matrix(x) || x->ne[0] <= 0 || x->ne[1] <= 0)
+        return false;
+    for (const auto* filter : {up_f, down_f}) {
+        if (!ggml_is_vector(filter) || filter->ne[0] != SDAudioActivation1D::taps)
+            return false;
+    }
+    for (const auto* param : {alpha, beta}) {
+        if (!ggml_is_vector(param) || param->ne[0] != x->ne[1])
+            return false;
+    }
+    *out = {GGML_TYPE_F32, {x->ne[0], x->ne[1], 1, 1}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_audio_activation1d_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.audio_activation1d.v1", 0, audio_activation1d_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_audio_activation1d_describe(const ggml_tensor* node) {
+    if (ggml_ext_op_get(node) != sd_ggml_audio_activation1d_op() || !ggml_is_contiguous(node) || node->src[5])
+        return false;
+    ggml_ext_tensor_desc out;
+    return audio_activation1d_infer(node->src, 5, nullptr, &out) &&
+           node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
 }
 
 static bool vae_frame_norm_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {

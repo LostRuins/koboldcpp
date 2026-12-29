@@ -121,7 +121,6 @@ model and sampler. A Web UI recipe can supply its own defaults.
   scheduler.
 - AYS has reference schedules for SD 1.x, SDXL, and SVD. It is not designed for
   SD 2.x or other model families.
-- GITS requires at least two steps.
 - Model-specific schedules should follow the matching guide, such as
   [FLUX.2](../models/flux2.md), [LTX-2](../models/ltx2.md),
   [Ideogram4](../models/ideogram4.md), or [LLaDA-Image](../models/llada_image.md).
@@ -131,6 +130,28 @@ model and sampler. A Web UI recipe can supply its own defaults.
 - For few-step checkpoints or adapters, keep the sampler, step count, guidance,
   and schedule specified in the model guide. See [LCM/LCM-LoRA](../models/lcm.md)
   for an example.
+
+## Image-to-image strength
+
+By default `--strength` is a share of the steps: image-to-image runs the last
+`min(floor(steps * strength) + 1, steps)` steps of the schedule, so it keeps one
+more sigma than that. On a shifted flow schedule the first of those sigmas can
+sit far above the strength, for example at 0.845 for strength 0.3 on the fixed
+8-step Qwen Image 2.1 Turbo schedule.
+
+Two keys of `--extra-sample-args` read the strength as a noise level instead.
+Both are off by default and apply to flow and diffusion models, including custom
+`--sigmas` schedules.
+
+| Key | Effect |
+| --- | --- |
+| `strength_as_noise_level=true` | Start at the first sigma of the schedule at or below the target sigma of the strength. For flow models the target sigma is the strength, for diffusion models it is `strength / (1 - strength)`. MiniT2I and SenseNova U1.5 start from pure noise and use a fixed target sigma of 1, so they run the whole schedule. A schedule that ends above the target sigma, such as the SeFi-Image schedule at 0.001, runs its last step. Strength 1 runs the whole schedule. |
+| `force_first_sigma=true` | With `strength_as_noise_level`, replace that first sigma with the target sigma if it lies above the next sigma of the schedule. Otherwise, for example at strength 0 or below the end of the schedule, the sigma of the schedule stays. |
+
+The strength is checked when the DGL program runs, so these rules also hold when
+`--dgl-arg strength=...` changes it in a saved program. For example, add
+`--strength 0.5 --extra-sample-args strength_as_noise_level=true,force_first_sigma=true`
+to an image-to-image command.
 
 ## Custom sigma schedules
 

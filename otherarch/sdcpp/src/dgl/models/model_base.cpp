@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <typeinfo>
 
+#include "core/dry_run.h"
 #include "core/probe/backend_probe.h"
 #include "dgl/models/component_sources.h"
 #include "dgl/run_events.h"
@@ -79,7 +80,8 @@ namespace sd::dgl::models {
     }
 
     bool Model::finish_initialization() {
-        if (!initialization_pending_)
+        // The real run that follows a dry run finishes initialization, including eager loads.
+        if (!initialization_pending_ || sd::DryRun::active() != nullptr)
             return true;
         defer_initialization_ = false;
         if (eager_load_ && eager_load_supported_ && !load_weights_eagerly())

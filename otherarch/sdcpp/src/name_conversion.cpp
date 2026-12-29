@@ -68,7 +68,7 @@ void replace_with_prefix_map(std::string& name, const std::unordered_map<std::st
 }
 
 std::string convert_open_clip_to_hf_clip_name(std::string name) {
-    static std::unordered_map<std::string, std::string> open_clip_to_hf_clip_model = {
+    static const std::unordered_map<std::string, std::string> open_clip_to_hf_clip_model = {
         {"model.ln_final.bias", "transformer.text_model.final_layer_norm.bias"},
         {"model.ln_final.weight", "transformer.text_model.final_layer_norm.weight"},
         {"model.positional_embedding", "transformer.text_model.embeddings.position_embedding.weight"},
@@ -84,7 +84,7 @@ std::string convert_open_clip_to_hf_clip_name(std::string name) {
         {"model.visual.proj", "transformer.visual_projection.weight"},
     };
 
-    static std::unordered_map<std::string, std::string> open_clip_to_hf_clip_resblock = {
+    static const std::unordered_map<std::string, std::string> open_clip_to_hf_clip_resblock = {
         {"attn.in_proj_bias", "self_attn.in_proj.bias"},
         {"attn.in_proj_weight", "self_attn.in_proj.weight"},
         {"attn.out_proj.bias", "self_attn.out_proj.bias"},
@@ -99,17 +99,17 @@ std::string convert_open_clip_to_hf_clip_name(std::string name) {
         {"mlp.c_proj.weight", "mlp.fc2.weight"},
     };
 
-    static std::unordered_map<std::string, std::string> cond_model_name_map = {
+    static const std::unordered_map<std::string, std::string> cond_model_name_map = {
         {"transformer.vision_model.pre_layrnorm.weight", "transformer.vision_model.pre_layernorm.weight"},
         {"transformer.vision_model.pre_layrnorm.bias", "transformer.vision_model.pre_layernorm.bias"},
     };
 
     if (open_clip_to_hf_clip_model.find(name) != open_clip_to_hf_clip_model.end()) {
-        name = open_clip_to_hf_clip_model[name];
+        name = open_clip_to_hf_clip_model.at(name);
     }
 
     if (cond_model_name_map.find(name) != cond_model_name_map.end()) {
-        name = cond_model_name_map[name];
+        name = cond_model_name_map.at(name);
     }
 
     std::string open_clip_resblock_prefix = "model.transformer.resblocks.";
@@ -119,10 +119,13 @@ std::string convert_open_clip_to_hf_clip_name(std::string name) {
         if (name.find(open_clip_resblock_prefix) == 0) {
             std::string remain = name.substr(open_clip_resblock_prefix.length());
             std::string idx    = remain.substr(0, remain.find("."));
+            if (idx.length() == remain.length()) {
+                return;
+            }
             std::string suffix = remain.substr(idx.length() + 1);
 
             if (open_clip_to_hf_clip_resblock.find(suffix) != open_clip_to_hf_clip_resblock.end()) {
-                std::string new_suffix = open_clip_to_hf_clip_resblock[suffix];
+                std::string new_suffix = open_clip_to_hf_clip_resblock.at(suffix);
                 name                   = hf_clip_resblock_prefix + idx + "." + new_suffix;
             }
         }
@@ -315,8 +318,8 @@ std::string convert_diffusers_unet_to_original_sd1(std::string name) {
         {"skip_connection", "conv_shortcut"},
     };
 
-    static std::vector<std::pair<std::string, std::string>> unet_conversion_map_layer;
-    if (unet_conversion_map_layer.empty()) {
+    static const auto unet_conversion_map_layer = [] {
+        std::vector<std::pair<std::string, std::string>> unet_conversion_map_layer;
         for (int i = 0; i < 4; ++i) {
             // down_blocks
             for (int j = 0; j < 2; ++j) {
@@ -362,7 +365,8 @@ std::string convert_diffusers_unet_to_original_sd1(std::string name) {
             std::string sd_mid_res_prefix = "middle_block." + std::to_string(2 * j) + ".";
             unet_conversion_map_layer.emplace_back(sd_mid_res_prefix, hf_mid_res_prefix);
         }
-    }
+        return unet_conversion_map_layer;
+    }();
 
     std::string result = name;
 
@@ -430,8 +434,8 @@ std::string convert_diffusers_unet_to_original_sdxl(std::string name) {
         {"skip_connection", "conv_shortcut"},
     };
 
-    static std::vector<std::pair<std::string, std::string>> unet_conversion_map_layer;
-    if (unet_conversion_map_layer.empty()) {
+    static const auto unet_conversion_map_layer = [] {
+        std::vector<std::pair<std::string, std::string>> unet_conversion_map_layer;
         for (int i = 0; i < 3; ++i) {
             // --- down_blocks ---
             for (int j = 0; j < 2; ++j) {
@@ -480,7 +484,8 @@ std::string convert_diffusers_unet_to_original_sdxl(std::string name) {
             std::string sd_mid_res_prefix = "middle_block." + std::to_string(2 * j) + ".";
             unet_conversion_map_layer.emplace_back(sd_mid_res_prefix, hf_mid_res_prefix);
         }
-    }
+        return unet_conversion_map_layer;
+    }();
 
     std::string result = name;
 
@@ -517,10 +522,9 @@ std::string convert_diffusers_unet_to_original_sdxl(std::string name) {
 }
 
 std::string convert_diffusers_dit_to_original_sd3(std::string name) {
-    int num_layers = 38;
-    static std::unordered_map<std::string, std::string> sd3_name_map;
-
-    if (sd3_name_map.empty()) {
+    static const auto sd3_name_map = [] {
+        int num_layers = 38;
+        std::unordered_map<std::string, std::string> sd3_name_map;
         // --- time_text_embed ---
         sd3_name_map["time_text_embed.timestep_embedder.linear_1.weight"] = "t_embedder.mlp.0.weight";
         sd3_name_map["time_text_embed.timestep_embedder.linear_1.bias"]   = "t_embedder.mlp.0.bias";
@@ -615,7 +619,8 @@ std::string convert_diffusers_dit_to_original_sd3(std::string name) {
         sd3_name_map["proj_out.bias"]          = "final_layer.linear.bias";
         sd3_name_map["norm_out.linear.weight"] = "final_layer.adaLN_modulation.1.weight";
         sd3_name_map["norm_out.linear.bias"]   = "final_layer.adaLN_modulation.1.bias";
-    }
+        return sd3_name_map;
+    }();
 
     replace_with_prefix_map(name, sd3_name_map);
 
@@ -623,11 +628,10 @@ std::string convert_diffusers_dit_to_original_sd3(std::string name) {
 }
 
 std::string convert_diffusers_dit_to_original_flux(std::string name) {
-    int num_layers        = 19;
-    int num_single_layers = 38;
-    static std::unordered_map<std::string, std::string> flux_name_map;
-
-    if (flux_name_map.empty()) {
+    static const auto flux_name_map = [] {
+        int num_layers        = 19;
+        int num_single_layers = 38;
+        std::unordered_map<std::string, std::string> flux_name_map;
         // --- time_embed (longcat) ---
         flux_name_map["time_embed.timestep_embedder.linear_1.weight"] = "time_in.in_layer.weight";
         flux_name_map["time_embed.timestep_embedder.linear_1.bias"]   = "time_in.in_layer.bias";
@@ -742,7 +746,8 @@ std::string convert_diffusers_dit_to_original_flux(std::string name) {
         flux_name_map["proj_out.bias"]          = "final_layer.linear.bias";
         flux_name_map["norm_out.linear.weight"] = "final_layer.adaLN_modulation.1.weight";
         flux_name_map["norm_out.linear.bias"]   = "final_layer.adaLN_modulation.1.bias";
-    }
+        return flux_name_map;
+    }();
 
     replace_with_prefix_map(name, flux_name_map);
 
@@ -770,11 +775,10 @@ static std::string convert_diffusers_dit_to_original_flux3(std::string name) {
 }
 
 std::string convert_hunyuan_video_to_original_flux(std::string name) {
-    int num_layers        = 54;
-    int num_single_layers = 0;
-    static std::unordered_map<std::string, std::string> hy_name_map;
-
-    if (hy_name_map.empty()) {
+    static const auto hy_name_map = [] {
+        int num_layers        = 54;
+        int num_single_layers = 0;
+        std::unordered_map<std::string, std::string> hy_name_map;
         // --- double transformer blocks ---
         for (int i = 0; i < num_layers; ++i) {
             std::string block_prefix = "double_blocks." + std::to_string(i) + ".";
@@ -804,22 +808,23 @@ std::string convert_hunyuan_video_to_original_flux(std::string name) {
             hy_name_map[block_prefix + "img_attn_proj"] = dst_prefix + "img_attn.proj";
             hy_name_map[block_prefix + "txt_attn_proj"] = dst_prefix + "txt_attn.proj";
         }
-    }
 
-    hy_name_map["time_in.mlp.0"]     = "time_in.in_layer";
-    hy_name_map["time_in.mlp.2"]     = "time_in.out_layer";
-    hy_name_map["time_r_in.mlp.0"]   = "time_r_in.in_layer";
-    hy_name_map["time_r_in.mlp.2"]   = "time_r_in.out_layer";
-    hy_name_map["vector_in.mlp.0"]   = "vector_in.in_layer";
-    hy_name_map["vector_in.mlp.2"]   = "vector_in.out_layer";
-    hy_name_map["guidance_in.mlp.0"] = "guidance_in.in_layer";
-    hy_name_map["guidance_in.mlp.2"] = "guidance_in.out_layer";
+        hy_name_map["time_in.mlp.0"]     = "time_in.in_layer";
+        hy_name_map["time_in.mlp.2"]     = "time_in.out_layer";
+        hy_name_map["time_r_in.mlp.0"]   = "time_r_in.in_layer";
+        hy_name_map["time_r_in.mlp.2"]   = "time_r_in.out_layer";
+        hy_name_map["vector_in.mlp.0"]   = "vector_in.in_layer";
+        hy_name_map["vector_in.mlp.2"]   = "vector_in.out_layer";
+        hy_name_map["guidance_in.mlp.0"] = "guidance_in.in_layer";
+        hy_name_map["guidance_in.mlp.2"] = "guidance_in.out_layer";
 
-    hy_name_map["txt_in.c_embedder.linear_1"] = "txt_in.c_embedder.in_layer";
-    hy_name_map["txt_in.c_embedder.linear_2"] = "txt_in.c_embedder.out_layer";
+        hy_name_map["txt_in.c_embedder.linear_1"] = "txt_in.c_embedder.in_layer";
+        hy_name_map["txt_in.c_embedder.linear_2"] = "txt_in.c_embedder.out_layer";
 
-    hy_name_map["txt_in.t_embedder.mlp.0"] = "txt_in.t_embedder.in_layer";
-    hy_name_map["txt_in.t_embedder.mlp.2"] = "txt_in.t_embedder.out_layer";
+        hy_name_map["txt_in.t_embedder.mlp.0"] = "txt_in.t_embedder.in_layer";
+        hy_name_map["txt_in.t_embedder.mlp.2"] = "txt_in.t_embedder.out_layer";
+        return hy_name_map;
+    }();
 
     replace_with_prefix_map(name, hy_name_map);
 
@@ -882,11 +887,10 @@ std::string convert_diffusers_dit_to_original_llada_image(std::string name) {
 }
 
 std::string convert_diffusers_dit_to_original_lumina2(std::string name) {
-    int num_layers         = 30;
-    int num_refiner_layers = 2;
-    static std::unordered_map<std::string, std::string> z_image_name_map;
-
-    if (z_image_name_map.empty()) {
+    static const auto z_image_name_map = [] {
+        int num_layers         = 30;
+        int num_refiner_layers = 2;
+        std::unordered_map<std::string, std::string> z_image_name_map;
         z_image_name_map["all_x_embedder.2-1."]  = "x_embedder.";
         z_image_name_map["all_final_layer.2-1."] = "final_layer.";
         z_image_name_map["all_x_embedder.16-1."] = "x_embedder.";
@@ -913,7 +917,8 @@ std::string convert_diffusers_dit_to_original_lumina2(std::string name) {
         add_attention_map("noise_refiner.", num_refiner_layers);
         add_attention_map("context_refiner.", num_refiner_layers);
         add_attention_map("layers.", num_layers);
-    }
+        return z_image_name_map;
+    }();
 
     replace_with_prefix_map(name, z_image_name_map);
 
@@ -1397,7 +1402,7 @@ std::string convert_first_stage_model_name(std::string name, std::string prefix,
     if (sd_version_uses_wan_vae(version)) {
         return convert_diffusers_to_original_wan_vae(name, version == VERSION_QWEN_IMAGE_2_1);
     }
-    static std::unordered_map<std::string, std::string> vae_name_map = {
+    static const std::unordered_map<std::string, std::string> vae_name_map = {
         {"decoder.post_quant_conv.", "post_quant_conv."},
         {"encoder.quant_conv.", "quant_conv."},
     };
@@ -1407,17 +1412,17 @@ std::string convert_first_stage_model_name(std::string name, std::string prefix,
 }
 
 std::string convert_pmid_name(const std::string& name) {
-    static std::unordered_map<std::string, std::string> pmid_name_map = {
+    static const std::unordered_map<std::string, std::string> pmid_name_map = {
         {"pmid.vision_model.visual_projection.weight", "pmid.visual_projection.weight"},
     };
     if (pmid_name_map.find(name) != pmid_name_map.end()) {
-        return pmid_name_map[name];
+        return pmid_name_map.at(name);
     }
     return name;
 }
 
 std::string convert_pmid_v2_name(const std::string& name) {
-    static std::unordered_map<std::string, std::string> pmid_v2_name_map = {
+    static const std::unordered_map<std::string, std::string> pmid_v2_name_map = {
         {"pmid.qformer_perceiver.perceiver_resampler.layers.0.1.1.weight",
          "pmid.qformer_perceiver.perceiver_resampler.layers.0.1.1.fc1.weight"},
         {"pmid.qformer_perceiver.perceiver_resampler.layers.0.1.3.weight",
@@ -1444,7 +1449,7 @@ std::string convert_pmid_v2_name(const std::string& name) {
          "pmid.qformer_perceiver.token_proj.fc2.weight"},
     };
     if (pmid_v2_name_map.find(name) != pmid_v2_name_map.end()) {
-        return pmid_v2_name_map[name];
+        return pmid_v2_name_map.at(name);
     }
     return name;
 }
@@ -1650,8 +1655,8 @@ static const std::map<int, std::string>& ip_adapter_index_map(SDVersion version)
     static const std::map<int, std::string> sd15_map = {
         {1, "input_blocks.1.1.transformer_blocks.0"}, {3, "input_blocks.2.1.transformer_blocks.0"}, {5, "input_blocks.4.1.transformer_blocks.0"}, {7, "input_blocks.5.1.transformer_blocks.0"}, {9, "input_blocks.7.1.transformer_blocks.0"}, {11, "input_blocks.8.1.transformer_blocks.0"}, {13, "output_blocks.3.1.transformer_blocks.0"}, {15, "output_blocks.4.1.transformer_blocks.0"}, {17, "output_blocks.5.1.transformer_blocks.0"}, {19, "output_blocks.6.1.transformer_blocks.0"}, {21, "output_blocks.7.1.transformer_blocks.0"}, {23, "output_blocks.8.1.transformer_blocks.0"}, {25, "output_blocks.9.1.transformer_blocks.0"}, {27, "output_blocks.10.1.transformer_blocks.0"}, {29, "output_blocks.11.1.transformer_blocks.0"}, {31, "middle_block.1.transformer_blocks.0"}};
 
-    static std::map<int, std::string> sdxl_map;
-    if (sdxl_map.empty()) {
+    static const auto sdxl_map = [] {
+        std::map<int, std::string> sdxl_map;
         std::vector<std::pair<std::string, int>> order = {
             {"input_blocks.4.1", 2}, {"input_blocks.5.1", 2}, {"input_blocks.7.1", 10}, {"input_blocks.8.1", 10}, {"output_blocks.0.1", 10}, {"output_blocks.1.1", 10}, {"output_blocks.2.1", 10}, {"output_blocks.3.1", 2}, {"output_blocks.4.1", 2}, {"output_blocks.5.1", 2}, {"middle_block.1", 10}};
         int idx = 1;
@@ -1661,7 +1666,8 @@ static const std::map<int, std::string>& ip_adapter_index_map(SDVersion version)
                 idx += 2;
             }
         }
-    }
+        return sdxl_map;
+    }();
     return sd_version_is_sdxl(version) ? sdxl_map : sd15_map;
 }
 
