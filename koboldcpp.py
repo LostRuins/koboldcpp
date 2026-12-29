@@ -1936,6 +1936,30 @@ def set_backend_props(inputs):
     if args.usevulkan is not None:
         handle.set_environment_variable(b"GGML_VK_ENABLE_MEMORY_PRIORITY", b"1")
 
+    # Pass UI/CLI Flash Attention settings through the existing native setter.
+    # Only the Vulkan backend consumes these values; applying them unconditionally
+    # also covers explicit --device Vulkan0 launches that do not use --usevulkan.
+    # Explicit 0 values override inherited shell flags, so users do not need to
+    # manage GGML_VK_FA_* process environment variables themselves.
+    fa_max_kv = tryparseint(getattr(args, "vkfamaxkvpersplit", 4096), 4096)
+    fa_min_query_rows = tryparseint(getattr(args, "vkfaminqueryrows", 64), 64)
+    if not 0 <= fa_max_kv <= 0xFFFFFFFF:
+        raise ValueError("Vulkan FA max KV positions per split must be between 0 and 4294967295")
+    if not 1 <= fa_min_query_rows <= 0xFFFFFFFF:
+        raise ValueError("Vulkan FA minimum query rows must be between 1 and 4294967295")
+    fa_submit_each_split = tryparseint(getattr(args, "vkfasubmiteachsplit", True), 1) != 0
+    fa_diagnostics = tryparseint(getattr(args, "vkfadiagnostics", False), 0) != 0
+    vk_fa_settings = {
+        "GGML_VK_FA_MAX_KV_PER_SPLIT": str(fa_max_kv),
+        "GGML_VK_FA_SUBMIT_EACH_SPLIT_MIN_QUERY_ROWS": str(fa_min_query_rows),
+        "GGML_VK_FA_SUBMIT_EACH_SPLIT": "1" if fa_submit_each_split else "0",
+        "GGML_VK_FA_DIAGNOSTICS": "1" if fa_diagnostics else "0",
+    }
+    for setting_name, setting_value in vk_fa_settings.items():
+        status = handle.set_environment_variable(setting_name.encode("UTF-8"), setting_value.encode("UTF-8"))
+        if status != 0:
+            raise RuntimeError(f"Could not apply Vulkan Flash Attention setting {setting_name} (status={status})")
+
     # set universal flags
     inputs.devices_override = (args.device if args.device else "").encode("UTF-8")
     inputs.quiet = args.quiet
@@ -11268,6 +11292,12 @@ def show_gui():
     maingpu_var = ctk.StringVar(value="-1")
     deviceoverride_var = ctk.StringVar(value="")
 
+    # Vulkan Flash Attention tuning. These values are stored in .kcpps configs.
+    vk_fa_max_kv_per_split_var = ctk.StringVar(value="4096")
+    vk_fa_min_query_rows_var = ctk.StringVar(value="64")
+    vk_fa_submit_each_split_var = ctk.IntVar(value=1)
+    vk_fa_diagnostics_var = ctk.IntVar(value=0)
+
     contextshift_var = ctk.IntVar(value=1)
     fastforward_var = ctk.IntVar(value=1)
     swa_var = ctk.IntVar(value=1)
@@ -12004,7 +12034,19 @@ def show_gui():
     ctk.CTkButton(quick_tab, width=70, text = "HF Search", command = model_searcher ).grid(row=51,column=1, stick="sw", padx=184, pady=2)
 
     # Hardware Tab
-    hardware_tab = tabcontent["Hardware"]
+    # Keep the tab heading and the global action buttons fixed while allowing
+    # the hardware options to scroll vertically on smaller windows.
+    hardware_tab_container = tabcontent["Hardware"]
+    hardware_tab_container.grid_columnconfigure(0, weight=1)
+    hardware_tab_container.grid_rowconfigure(1, weight=1)
+    hardware_tab = ctk.CTkScrollableFrame(
+        hardware_tab_container,
+        width=max(200, int(hardware_tab_container.cget("width")) - 8),
+        height=max(200, int(hardware_tab_container.cget("height")) - 36),
+        fg_color="transparent",
+        corner_radius=0,
+    )
+    hardware_tab.grid(row=1, column=0, sticky="nsew", padx=2, pady=(0, 2))
 
     # presets selector
     makelabel(hardware_tab, "Backend:", 1,0,"Select a backend to use.\nCUDA runs on Nvidia GPUs, and is much faster.\nVulkan works on all GPUs but is somewhat slower.\nOtherwise, runs on CPU only.\nNoAVX2 and Failsafe modes support older PCs.")
@@ -12070,6 +12112,18 @@ def show_gui():
     blas_size_var.trace_add("write", update_ubatch_limit)
     ubatch_size_var.trace_add("write", clamp_ubatch_size)
     update_ubatch_limit()
+
+    # Vulkan Flash Attention tuning. These controls are ignored by non-Vulkan backends.
+    makelabel(hardware_tab, "Vulkan Flash Attention (advanced):", 19, 0,
+              "These settings affect the Vulkan backend only. Defaults match the tested prefill-only split submission configuration.")
+    makecheckbox(hardware_tab, "Use separate submit/wait per FA split", vk_fa_submit_each_split_var, 20, 0,
+                 tooltiptxt="For large prefill batches, submit each KV partition as its own Vulkan job and wait for completion. This reduces long-running dispatches on drivers with coarse preemption. Token-by-token decoding continues to use the combined dispatch because of the minimum query-row threshold.")
+    makelabelentry(hardware_tab, "Max KV positions per split (0=disable cap):", vk_fa_max_kv_per_split_var, 21, 70, padx=280, singleline=True,
+                   tooltip="Upper target for the KV sequence length assigned to one Flash Attention split. 4096 is the tested value. Set to 0 to disable the additional KV split cap; separate submissions will then not be selected.")
+    makelabelentry(hardware_tab, "Minimum query rows for separate submits:", vk_fa_min_query_rows_var, 22, 70, padx=280, singleline=True,
+                   tooltip="Separate submissions are used only when the query batch has at least this many rows. The tested default is 64, keeping one-token decode on the normal combined split-K dispatch. Must be at least 1.")
+    makecheckbox(hardware_tab, "Flash Attention diagnostics", vk_fa_diagnostics_var, 23, 0,
+                 tooltiptxt="Enables detailed Flash Attention operation, split planning, dispatch, and per-partition submit/wait logs. Disabled by default to avoid verbose logs.")
 
     makecheckbox(hardware_tab, "Use FlashAttention", flashattention_var, 100, command=toggleflashattn,  tooltiptxt="Enable flash attention for GGUF models.")
 
@@ -12640,6 +12694,14 @@ def show_gui():
         args.no_op_offload = no_op_offload_var.get()==1
         args.nommq = mmq_var.get()==0
         args.splitmode = splitmode_var.get() if splitmode_var.get() in splitmode_choices else splitmode_choices[0]
+        args.vkfamaxkvpersplit = tryparseint(vk_fa_max_kv_per_split_var.get(), 4096)
+        args.vkfaminqueryrows = tryparseint(vk_fa_min_query_rows_var.get(), 64)
+        if not 0 <= args.vkfamaxkvpersplit <= 0xFFFFFFFF:
+            raise ValueError("Vulkan FA max KV positions per split must be between 0 and 4294967295")
+        if not 1 <= args.vkfaminqueryrows <= 0xFFFFFFFF:
+            raise ValueError("Vulkan FA minimum query rows must be between 1 and 4294967295")
+        args.vkfasubmiteachsplit = vk_fa_submit_each_split_var.get() == 1
+        args.vkfadiagnostics = vk_fa_diagnostics_var.get() == 1
 
         gpuchoiceidx = 0
         args.usecpu = False
@@ -12900,6 +12962,16 @@ def show_gui():
         nomodel.set(1 if "nomodel" in mydict and mydict["nomodel"] else 0)
         lowvram_var.set(1 if "lowvram" in mydict and mydict["lowvram"] else 0)
         no_op_offload_var.set(1 if mydict.get("no_op_offload", False) else 0)
+        fa_max_kv = tryparseint(mydict.get("vkfamaxkvpersplit", 4096), 4096)
+        if not 0 <= fa_max_kv <= 0xFFFFFFFF:
+            fa_max_kv = 4096
+        fa_min_rows = tryparseint(mydict.get("vkfaminqueryrows", 64), 64)
+        if not 1 <= fa_min_rows <= 0xFFFFFFFF:
+            fa_min_rows = 64
+        vk_fa_max_kv_per_split_var.set(str(fa_max_kv))
+        vk_fa_min_query_rows_var.set(str(fa_min_rows))
+        vk_fa_submit_each_split_var.set(1 if tryparseint(mydict.get("vkfasubmiteachsplit", True), 1) else 0)
+        vk_fa_diagnostics_var.set(1 if tryparseint(mydict.get("vkfadiagnostics", False), 0) else 0)
         if "quantkv" in mydict:
             qkvstr = str(mydict["quantkv"]).lower()
             qkvval = 0
@@ -17226,6 +17298,16 @@ if __name__ == '__main__':
     advparser.add_argument("--autofit","--fit","-fit", help="Forces autofit, which attempts to fit the model in the best possible way. Overrides everything else.", action='store_true')
     advparser.add_argument("--autofitpadding", metavar=('[padding in MB]'), help="How much spare allowance in MB should autofit reserve? If it's too little, the load might fail.", type=int, default=default_autofit_padding)
     advparser.add_argument("--batchsize","--blasbatchsize","--batch-size","-b", help="Sets the logical batch size used in batched processing (default 512). Setting it to -1 disables batched mode, but keeps other benefits like GPU offload.", type=int,choices=[-1,16,32,64,128,256,512,1024,2048,4096], default=512)
+    advparser.add_argument("--vk-fa-max-kv-per-split", "--vulkan-fa-max-kv-per-split", dest="vkfamaxkvpersplit", help="Vulkan Flash Attention: maximum KV positions assigned to one split. Set 0 to disable the additional split cap (default 4096).", type=check_range(int, 0, 4294967295), default=4096)
+    advparser.add_argument("--vk-fa-min-query-rows", "--vulkan-fa-min-query-rows", dest="vkfaminqueryrows", help="Vulkan Flash Attention: minimum query rows required to use separate per-split submissions; keeps token-by-token decode on the combined dispatch (default 64).", type=check_range(int, 1, 4294967295), default=64)
+    vk_fa_submit_group = advparser.add_mutually_exclusive_group()
+    vk_fa_submit_group.add_argument("--vk-fa-submit-each-split", "--vulkan-fa-submit-each-split", dest="vkfasubmiteachsplit", help="Enable separate Vulkan submission/wait for each Flash Attention KV split (default).", action="store_true")
+    vk_fa_submit_group.add_argument("--no-vk-fa-submit-each-split", "--no-vulkan-fa-submit-each-split", dest="vkfasubmiteachsplit", help="Disable separate Vulkan submission/wait for each Flash Attention KV split.", action="store_false")
+    parser.set_defaults(vkfasubmiteachsplit=True)
+    vk_fa_diagnostics_group = advparser.add_mutually_exclusive_group()
+    vk_fa_diagnostics_group.add_argument("--vk-fa-diagnostics", "--vulkan-fa-diagnostics", dest="vkfadiagnostics", help="Enable verbose Vulkan Flash Attention planning, dispatch, and per-partition submit/wait logs.", action="store_true")
+    vk_fa_diagnostics_group.add_argument("--no-vk-fa-diagnostics", "--no-vulkan-fa-diagnostics", dest="vkfadiagnostics", help="Disable verbose Vulkan Flash Attention diagnostics.", action="store_false")
+    parser.set_defaults(vkfadiagnostics=False)
     advparser.add_argument("--ubatchsize","--ubatch-size","-ub", help="Sets the physical batch size used in batched processing. Setting it to -1 uses the same value as batchsize (default).", type=int,choices=[-1,16,32,64,128,256,512,1024,2048,4096], default=-1)
     advparser.add_argument("--benchmark", help="Do not start server, instead run benchmarks. If filename is provided, appends results to provided file.", metavar=('[filename]'), nargs='?', const="stdout", type=str, default=None)
     advparser.add_argument("--blasthreads","--batchthreads","--threadsbatch","--threads-batch", help="Use a different number of threads during batching if specified. Otherwise, has the same value as --threads",metavar=('[threads]'), type=int, default=0)

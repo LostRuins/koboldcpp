@@ -9036,6 +9036,33 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
 }
 
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
+    static const bool fa_diag = []() {
+        const char * value = getenv("GGML_VK_FA_DIAGNOSTICS");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    static const bool fa_submit_each_split = []() {
+        const char * value = getenv("GGML_VK_FA_SUBMIT_EACH_SPLIT");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    // Independent queue submissions are needed for long prefill batches, but
+    // are counterproductive for one-token decode. Keep the threshold tunable.
+    static const uint32_t fa_submit_each_split_min_query_rows = []() -> uint32_t {
+        const char * value = getenv("GGML_VK_FA_SUBMIT_EACH_SPLIT_MIN_QUERY_ROWS");
+        if (value == nullptr || *value == '\0') {
+            return 64;
+        }
+        uint64_t parsed = 0;
+        for (const char * p = value; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                return 64;
+            }
+            parsed = parsed * 10 + (uint64_t)(*p - '0');
+            if (parsed > UINT32_MAX) {
+                return 64;
+            }
+        }
+        return (uint32_t)parsed;
+    }();
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
     std::cerr << "), (" << v << ", name=" << v->name << ", type=" << v->type << ", ne0=" << v->ne[0] << ", ne1=" << v->ne[1] << ", ne2=" << v->ne[2] << ", ne3=" << v->ne[3] << ", nb0=" << v->nb[0] << ", nb1=" << v->nb[1] << ", nb2=" << v->nb[2] << ", nb3=" << v->nb[3];
@@ -9063,6 +9090,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t HSV = nev0;
     uint32_t N = neq1;
     const uint32_t KV = nek1;
+
+    if (fa_diag) {
+        GGML_LOG_INFO("ggml_vulkan: FA diag op dst=%s q=%s k=%s v=%s Q=[%lld,%lld,%lld,%lld] K=[%lld,%lld,%lld,%lld] V=[%lld,%lld,%lld,%lld] D=[%lld,%lld,%lld,%lld] types(q,k,v,dst)=[%d,%d,%d,%d] mask=[%u,%u,%u,%u] sinks=%d\n",
+            dst->name, q->name, k->name, v->name,
+            (long long)neq0, (long long)neq1, (long long)neq2, (long long)neq3,
+            (long long)nek0, (long long)nek1, (long long)nek2, (long long)nek3,
+            (long long)nev0, (long long)nev1, (long long)nev2, (long long)nev3,
+            (long long)ne0, (long long)ne1, (long long)ne2, (long long)ne3,
+            (int)q->type, (int)k->type, (int)v->type, (int)dst->type, nem0, nem1, nem2, nem3, sinks != nullptr);
+    }
 
     GGML_ASSERT(ne0 == HSV);
     GGML_ASSERT(ne2 == N);
@@ -9373,6 +9410,38 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    // Optional cap on the amount of KV work handled by a single Flash Attention
+    // split. This is useful on drivers that cannot preempt a long-running
+    // compute dispatch. Zero/unset preserves the original heuristic.
+    static const uint32_t fa_max_kv_per_split = []() -> uint32_t {
+        const char * value = getenv("GGML_VK_FA_MAX_KV_PER_SPLIT");
+        if (value == nullptr || *value == '\0') {
+            return 0;
+        }
+        uint64_t parsed = 0;
+        for (const char * p = value; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                return 0;
+            }
+            parsed = parsed * 10 + (uint64_t)(*p - '0');
+            if (parsed > UINT32_MAX) {
+                return 0;
+            }
+        }
+        return (uint32_t)parsed;
+    }();
+    if (!xe_fa_opt && !use_sparse && fa_max_kv_per_split > 0 && KV > fa_max_kv_per_split &&
+        neq1 >= fa_submit_each_split_min_query_rows) {
+        const uint32_t required_split_k = CEIL_DIV(KV, fa_max_kv_per_split);
+        if (required_split_k > split_k) {
+            if (fa_diag) {
+                GGML_LOG_INFO("ggml_vulkan: FA split-K cap max_kv_per_split=%u KV=%u split_k=%u->%u\n",
+                              fa_max_kv_per_split, KV, split_k, required_split_k);
+            }
+            split_k = required_split_k;
+        }
+    }
+
     if (!use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
@@ -9394,6 +9463,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 ggml_vk_sync_buffers(ctx, subctx);
             }
         }
+    }
+
+    if (fa_diag) {
+        const char * fa_pipeline_name = xe_fa_opt ? "xe_fa" : (pipeline ? pipeline->name.c_str() : "null");
+        GGML_LOG_INFO("ggml_vulkan: FA diag plan pipeline=%s path=%d xe=%d xe2=%d HSK=%u HSV=%u N=%u KV=%u qk_ratio=%u gqa=%u Br=%u Bc=%u split_k=%u split_kv=%u shader_cores=%u grid_base=%u,%u,%u aligned=%d dequant=%d sparse=%d mask_opt=%d f32acc=%d\n",
+            fa_pipeline_name, (int)tuning_params.path, xe_fa_opt, xe_fa_use_2phases, HSK, HSV, N, KV, qk_ratio, gqa_ratio,
+            Br, Bc, split_k, split_kv, shader_core_count, workgroups_x, workgroups_y, workgroups_z,
+            aligned, use_dequant_kv, use_sparse, use_mask_opt, f32acc);
     }
 
     // Reserve space for split_k temporaries. For each split x batch, we need to store the O matrix (D x ne1)
@@ -9618,12 +9695,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_0, q, q_buf, q_temp_buf);
 
             ggml_pipeline_request_descriptor_sets(ctx, xe_fa_pipeline_dual_phases.first, 1);
+            if (fa_diag) {
+                GGML_LOG_INFO("ggml_vulkan: FA diag dispatch=xe_phase1 pipeline=%s grid=%u,%u,%u\n", xe_fa_pipeline_dual_phases.first->name.c_str(), (uint32_t)ph1_wg, (uint32_t)nek1, (uint32_t)neq3);
+            }
             ggml_vk_dispatch_pipeline(ctx, subctx, xe_fa_pipeline_dual_phases.first,
                 { q_temp_buf, k_buf, mask_buf, p_temp_buf, max_temp_buf },
                 pc_xe_fa, { (uint32_t)ph1_wg, (uint32_t)nek1, (uint32_t)neq3 });
 
             ggml_vk_sync_buffers(ctx, subctx);
             ggml_pipeline_request_descriptor_sets(ctx, xe_fa_pipeline_dual_phases.second, 1);
+            if (fa_diag) {
+                GGML_LOG_INFO("ggml_vulkan: FA diag dispatch=xe_phase2 pipeline=%s grid=%u,%u,%u\n", xe_fa_pipeline_dual_phases.second->name.c_str(), (uint32_t)ph2_wg, (uint32_t)nev2, (uint32_t)neq3);
+            }
             ggml_vk_dispatch_pipeline(ctx, subctx, xe_fa_pipeline_dual_phases.second,
                 { p_temp_buf, v_buf, max_temp_buf, sinks_buf, dst_buf },
                 pc_xe_fa, { (uint32_t)ph2_wg, (uint32_t)nev2, (uint32_t)neq3 });
@@ -9631,6 +9714,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             ctx->prealloc_x_need_sync = true;
         } else {
             ggml_pipeline_request_descriptor_sets(ctx, xe_fa_pipeline, 1);
+            if (fa_diag) {
+                GGML_LOG_INFO("ggml_vulkan: FA diag dispatch=xe pipeline=%s grid=%u,%u,%u\n", xe_fa_pipeline->name.c_str(), (uint32_t)neq2, (uint32_t)neq1, (uint32_t)neq3);
+            }
             ggml_vk_dispatch_pipeline(ctx, subctx, xe_fa_pipeline,
                 { q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf },
                 pc_xe_fa, { (uint32_t)neq2, (uint32_t)neq1, (uint32_t)neq3 });
@@ -9653,12 +9739,100 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
 
         vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, sparse_buf},
-                                    pc, { dispatch_x, workgroups_y, workgroups_z });
+        if (fa_diag) {
+            GGML_LOG_INFO("ggml_vulkan: FA diag dispatch=split_k pipeline=%s grid=%u,%u,%u splits=%u\n", pipeline->name.c_str(), dispatch_x, workgroups_y, workgroups_z, split_k);
+        }
+
+        const bool submit_each_fa_split_candidate = fa_submit_each_split &&
+            fa_max_kv_per_split > 0 && KV > fa_max_kv_per_split &&
+            split_k > 1 && split_k <= 255 && !use_sparse;
+        const bool submit_each_fa_split = submit_each_fa_split_candidate &&
+            neq1 >= fa_submit_each_split_min_query_rows;
+
+        if (fa_diag && submit_each_fa_split_candidate && !submit_each_fa_split) {
+            GGML_LOG_INFO("ggml_vulkan: FA per-split submissions skipped for decode/small batch: query_rows=%u minimum=%u; using combined split-K dispatch\n",
+                          neq1, fa_submit_each_split_min_query_rows);
+        }
+
+        if (submit_each_fa_split) {
+            // One descriptor set was requested when the pipeline was compiled;
+            // reserve the additional sets required by the remaining split dispatches.
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, split_k - 1);
+
+            // Flush any K/V conversion or mask preparation before starting the
+            // independently submitted attention partitions.
+            vk::UniqueFence fa_split_fence = ctx->device->device.createFenceUnique({});
+            auto submit_and_wait_fa_stage = [&](const char * stage) {
+                ggml_vk_ctx_end(subctx);
+                for (auto& cpy : subctx->in_memcpys) {
+                    memcpy(cpy.dst, cpy.src, cpy.n);
+                }
+                for (auto& mset : subctx->memsets) {
+                    memset(mset.dst, mset.val, mset.n);
+                }
+                subctx->in_memcpys.clear();
+                subctx->memsets.clear();
+
+                ggml_vk_submit(subctx, *fa_split_fence);
+                ctx->submit_pending = true;
+                const vk::Result wait_result = ctx->device->device.waitForFences({ *fa_split_fence }, true, UINT64_MAX);
+                if (wait_result != vk::Result::eSuccess) {
+                    GGML_LOG_ERROR("ggml_vulkan: Flash Attention %s submission wait failed: %s\n",
+                                   stage, to_string(wait_result).c_str());
+                    throw vk::SystemError(vk::make_error_code(wait_result), "ggml_vulkan: Flash Attention split submission wait");
+                }
+                ctx->device->device.resetFences({ *fa_split_fence });
+                ctx->submit_pending = false;
+                ggml_vk_ctx_begin(ctx->device, subctx);
+            };
+
+            if (fa_diag) {
+                GGML_LOG_INFO("ggml_vulkan: FA split-K per-split submissions enabled KV=%u splits=%u chunk=%u\n",
+                              KV, split_k, split_kv);
+            }
+            submit_and_wait_fa_stage("preparation");
+
+            // One dispatch handles all query rows for exactly one KV partition.
+            // Bits 16..23 of mask_n_head_log2 carry the split index; the low 16
+            // bits (head count) and bit 24 (sink enable) retain their meanings.
+            const uint32_t dispatch_x_per_split = gqa_ratio > 1
+                ? workgroups_x
+                : Tr * pipeline->wg_denoms[0];
+
+            for (uint32_t split_idx = 0; split_idx < split_k; ++split_idx) {
+                vk_flash_attn_push_constants split_pc = pc;
+                split_pc.mask_n_head_log2 = mask_n_head_log2 | (split_idx << 16) | 0x80000000u;
+
+                ggml_vk_sync_buffers(ctx, subctx);
+                if (fa_diag) {
+                    GGML_LOG_INFO("ggml_vulkan: FA diag dispatch=split_k_partition index=%u/%u pipeline=%s grid=%u,%u,%u\n",
+                                  split_idx + 1, split_k, pipeline->name.c_str(),
+                                  dispatch_x_per_split, workgroups_y, workgroups_z);
+                }
+                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, sparse_buf},
+                    split_pc, { dispatch_x_per_split, workgroups_y, workgroups_z });
+
+                if (fa_diag) {
+                    GGML_LOG_INFO("ggml_vulkan: FA split-K partition submit/wait index=%u/%u KV=%u chunk=%u\n",
+                                  split_idx + 1, split_k, KV, split_kv);
+                }
+                submit_and_wait_fa_stage("partition");
+            }
+        } else {
+            if (fa_submit_each_split && split_k > 255) {
+                GGML_LOG_WARN("ggml_vulkan: FA per-split submissions skipped: split count %u exceeds the 8-bit split-index field\n", split_k);
+            }
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, sparse_buf},
+                                        pc, { dispatch_x, workgroups_y, workgroups_z });
+        }
 
         ggml_vk_sync_buffers(ctx, subctx);
         const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, (sinks != nullptr) };
+        if (fa_diag) {
+            GGML_LOG_INFO("ggml_vulkan: FA diag dispatch=split_k_reduce pipeline=%s grid=%u,%u,%u\n", ctx->device->pipeline_flash_attn_split_k_reduce->name.c_str(), (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3));
+        }
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
                                     {split_k_buf, sinks_buf, dst_buf},
                                     pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
@@ -9667,6 +9841,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         if (gqa_ratio > 1) {
             // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
             workgroups_x *= pipeline->wg_denoms[0];
+        }
+        if (fa_diag) {
+            GGML_LOG_INFO("ggml_vulkan: FA diag dispatch=direct pipeline=%s grid=%u,%u,%u\n", pipeline->name.c_str(), workgroups_x, workgroups_y, workgroups_z);
         }
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, sparse_buf},
@@ -15512,6 +15689,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     bool first_node_in_batch = true; // true if next node will be first node in a batch
     int submit_node_idx = 0; // index to first node in a batch
 
+    // Diagnostic workaround for WDDM drivers that only support DMA-buffer-boundary
+    // preemption: put FLASH_ATTN_EXT in its own Vulkan submission. This preserves
+    // the logical graph and batch sizes; it does not split the internals of FA.
+    const bool isolate_flash_attn = getenv("GGML_VK_ISOLATE_FLASH_ATTN") != nullptr;
+    if (isolate_flash_attn) {
+        GGML_LOG_INFO("ggml_vulkan: FLASH_ATTN_EXT submission isolation enabled\n");
+    }
+
     ggml_vk_submit_transfer_ctx(ctx);
 
     vk_context compute_ctx;
@@ -15611,6 +15796,23 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
+            submit_node_idx = i;
+        }
+
+        const bool is_flash_attn = cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT;
+
+        // Close and submit preceding graph work before recording Flash Attention.
+        // This creates a real queue-submission boundary, unlike merely ending a
+        // debug label or inserting a command-buffer marker.
+        if (isolate_flash_attn && is_flash_attn && submitted_nodes > 0) {
+            GGML_LOG_INFO("ggml_vulkan: isolating FLASH_ATTN_EXT at graph node %d; flushing nodes %d-%d\n",
+                    i, submit_node_idx, i - 1);
+            vk_context flush_ctx = ggml_vk_get_compute_ctx(ctx);
+            ggml_vk_ctx_end(flush_ctx);
+            flush_ctx->exit_tensor_idx = -1;
+            ctx->compute_ctx.reset();
+            ggml_vk_compute_forward(ctx, cgraph, cgraph->nodes[submit_node_idx], submit_node_idx, false);
+            submit_after(submit_node_idx, i - 1);
             submit_node_idx = i;
         }
 
@@ -15891,7 +16093,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
-        bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+        // Force a queue submission immediately after FLASH_ATTN_EXT so it is
+        // isolated from both preceding and following graph operations.
+        bool submit = (isolate_flash_attn && is_flash_attn) ||
+                      (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
@@ -15934,6 +16139,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
 
         if (submit && enqueued) {
+            if (isolate_flash_attn && is_flash_attn) {
+                GGML_LOG_INFO("ggml_vulkan: submitted isolated FLASH_ATTN_EXT node %d\n", i);
+            }
             submit_after(submit_node_idx, i + (int)ctx->num_additional_fused_ops);
         }
         i += ctx->num_additional_fused_ops;
