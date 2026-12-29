@@ -1,0 +1,203 @@
+# version: 0.0.0
+# docs/models/ltx2.md — LTX-2.5 dev single-stage video with optional first and last frames
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/ltx-2.5-22b-dev-transformer-Q8_0.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/gemma4-12b-with-proj-ltx-2.5-Q8_0.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/ltx-2.5-video-vae-conv-bf16.safetensors"
+    # @input {"type":"model","label":"Audio VAE","category":"vae"}
+    audio_vae_path = "models/vae/ltx-2.5-audio-vae-bf16.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
+
+    # @input {"type":"image","label":"First frame (optional)","list":true,"max":1}
+    first_frame_paths = []
+    # @input {"type":"integer","label":"First frame mode (0 Auto, 1 Replace, 2 Guide)","min":0,"max":2}
+    first_frame_mode = 0
+    # @input {"type":"number","label":"First frame strength","min":0,"max":1}
+    first_frame_strength = 0.75
+    # @input {"type":"image","label":"Last frame (optional)","list":true,"max":1}
+    last_frame_paths = []
+    # @input {"type":"number","label":"Last frame strength","min":0,"max":1}
+    last_frame_strength = 0.75
+
+    # @output {"label":"Output video"}
+    output_path = "output/ltx-2-5-dev-1-stage_%05d.avi"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "A wide aerial shot of a red vintage convertible driving along a coastal cliff road at sunset, waves crashing below"
+    # @input {"type":"textarea","label":"Negative prompt"}
+    negative_prompt = "worst quality, low quality, blurry, distorted, artifacts"
+
+    # @input {"type":"integer","label":"Seed","min":0}
+    seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cuda"
+    # @input {"type":"integer","label":"Output width","min":32,"step":32}
+    width = 1280
+    # @input {"type":"integer","label":"Output height","min":32,"step":32}
+    height = 736
+    # @input {"type":"integer","label":"Frames","min":1,"step":8}
+    frames = 121
+    # @input {"type":"integer","label":"FPS","min":1}
+    fps = 24
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 20
+    # @input {"type":"number","label":"CFG scale"}
+    cfg_scale = 3.0
+    # @input {"type":"sampler","label":"Method"}
+    method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
+    scheduler = "ltx2"
+    # @input {"type":"number","label":"Audio scale"}
+    audio_scale = 1
+}
+
+fn frame_spec(path, strength, index) {
+    return {path = path, strength = strength, index = index}
+}
+
+fn load_frame(spec) {
+    return {image = image::load(spec.path), strength = spec.strength, index = spec.index}
+}
+
+fn optional_frame(paths, strength, index) {
+    specs = map(paths, process = frame_spec, strength = strength, index = index)
+    return map(specs[:math::ceil(strength)], process = load_frame)
+}
+
+fn has_frame(previous, frame) {
+    return 1
+}
+
+fn encode_frame(input, video, vae, rng) {
+    size = tensor::shape(video)
+    width = size[0] * 32
+    height = size[1] * 32
+    shape = tensor::shape(input)
+    crop_width = math::min(shape[1], math::floor(shape[2] * width / height))
+    crop_height = math::min(shape[2], math::floor(shape[1] * height / width))
+    start = [math::floor((shape[1] - crop_width) / 2), math::floor((shape[2] - crop_height) / 2)]
+    cropped = tensor::crop(input, axes = [1, 2], start = start, size = [crop_width, crop_height])
+    min_growth = math::min(width - crop_width, height - crop_height)
+    downscale = math::min(1, -math::min(0, min_growth))
+    filters = [{mode = "nearest", antialias = false}, {mode = "lanczos", antialias = true}]
+    filter = filters[downscale]
+    fitted = tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = filter.mode, antialias = filter.antialias)
+    pixels = tensor::unsqueeze(image::to_f32(fitted, channels = 3), axis = 2)
+    return vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = rng))
+}
+
+fn replace_first(state, frame, vae, rng) {
+    key = encode_frame(frame.image, state.video, vae, rng)
+    video = tensor::replace_slice(state.video, key, axis = 2, start = 0)
+    mask = tensor::index_fill(state.mask, axis = 2, indices = [0], value = 1 - frame.strength)
+    return {video = video, mask = mask, predict = state.predict, has_frame = 1}
+}
+
+fn append_guide(state, frame, vae, rng) {
+    key = encode_frame(frame.image, state.video, vae, rng)
+    video = tensor::concat([state.video, key], axis = 2)
+    mask = tensor::pad(state.mask, [0, 0, 0, 0, 0, 1], value = 1 - frame.strength)
+    return {video = video, mask = mask}
+}
+
+fn guide_positions(video, frame, fps) {
+    return ltx::video_positions(video, keyframe_latent_frames = 1, keyframe_frame_index = frame.index, keyframe_pixel_frames = 1, fps = fps)
+}
+
+fn append_positions(positions, frame, video, fps) {
+    # Each call includes the clip positions. Keep that prefix only once.
+    extra = guide_positions(video, frame, fps)
+    shape = tensor::shape(video)
+    clip_tokens = shape[0] * shape[1] * shape[2]
+    return tensor::concat([positions, extra[:, :, clip_tokens:]], axis = 2)
+}
+
+fn condition_guides(state, first_guide, inputs, rng, audio_length) {
+    initial = guide_positions(state.video, first_guide, inputs.fps)
+    positions = fold(inputs.guides[1:], initial, process = append_positions, video = state.video, fps = inputs.fps)
+    pos = predictor(inputs.model, inputs.positive, audio_length = audio_length, fps = inputs.fps, video_positions = positions)
+    neg = predictor(inputs.model, inputs.negative, audio_length = audio_length, fps = inputs.fps, video_positions = positions)
+    predict = cfg(pos, neg, scale = inputs.cfg_scale)
+    guided = fold(inputs.guides, {video = state.video, mask = state.mask}, process = append_guide, vae = inputs.vae, rng = rng)
+    return {video = guided.video, mask = guided.mask, predict = predict, has_frame = 1}
+}
+
+fn pack_av(video, audio, audio_scale) {
+    shape = tensor::shape(video)
+    count = tensor::numel(audio)
+    tail_channels = math::ceil_div(count, shape[0] * shape[1] * shape[2])
+    tail_shape = [shape[0], shape[1], shape[2], tail_channels, 1]
+    flat = tensor::reshape(tensor::mul(audio, audio_scale), [count])
+    padded = tensor::pad(flat, [0, math::product(tail_shape) - count])
+    return tensor::concat([video, tensor::reshape(padded, tail_shape)], axis = 3)
+}
+
+fn unpack_audio(packed, channels, audio_shape, audio_scale) {
+    tail = packed[:, :, :, channels:]
+    flat = tensor::reshape(tail, [tensor::numel(tail)])
+    return tensor::div(tensor::reshape(flat[:math::product(audio_shape)], audio_shape), audio_scale)
+}
+
+fn sample_text(job) {
+    return sample(job.start, job.sigmas, predict = job.predict, method = job.method, rng = job.rng)
+}
+
+fn sample_frames(job, video, mask) {
+    video_mask = tensor::broadcast_to(mask, tensor::shape(video))
+    audio_channels = tensor::shape(job.base)[3] - tensor::shape(video)[3]
+    packed_mask = tensor::pad(video_mask, [0, 0, 0, 0, 0, 0, 0, audio_channels], value = 1)
+    return sample(job.start, job.sigmas, predict = job.predict, method = job.method, rng = job.rng,
+                  base = job.base, denoise_mask = packed_mask, mask_input = true)
+}
+
+fn main() {
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "ltxav", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
+    text = load_text_encoder(text_path, family = "ltxav", params_backend = "cpu", projection_path = model_path)
+    vae = load_vae(vae_path, family = "ltxav", params_backend = "cpu")
+    audio_vae = load_audio_vae(audio_vae_path, family = "ltxav", params_backend = "cpu")
+
+    video_shape = latent_shape(vae, width = width, height = height, frames = frames)
+    aligned_frames = (video_shape[2] - 1) * 8 + 1
+    first = optional_frame(first_frame_paths, first_frame_strength, 0)
+    last = optional_frame(last_frame_paths, last_frame_strength, aligned_frames - 1)
+    has_last = fold(last, 0, process = has_frame)
+    guide_first = [has_last, 0, 1][first_frame_mode]
+    guides = list::concat(first[:guide_first], last)
+    audio_shape = audio_latent_shape(audio_vae, frames = aligned_frames, fps = fps)
+    positive = encode_prompt(text, prompt, width = width, height = height)
+    negative = encode_prompt(text, negative_prompt, width = width, height = height)
+    pos = predictor(model, positive, audio_length = audio_shape[1], fps = fps)
+    neg = predictor(model, negative, audio_length = audio_shape[1], fps = fps)
+    inputs = {model = model, positive = positive, negative = negative, cfg_scale = cfg_scale, vae = vae, fps = fps, guides = guides}
+    rng = make_rng(rng_type, seed = seed)
+    mask = tensor::full([1, 1, video_shape[2], 1, 1], 1)
+    initial = {video = tensor::zeros(video_shape), mask = mask, predict = cfg(pos, neg, scale = cfg_scale), has_frame = 0}
+    replaced = fold(first[guide_first:], initial, process = replace_first, vae = vae, rng = rng)
+    conditioned = fold(guides[:1], replaced, process = condition_guides, inputs = inputs, rng = rng, audio_length = audio_shape[1])
+
+    base = pack_av(conditioned.video, tensor::zeros(audio_shape), audio_scale)
+    sigmas = make_sigmas(conditioned.predict, latent = base, steps = steps, scheduler = scheduler)
+    start = add_noise(conditioned.predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    # DGL cannot branch on a fold result. Split one job so T2V skips per-token masked sampling.
+    jobs = [{start = start, sigmas = sigmas, predict = conditioned.predict, method = method, rng = rng, base = base}]
+    plain = map(jobs[conditioned.has_frame:], process = sample_text)
+    guided = map(jobs[:conditioned.has_frame], process = sample_frames, video = conditioned.video, mask = conditioned.mask)
+    latent = list::concat(plain, guided)[0]
+    # Appended guides are outside the generated clip.
+    video_latent = latent[:, :, :video_shape[2], :video_shape[3]]
+    output_frames = vae_decode(vae, dit_to_vae_latents(vae, video_latent))
+    sound_latent = unpack_audio(latent, channels = video_shape[3], audio_shape = audio_shape, audio_scale = audio_scale)
+    audio = audio_vae_decode(audio_vae, sound_latent)
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio)
+    return {output_path = saved_path}
+}

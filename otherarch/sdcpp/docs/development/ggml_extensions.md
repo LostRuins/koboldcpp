@@ -373,17 +373,23 @@ implementations remain CUDA-specific.
 `src/core/cuda/hip_wmma_i8.cu` handles packed, bias-free INT8 projections
 on wave32 devices with RDNA3, RDNA3.5 or RDNA4 integer WMMA. It packs 64-row
 panels of activations and weights into scheduler workspace. Each wave keeps
-its 64-by-64 tile of INT32 sums in registers and applies both scales before
-writing FP32 output. The kernel can also apply an indexed residual or pair
-gate and up columns for SwiGLU followed by H256 ConvRot. In the latter case
-the tensor allocator stores the activated half and the next launch uses the
-same rotation order as the fused HIP path.
+INT32 sums in registers and applies both scales before writing FP32 output.
+The kernel can also apply an indexed residual or pair gate and up columns
+for SwiGLU followed by H256 ConvRot. In the latter case the tensor allocator
+stores the activated half and the next launch uses the same rotation order
+as the fused HIP path.
 
-On gfx11, both halves of a wave read the same 16-byte K fragment. The
-packer interleaves weight rows so the even and odd accumulator rows map
-to consecutive output columns in each lane. On gfx12, each half reads
-eight bytes from each of two K fragments. Both layouts use the same
-panel space, output scales and epilogues.
+The Wave32 kernel computes a 64-by-64 tile. On gfx11, both halves of a
+wave read the same 16-byte K fragment. The packer interleaves weight rows
+so the even and odd accumulator rows map to consecutive output columns in
+each lane. On gfx12, each half reads eight bytes from each of two K fragments.
+
+When the device image supports gfx12 Wave64 INT8 WMMA, the backend selects
+`hip_wmma_i8_wave64.cu` at registration. Each wave reuses its activation
+panel across two adjacent weight panels to compute a 64-by-128 tile.
+Each lane reads four bytes from each of four K fragments. For SwiGLU the
+two panels hold corresponding gate and up columns. Both kernels cover
+128-by-128 output blocks and use the same workspace size and epilogues.
 
 The fast path requires a multiple of 64 input channels and 128 output
 channels. It pads incomplete row tiles internally. Unsupported layouts,

@@ -62,6 +62,10 @@ struct DiscreteScheduler : SigmaScheduler {
 
 struct ExponentialScheduler : SigmaScheduler {
     std::vector<float> get_sigmas(uint32_t n, float sigma_min, float sigma_max, t_to_sigma_t t_to_sigma) override {
+        if (sigma_min <= 0.f) {
+            sigma_min = 1e-6f;
+        }
+
         std::vector<float> sigmas;
 
         // Calculate step size

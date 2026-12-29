@@ -308,16 +308,9 @@ namespace sd::dgl::models {
         }
 
         std::vector<float> video_timesteps(static_cast<size_t>(width * height * frames));
-        size_t idx = 0;
-        for (int64_t t = 0; t < frames; ++t) {
-            for (int64_t h = 0; h < height; ++h) {
-                for (int64_t w = 0; w < width; ++w) {
-                    float mask             = denoise_mask.dim() == 5 ? denoise_mask.index(w, h, t, 0, 0)
-                                                                     : denoise_mask.index(w, h, t, 0);
-                    video_timesteps[idx++] = mask * timesteps[0];
-                }
-            }
-        }
+        // The first video channel is contiguous in patchify order, before the packed audio tail.
+        std::transform(denoise_mask.data(), denoise_mask.data() + video_timesteps.size(), video_timesteps.begin(),
+                       [time = timesteps[0]](float mask) { return mask * time; });
         return video_timesteps;
     }
 

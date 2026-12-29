@@ -160,6 +160,14 @@ architectures as GGML, including native GPU detection with `GGML_NATIVE=ON`.
 To select target GPUs explicitly, pass `-DCMAKE_CUDA_ARCHITECTURES=89` (Ada),
 for example, or a quoted list such as `-DCMAKE_CUDA_ARCHITECTURES="80;89"`.
 
+When building GGML from source, sd.cpp defaults `GGML_CUDA_FA_QUANTS` to
+`f16-f16` for CUDA, HIP and MUSA. This keeps FlashAttention enabled and skips
+unused K/V kernels. Quantized model weights and SageAttention are unaffected.
+Existing build directories keep their cached value. Pass
+`-DGGML_CUDA_FA_QUANTS=f16-f16` to adopt the default or
+`-DGGML_CUDA_FA_QUANTS=all` to compile every combination. If the deprecated
+`GGML_CUDA_FA_ALL_QUANTS` option was enabled, set it to `OFF` first.
+
 CUDA extensions use sd.cpp's `thirdparty/cutlass` submodule by default
 for eligible INT8 GEMM and CuTe attention operations. If its headers are missing,
 CMake stops with an initialization hint; it does not download them automatically.

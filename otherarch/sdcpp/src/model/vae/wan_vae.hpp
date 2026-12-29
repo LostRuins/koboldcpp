@@ -117,12 +117,19 @@ namespace WAN {
             // x: [N*IC, ID, IH, IW], IC == dim
             // assert N == 1
 
-            ggml_tensor* w = params["gamma"];
-            w              = ggml_reshape_1d(ctx->ggml_ctx, w, ggml_nelements(w));
-            auto h         = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, x, 3, 0, 1, 2));  // [ID, IH, IW, N*IC]
-            h              = ggml_rms_norm(ctx->ggml_ctx, h, 1e-12f);
-            h              = ggml_mul(ctx->ggml_ctx, h, w);
-            h              = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, h, 1, 2, 3, 0));
+            // Flatten spatial dims only for the 2D tiled transpose; keep 4D [IC, IW, IH, ID]
+            // for rms_norm/mul so ne[1] stays within Vulkan's maxComputeWorkGroupCount[0].
+            const int64_t spatial = x->ne[0] * x->ne[1] * x->ne[2];
+            ggml_tensor* w        = params["gamma"];
+            w                     = ggml_reshape_1d(ctx->ggml_ctx, w, ggml_nelements(w));
+            auto h                = ggml_reshape_2d(ctx->ggml_ctx, ggml_ext_cont(ctx, x), spatial, x->ne[3]);
+            h                     = ggml_ext_cont(ctx, ggml_transpose(ctx->ggml_ctx, h));                       // [ID*IH*IW, N*IC]
+            h                     = ggml_reshape_4d(ctx->ggml_ctx, h, x->ne[3], x->ne[0], x->ne[1], x->ne[2]);  // [ID, IH, IW, N*IC]
+            h                     = ggml_rms_norm(ctx->ggml_ctx, h, 1e-12f);
+            h                     = ggml_mul(ctx->ggml_ctx, h, w);
+            h                     = ggml_reshape_2d(ctx->ggml_ctx, h, x->ne[3], spatial);
+            h                     = ggml_ext_cont(ctx, ggml_transpose(ctx->ggml_ctx, h));
+            h                     = ggml_reshape_4d(ctx->ggml_ctx, h, x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
 
             return h;
         }
