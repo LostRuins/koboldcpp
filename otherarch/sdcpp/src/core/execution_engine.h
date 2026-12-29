@@ -59,9 +59,9 @@ namespace sd {
         std::unordered_map<const ggml_tensor*, ggml_backend_t> node_assignments_;
         bool primary_notice_logged_ = false;
         std::map<ggml_backend_t, size_t> logged_compute_bytes_;
-        size_t logged_segment_count_ = 0;
-        bool started_                = false;
-        bool executing_              = false;
+        size_t logged_segment_count_                   = 0;
+        bool started_                                  = false;
+        bool executing_                                = false;
         enum sd_segmented_compute_t segmented_compute_ = SD_SEGMENTED_COMPUTE_AUTO;
         bool prefetch_enabled_                         = false;
 

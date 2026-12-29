@@ -4,17 +4,46 @@ DGL versions of the generation examples are linked below. Edit each script's
 `var` block and follow the [DGL run instructions](../dgl/README.md).
 
 
-`--attn-type sage` (alias `--sage-attn`) enables native CUDA or HIP SageAttention in the
+`--attn-type sage` (alias `--sage-attn`) enables native CUDA, HIP or Vulkan SageAttention in the
 diffusion model, including the high-noise diffusion model when present.
 `--attn-type int8` (alias `i8`) enables the [INT8 attention](#int8-attention)
 kernel instead. Python, PyTorch, and Triton are not
 required at build time or runtime.
 
-With `--attn-type sage`, each diffusion device selects its highest supported
+With `--attn-type sage`, each diffusion device selects its highest natively accelerated
 version. Specify a version to force that kernel, for example `--attn-type sage2`
 or `--attn-type diffusion=sage3`.
 An unavailable forced version fails at diffusion model load time. Unsupported
 layers on a supported device still fall back to flash attention.
+
+## Vulkan
+
+Use a [Vulkan build](../build.md#build-with-vulkan) with patched GGML and a
+`glslc` that supports `GL_KHR_cooperative_matrix`. The driver must support
+32-lane subgroups, signed INT8 cooperative matrices with INT32 accumulation
+(16×16×16 or 16×16×32) and FP16 matrices with FP32 accumulation (16×16×16).
+The backend checks the matrix element layout on the device at startup.
+
+`sage` selects `sage2++` with native FP8 and FP16 accumulation, then `sage2`
+with native FP8 and FP32 accumulation, otherwise `sage1`. Use `-v` to check
+which FP8 accumulation modes the device supports.
+
+| Mode | Query × key | Probability × value |
+| --- | --- | --- |
+| `sage1` | INT8 per token | FP16 with FP32 accumulation |
+| `sage2` | INT8 per token | E4M3 FP8 with FP32 accumulation |
+| `sage2++` | INT8 per token | E4M3 FP8 with FP16 accumulation into an FP32 buffer |
+| `int8` | INT8 per token | Unsigned 8-bit probabilities and signed INT8 values with INT32 accumulation |
+
+Forced `sage2` and `sage2++` require the corresponding native FP8 matrix
+operation. Vulkan has no SageAttention3 kernel. For example, a device with
+FP8 matrices supporting only FP32 accumulation selects `sage2` in `sage`
+mode. Forcing `sage2++` or `sage3` on that device fails at model load.
+
+All modes support unmasked attention with head dimensions 1 through 128,
+including grouped queries and unequal sequence lengths. They center K
+and pad head dimensions to a multiple of 32 for subgroup packing.
+Masked layers and larger heads use the usual flash attention fallback.
 
 ## HIP
 
@@ -90,8 +119,8 @@ For example, from the build directory:
 
 SageAttention currently handles unmasked attention with head dimensions from
 1 through 128, including grouped-query attention, different query/key lengths,
-and multiple batches. Dimensions below 64 are zero-padded to 64; dimensions
-between 65 and 127 are zero-padded to 128. The original softmax scale is preserved,
+and multiple batches. CUDA and HIP round the head dimension up to a multiple
+of 64. Vulkan rounds it up to a multiple of 32. The original softmax scale is preserved,
 and the output is cropped back to the original dimension. Other attention
 operations in the diffusion model use FlashAttention.
 SageAttention takes precedence over FlashAttention in diffusion. Existing attention scaling overrides remain effective.
@@ -114,8 +143,8 @@ unset.
 
 `--attn-type int8` uses signed INT8 queries and keys, then multiplies unsigned
 8-bit probabilities by signed INT8 values with INT32 accumulation. Select it
-explicitly. `sage` never chooses it automatically. See [HIP](#hip) for AMD
-support. The following requirements and features apply to CUDA.
+explicitly. `sage` never chooses it automatically. See [HIP](#hip) and
+[Vulkan](#vulkan) for their respective limits. The following requirements and features apply to CUDA.
 
 | Property | INT8 attention |
 | --- | --- |

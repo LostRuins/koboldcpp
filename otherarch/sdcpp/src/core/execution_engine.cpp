@@ -559,11 +559,11 @@ namespace sd {
         if (!assign_graph_cut_layer_split_backends(graph)) {
             return false;
         }
-        const auto params       = collect_used_param_tensors(graph);
-        const auto& cached_plan = resolve_graph_cut_plan(graph);
-        auto manager            = manager_;
-        const bool can_segment  = session_.can_segment_graph() && !sd_backend_is_cpu(session_.backend_) &&
-                                  cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
+        const auto params          = collect_used_param_tensors(graph);
+        const auto& cached_plan    = resolve_graph_cut_plan(graph);
+        auto manager               = manager_;
+        const bool can_segment     = session_.can_segment_graph() && !sd_backend_is_cpu(session_.backend_) &&
+                                     cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
         const bool force_segmented = can_segment && session_.segmented_compute_forced();
         // Skip the whole-graph probe when the same layout still exceeds the budget.
         // A fit always needs a fresh measurement with the current tensor bindings.

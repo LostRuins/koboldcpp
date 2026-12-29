@@ -361,7 +361,9 @@ namespace sd::weights {
                         return !state->resource->has_loras_ && state->storage_epoch() == UINT64_MAX;
                     })) {
                     size_t available = 0;
-                    const auto reserve = std::min(2 * MAX_WEIGHT_BLOCK_BYTES, max_ram_bytes_ / 2);
+                    // An in-flight upload can still own its source while both readers request new batches.
+                    const auto uploading = std::min(bytes, MAX_WEIGHT_BLOCK_BYTES);
+                    const auto reserve   = std::min(2 * MAX_WEIGHT_BLOCK_BYTES + uploading, max_ram_bytes_ / 2);
                     // Retaining this layer avoids a file read on every later step.
                     // Idle upload buffers and speculative reads can yield without waiting on I/O.
                     while (!fits_host_capacity(bytes, true, 0, available) || available - bytes < reserve) {

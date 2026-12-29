@@ -22,11 +22,23 @@ namespace sd::api {
         bind_tensor(request.program, name, tensor);
         int width = int(sd_tensor_dim(tensor, 1)), height = int(sd_tensor_dim(tensor, 2));
         const int target_width = request.values.at("width"), target_height = request.values.at("height");
-        const int factor = sd_version_is_qwen_image(version) ? 32 : 16;
-        if (version == VERSION_P_H3_IMAGE || version == VERSION_MINIMAX_H3_IMAGE) {
-            const double scale = version == VERSION_P_H3_IMAGE ? std::min(1.0, std::sqrt(double(target_width) * target_height / (double(width) * height))) : double(std::clamp(std::min(width, height), 1024, 2048)) / std::min(width, height);
-            width              = std::max(32, int(std::nearbyint(width * scale / 32)) * 32);
-            height             = std::max(32, int(std::nearbyint(height * scale / 32)) * 32);
+        const int factor    = sd_version_is_qwen_image(version) ? 32 : 16;
+        const bool h3_image = sd_version_is_minimax_h3_image(version);
+        int vision_width = 0, vision_height = 0;
+        if (h3_image) {
+            const auto scaled_size = [width, height](double scale) {
+                return std::make_pair(std::max(32, int(std::nearbyint(width * scale / 32)) * 32),
+                                      std::max(32, int(std::nearbyint(height * scale / 32)) * 32));
+            };
+            if (version == VERSION_P_H3_IMAGE) {
+                const double area                     = double(width) * height;
+                std::tie(vision_width, vision_height) = scaled_size(std::min(1.0, std::sqrt(1000000.0 / area)));
+                std::tie(width, height)               = scaled_size(std::min(1.0, std::sqrt(double(target_width) * target_height / area)));
+            } else {
+                const int short_edge                  = std::min(width, height);
+                std::tie(vision_width, vision_height) = scaled_size(1024.0 / short_edge);
+                std::tie(width, height)               = scaled_size(double(std::clamp(short_edge, 1024, 2048)) / short_edge);
+            }
         } else if (version == VERSION_IDEOGRAM4_6) {
             const double scale = std::min(1.0, std::sqrt(double(4096 * 4096) / (double(width) * height)));
             width              = std::max(32, int(width * scale) / 32 * 32);
@@ -54,10 +66,33 @@ namespace sd::api {
         const auto scale         = std::max(double(width) / sd_tensor_dim(tensor, 1), double(height) / sd_tensor_dim(tensor, 2));
         const auto resize_width  = int(std::ceil(sd_tensor_dim(tensor, 1) * scale));
         const auto resize_height = int(std::ceil(sd_tensor_dim(tensor, 2) * scale));
-        const auto mode          = version == VERSION_IDEOGRAM4_6 ? "bicubic" : sd_version_is_minimax_h3_image(version) ? "lanczos"
-                                                                                                                        : "bilinear";
-        request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"width", width}, {"height", height}, {"center_crop", version == VERSION_FIBO2}, {"resize_width", resize_width}, {"resize_height", resize_height}, {"crop_x", (resize_width - width) / 2}, {"crop_y", (resize_height - height) / 2}, {"mode", literal(mode)}, {"encode", encode}, {"augment", version == VERSION_MINIMAX_H3_IMAGE}, {"latent", "reference_latent_" + std::to_string(index)}});
-        return pixels;
+        const auto mode              = version == VERSION_IDEOGRAM4_6 ? "bicubic" : h3_image ? "lanczos"
+                                                                                             : "bilinear";
+        const bool resize_vision     = h3_image && (vision_width != width || vision_height != height);
+        const nlohmann::json options = {
+            {"name", name},
+            {"channels", request.definition.geometry.image_channels},
+            {"width", width},
+            {"height", height},
+            {"center_crop", version == VERSION_FIBO2},
+            {"resize_width", resize_width},
+            {"resize_height", resize_height},
+            {"crop_x", (resize_width - width) / 2},
+            {"crop_y", (resize_height - height) / 2},
+            {"mode", literal(mode)},
+            {"resize_vision", resize_vision},
+            {"vision_width", vision_width},
+            {"vision_height", vision_height},
+            {"encode", encode},
+            {"augment", version == VERSION_MINIMAX_H3_IMAGE},
+            {"latent", "reference_latent_" + std::to_string(index)},
+        };
+        request.fields["references"] += request.render("image_reference", options);
+        if (resize_vision)
+            return name + "_vision";
+        if (h3_image || version == VERSION_QWEN_IMAGE_2_1 || version == VERSION_FIBO2 || sd_version_is_llada_image(version))
+            return pixels;
+        return name + "_original";
     }
 
     static bool prompt_has_vision(const GenerationTemplate& request) {
@@ -88,11 +123,10 @@ namespace sd::api {
         std::string pixels, latents;
         const bool encode = version != VERSION_HIDREAM_O1;
         for (size_t i = 0; i < refs.size(); ++i) {
-            const auto image  = reference_pixels(request, refs[i], i, encode);
-            const auto latent = "reference_latent_" + std::to_string(i);
+            const auto prompt_image = reference_pixels(request, refs[i], i, encode);
+            const auto latent       = "reference_latent_" + std::to_string(i);
             if (encode)
                 latents += (latents.empty() ? "" : ", ") + latent;
-            const auto prompt_image = version == VERSION_QWEN_IMAGE_2_1 || version == VERSION_FIBO2 || sd_version_is_llada_image(version) ? image : "reference_" + std::to_string(i) + "_original";
             pixels += (pixels.empty() ? "" : ", ") + prompt_image;
         }
         if (sd_version_is_minimax_h3_image(version)) {

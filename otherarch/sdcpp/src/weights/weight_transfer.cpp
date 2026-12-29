@@ -79,6 +79,10 @@ namespace sd::weights {
                 LOG_WARN("weight transfer failed to create a prefetch backend for %s", ggml_backend_name(compute_backend));
             return nullptr;
         }
+        // ROCm creates its stream lazily. Resolve it on the empty queue before
+        // the reader and compute threads can submit copies and record events.
+        if (sd_backend_is(queue, "ROCm"))
+            ggml_backend_synchronize(queue);
         queues_[compute_backend] = queue;
         return queue;
     }

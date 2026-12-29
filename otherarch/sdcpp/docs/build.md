@@ -283,6 +283,12 @@ cmake .. -DSD_VULKAN=ON
 cmake --build . --config Release
 ```
 
+[SageAttention and INT8 attention](guides/sage_attention.md#vulkan) require
+patched GGML, a `glslc` with `GL_KHR_cooperative_matrix` support and a compatible
+GPU driver. Native FP8 also requires `GL_EXT_float_e4m3` in `glslc` and
+`VK_EXT_shader_float8` with compatible cooperative matrices. Use `-v` to
+check the detected matrix shape and FP8 accumulation modes.
+
 Native BF16 matrix multiplication requires a `glslc` that supports
 `GL_EXT_bfloat16` and a GPU driver that exposes BF16 cooperative matrices.
 The Linux x86-64 and Windows x64 release builds use Vulkan SDK 1.4.328.1.

@@ -57,10 +57,10 @@ private:
         bool warned_split_lora_skip_ = false;
         std::vector<LoraSpec> loras_;
         std::set<ModelLoader::FileId> lora_sources_;
-        SDVersion lora_version_          = VERSION_COUNT;
+        SDVersion lora_version_                        = VERSION_COUNT;
         enum sd_segmented_compute_t segmented_compute_ = SD_SEGMENTED_COMPUTE_AUTO;
-        bool prefetch_disabled_          = false;
-        bool layer_split_                = false;
+        bool prefetch_disabled_                        = false;
+        bool layer_split_                              = false;
         // Devices a layer split spans; tensors move to them only when the first graph is built.
         std::vector<ggml_backend_t> layer_split_backends_;
     };

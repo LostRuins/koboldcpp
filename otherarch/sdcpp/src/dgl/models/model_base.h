@@ -19,9 +19,9 @@ namespace sd::dgl::models {
 
     struct ModelExecutionOptions {
         std::shared_ptr<sd::ParallelExecutor> tensor_executor;
-        bool enable_mmap               = false;
-        bool eager_load                = false;
-        bool disable_prefetch          = false;
+        bool enable_mmap                              = false;
+        bool eager_load                               = false;
+        bool disable_prefetch                         = false;
         enum sd_segmented_compute_t segmented_compute = SD_SEGMENTED_COMPUTE_AUTO;
         std::shared_ptr<BackendProbeCache> backend_probes;
         std::shared_ptr<FamilyProbeCache> family_probes;

@@ -282,6 +282,16 @@ namespace MiniMaxH3 {
                 // Matmul outputs are F32 even for quantized weights.
                 size_t token_bytes = ggml_row_size(GGML_TYPE_F32, std::max(x->ne[0], 2 * ffn_hidden_size)) * x->ne[2] * x->ne[3];
                 chunk_size         = static_cast<int64_t>(std::min<size_t>(chunk_size, std::max<size_t>(1, chunk_budget / token_bytes)));
+#ifndef SD_USE_UPSTREAM_GGML
+                // A fused projection stores only the activated half of the packed gate/up matrix.
+                const size_t fused_bytes = ggml_row_size(GGML_TYPE_F32, std::max(x->ne[0], ffn_hidden_size));
+                if (chunk_size < x->ne[1] && ggml_is_matrix(x) && ggml_is_contiguous(x) &&
+                    size_t(x->ne[1]) <= chunk_budget / fused_bytes) {
+                    auto* projected = fc1->forward(ctx, x);
+                    if (sd_ggml_supports_fused_swiglu(ggml_backend_get_device(ctx->backend), projected))
+                        return fc2->forward(ctx, ggml_swiglu(ctx->ggml_ctx, projected));
+                }
+#endif
             }
             if (chunk_size == x->ne[1]) {
                 return forward_chunk(x);
@@ -1578,9 +1588,7 @@ namespace MiniMaxH3 {
 #ifndef SD_USE_UPSTREAM_GGML
             const int64_t tokens  = static_cast<int64_t>(layout.positions.size() / 3);
             auto supports_indexed = [&]() {
-                if (sd_backend_is_cuda_family(runner_ctx.backend))
-                    return true;
-                if (!sd_backend_is(runner_ctx.backend, "Vulkan"))
+                if (!runner_ctx.backend)
                     return false;
                 const std::unique_ptr<ggml_context, decltype(&ggml_free)> probe(
                     ggml_init({6 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
