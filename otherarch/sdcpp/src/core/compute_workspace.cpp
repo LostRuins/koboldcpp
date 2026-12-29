@@ -276,15 +276,25 @@ namespace sd {
                 copy->extra = nullptr;
             }
         }
+        // Views of weights not loaded yet, as in a dry run, have no storage of their own.
+        std::function<void*(const ggml_tensor*)> view_data = [&](const ggml_tensor* source) -> void* {
+            if (source->view_src == nullptr || source->buffer != nullptr) {
+                return copies.at(source)->data;
+            }
+            return static_cast<char*>(view_data(source->view_src)) + source->view_offs;
+        };
         for (const auto& entry : copies) {
             const auto* source = entry.first;
-            if (source->view_src && source->buffer) {
+            if (source->view_src) {
                 const auto* owner = source->view_src;
                 while (owner->view_src) {
                     owner = owner->view_src;
                 }
-                if (external_backend(owner) != nullptr) {
+                if (external_backend(owner) != nullptr && (source->buffer || owner->buffer == nullptr)) {
                     entry.second->buffer = copies.at(owner)->buffer;
+                    if (source->buffer == nullptr) {
+                        entry.second->data = view_data(source);
+                    }
                 }
             }
         }

@@ -19,6 +19,8 @@
 #include "weights/device_residency_manager.h"
 
 namespace sd {
+    class DryRun;
+
     struct ComputeTask {
         std::string description;
         ggml_cgraph* graph  = nullptr;
@@ -64,6 +66,19 @@ namespace sd {
         bool executing_                                = false;
         enum sd_segmented_compute_t segmented_compute_ = SD_SEGMENTED_COMPUTE_AUTO;
         bool prefetch_enabled_                         = false;
+        uint64_t dry_run_id_                           = 0;
+        struct DryRunSegment {
+            std::vector<BackendBufferSize> buffers;
+            std::vector<ggml_tensor*> params;
+            // Cut outputs alive during the segment plus runner cache outputs it stages.
+            size_t cache_bytes = 0;
+        };
+        struct DryRunSegments {
+            std::vector<uint64_t> layout;
+            std::vector<std::pair<int, std::string>> cut_markers;
+            std::vector<ggml_tensor*> leaves;
+            std::vector<DryRunSegment> segments;
+        } dry_run_segments_;
 
         size_t resident_bytes(ggml_backend_t backend) const;
         uintptr_t owner_id() const { return reinterpret_cast<uintptr_t>(this); }
@@ -74,7 +89,8 @@ namespace sd {
         ExecutionSession& operator=(const ExecutionSession&) = delete;
 
         RunnerCache& cache() { return cache_; }
-        bool started() const { return started_; }
+        bool started() const;
+        void end_dry_run();
         bool can_segment_graph() const { return segmented_compute_ != SD_SEGMENTED_COMPUTE_OFF && extra_backends_.empty(); }
         bool segmented_compute_forced() const { return segmented_compute_ == SD_SEGMENTED_COMPUTE_ON; }
         size_t compute_bytes() const { return workspace_.bytes(backend_); }
@@ -104,6 +120,9 @@ namespace sd {
         void discard_graph(ExecutionSession& session);
         // Graphs, input data and output callbacks remain borrowed until execute returns.
         ComputeResult execute(ExecutionSession& session, const ComputeTask& task);
+        // Builds the plan and measures the graph without loading weights or allocating buffers.
+        // Capacity failures are reported for callers that retry with less work.
+        ComputeResult dry_run(ExecutionSession& session, const ComputeTask& task, DryRun& recorder);
 
         size_t idle_workspace_bytes(uintptr_t owner_id, ggml_backend_t backend) const override;
         bool release_idle_workspaces(uintptr_t owner_id, const std::function<bool()>& fits) override;

@@ -46,6 +46,13 @@ To repeat a run, execute the same `.dgl` file again with the same input files.
 `--check` checks syntax, function signatures, references and static types without
 loading weights. It does not check model-specific tensor compatibility.
 
+Use `sd-cli -M dgl --script program.dgl --dry-run` to build model graphs and
+report memory estimates. This requires local model files and reads script
+inputs. The CLI skips automatic downloads, previews, save operations and
+`--tensor` exports. Media encoders produce bytes that later operations can
+decode. Model calls return zero-filled tensors internally, so
+data-dependent paths can differ from a real run. Use `--check` separately.
+
 `--tensor NAME FILE.npy` exports a named output, and can be repeated. The result
 summary and tensor names appear in the verbose log (`-v`). `image::save(..., pixels)`
 writes PNG files during execution. Rerunning the script writes to the same
@@ -1299,14 +1306,14 @@ Built-in input support includes the following.
 | --- | --- | --- |
 | AVI | 24-bit RGB or MJPEG, PCM or IEEE float audio | Always available |
 | WebP | Static images or one cycle of animation; no audio | `SD_WEBP=ON` |
-| WebM | Independent VP8 keyframes, including legacy files with PCM16 audio | `SD_WEBM=ON` |
+| WebM | Independent VP8 keyframes, mono or stereo Opus audio, and legacy files with PCM16 audio | `SD_WEBM=ON`; Opus also needs `SD_OPUS=ON` |
 
 WebP animation decoding handles partial frames, blending and disposal before
 returning full RGB canvases. Transparent pixels are composited onto black.
 The FFmpeg fallback can read formats such as H.264 MP4, VP9/Opus WebM and
 segmented OpenDML AVI. It normalizes video to a constant frame rate, using
 the rate requested by the script when present. Without FFmpeg, the built-in
-WebM path supports independent VP8 frames and the optional PCM16 track.
+WebM path supports independent VP8 frames and an optional Opus or PCM16 track.
 Set `audio=false` to skip decoding the soundtrack.
 
 ```dgl
@@ -1343,10 +1350,13 @@ WebP and WebM use frame timestamps to infer a fixed source frame rate.
 Variable or unknown rates require explicit `fps_num` / `fps_den`, including
 static WebP images without a frame duration. Static WebP returns a single frame
 at the requested rate. For example, `video::load("still.webp", fps_num=24)`.
-Animated WebP is read once regardless of its loop count. Streams must start at
-time zero. AVI streams with dropped frames are unsupported. Audio is limited
+Animated WebP is read once regardless of its loop count. Built-in decoders
+require streams to start at time zero. WebM files with a delayed video start
+or gaps in the Opus track use FFmpeg when available.
+AVI streams with dropped frames are unsupported. Audio is limited
 to the selected video duration; AVI accepts PCM or IEEE float samples, and WebM
-accepts PCM16 without codec delay, concatenating packet samples in stream order. Use `audio=false` to read frames
+accepts contiguous Opus, decoded at 48 kHz, or PCM16 without codec delay,
+concatenating packet samples in stream order. Use `audio=false` to read frames
 from files with unsupported audio codecs.
 
 `video::load` also reads an image directory in filename order.
@@ -1385,9 +1395,10 @@ video::save("upscaled.avi", processed, audio = input.audio)
 AVI defaults to MJPEG with `codec="auto"`. Set `codec="rgb"` for
 uncompressed RGB. Quality ranges from 1 to 100. AVI output supports odd
 dimensions and has a 4 GiB limit. For AVI, `audio_format` selects float32
-or PCM16. The built-in WebM encoder writes silent independent VP8 frames.
-WebM with audio uses FFmpeg and Opus. Select `codec="vp9"` to use the FFmpeg
-encoder for silent WebM as well.
+or PCM16. The built-in WebM encoder writes independent VP8 frames and, with
+`SD_OPUS=ON`, mono or stereo Opus audio resampled to 48 kHz. WebM with more
+than two audio channels, or with audio in a build without Opus, uses FFmpeg.
+Select `codec="vp9"` to use the FFmpeg encoder.
 The FFmpeg MP4 encoder uses H.264/AAC and pads odd dimensions to even values.
 Animated WebP uses the built-in WebP encoder and supports video only.
 Frame boundaries are rounded to the nearest millisecond. Encoding fails if
@@ -1867,6 +1878,7 @@ argument for each selected module.
 | --- | --- | --- |
 | `n_threads` | `--threads N` or `-t N` | Physical core count |
 | `auto_fit` | `--auto-fit on\|off` | On |
+| `dry_run` | `--dry-run` (CLI only) | Off |
 | `batched_cfg` | `--batched-cfg on\|off` | On |
 | `embed_metadata` | `--disable-image-metadata` to turn off | On |
 | `log_execution_time` | C API only | On |
@@ -1882,6 +1894,10 @@ The context accepts a thread count from 1 to 4096 and boolean strings such as
 discards cached models so they can be loaded with the new settings on next use.
 Models using graph-cut layer splitting prepare weights lazily even when eager
 loading is enabled.
+
+With `dry_run` enabled, `sd_dgl_run` logs memory estimates and returns a
+`void` result. On a context borrowed through `sd_ctx_get_dgl_ctx`, the setting
+also applies to native generation until you turn it off.
 
 `image::save` (PNG) and `video::save` (AVI) embed the exact executed DGL source
 by default. Set `sd_dgl_ctx_set(ctx, "embed_metadata", "off")` to disable this

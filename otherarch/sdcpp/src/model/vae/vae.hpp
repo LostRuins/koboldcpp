@@ -6,8 +6,10 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 
 #include "core/backend_fit.h"
+#include "core/dry_run.h"
 #include "core/tensor_ggml.hpp"
 #include "model/common/block.hpp"
 #include "model/vae/vae_tiling.hpp"
@@ -284,13 +286,17 @@ public:
         const int64_t W        = input.shape()[0] / scale_factor;
         const int64_t H        = input.shape()[1] / scale_factor;
         for (;;) {
+            float tile_overlap;
+            int tile_size_w = static_cast<int>(W);
+            int tile_size_h = static_cast<int>(H);
+            if (tiling_params.enabled && !get_tile_sizes(tile_size_w, tile_size_h, tile_overlap, tiling_params, W, H)) {
+                output = {};
+                break;
+            }
+            std::optional<sd::DryRun::Fallback> fallback;
+            if (sd::DryRun::active() && sd::backend_fit::can_retry_vae_tiling(tiling_params, false, tile_size_w, tile_size_h, scale_factor))
+                fallback.emplace();
             if (tiling_params.enabled) {
-                float tile_overlap;
-                int tile_size_w, tile_size_h;
-                if (!get_tile_sizes(tile_size_w, tile_size_h, tile_overlap, tiling_params, W, H)) {
-                    output = {};
-                    break;
-                }
                 LOG_VERBOSE("VAE encode tile size: %dx%d pixels (%dx%d latent)",
                             tile_size_w * scale_factor, tile_size_h * scale_factor, tile_size_w, tile_size_h);
                 output = tiled_compute(input,
@@ -323,11 +329,6 @@ public:
             // For a tiled encode last_compute_status() reflects the last tile, not the
             // whole graph, which is what the retry needs: that tile is the one that
             // could not be allocated.
-            float tile_overlap;
-            int tile_size_w = static_cast<int>(W);
-            int tile_size_h = static_cast<int>(H);
-            if (tiling_params.enabled)
-                get_tile_sizes(tile_size_w, tile_size_h, tile_overlap, tiling_params, W, H);
             sd::TilingConfig retry_tiling = tiling_params;
             if (!sd::backend_fit::prepare_vae_tiling_retry(retry_tiling, false, last_compute_status(),
                                                            tile_size_w, tile_size_h, scale_factor)) {

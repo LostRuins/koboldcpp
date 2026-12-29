@@ -45,31 +45,41 @@ PromptImageCallbackGuard::~PromptImageCallbackGuard() {
     sd_set_prompt_image_callback(ctx_, nullptr, nullptr);
 }
 
-bool validate_server_img_gen_request(const ServerRuntime& runtime,
-                                     const ImgGenJobRequest& request,
-                                     std::string& error_message) {
-    auto within_dimension_limit = [&](double value) {
-        if (!std::isfinite(value) || value > k_max_generation_dimension) {
-            error_message = "generation dimensions must not exceed " + std::to_string(k_max_generation_dimension);
+bool SDSvrParams::validate_generation_dimensions(const SDGenerationParams& params, std::string& error_message) const {
+    auto within_limits = [&](int64_t width, int64_t height) {
+        if (width < 1 || height < 1 || width > k_max_generation_dimension || height > k_max_generation_dimension) {
+            error_message = "generation dimensions must be in the range [1, " + std::to_string(k_max_generation_dimension) + "]";
+            return false;
+        }
+        if (width * height > max_generation_pixels) {
+            error_message = "generation pixel count must not exceed " + std::to_string(max_generation_pixels);
             return false;
         }
         return true;
     };
-    const auto& params = request.gen_params;
-    if ((params.width && !within_dimension_limit(*params.width)) ||
-        (params.height && !within_dimension_limit(*params.height)))
+
+    // Explicit null clears recipe defaults and leaves the core's 512x512 defaults in effect.
+    const int width  = params.width.value_or(512);
+    const int height = params.height.value_or(512);
+    if (!within_limits(width, height))
         return false;
-    if (params.hires_enabled.value_or(false)) {
-        const double width      = params.width.value_or(runtime.default_gen_params->width.value_or(512));
-        const double height     = params.height.value_or(runtime.default_gen_params->height.value_or(512));
-        const double scale      = params.hires_scale.value_or(2.f);
-        const auto target_width = params.hires_width.value_or(0), target_height = params.hires_height.value_or(0);
-        if (!within_dimension_limit(target_width > 0 ? target_width : target_height > 0 ? target_height
-                                                                                        : width * scale) ||
-            !within_dimension_limit(target_height > 0 ? target_height : target_width > 0 ? target_width
-                                                                                         : height * scale))
-            return false;
-    }
+    if (!params.hires_enabled.value_or(false))
+        return true;
+
+    const int target_width  = params.hires_width.value_or(0);
+    const int target_height = params.hires_height.value_or(0);
+    if (target_width || target_height)
+        return within_limits(target_width ? target_width : target_height, target_height ? target_height : target_width);
+
+    const double scale = params.hires_scale.value_or(2.f);
+    return within_limits(std::llround(width * scale), std::llround(height * scale));
+}
+
+bool validate_server_img_gen_request(const ServerRuntime& runtime,
+                                     const ImgGenJobRequest& request,
+                                     std::string& error_message) {
+    if (!runtime.svr_params->validate_generation_dimensions(request.gen_params, error_message))
+        return false;
     if ((!runtime.default_gen_params->ad_model_path.empty() && request.adetailer_enabled) || !request.adetailer_passes.empty()) {
         error_message = "ADetailer requires a DGL script";
         return false;
@@ -279,6 +289,9 @@ ArgOptions SDSvrParams::get_options() {
         {"", "--max-pending-jobs",
          "maximum number of pending async jobs (default: 64)",
          &max_pending_jobs},
+        {"", "--max-generation-pixels",
+         "maximum requested pixels per image or video frame, including hires (default: " + std::to_string(k_default_max_generation_pixels) + ")",
+         &max_generation_pixels},
         {"", "--completed-ttl-seconds",
          "retention time for completed async jobs in seconds (default: 600)",
          &completed_ttl_seconds},
@@ -337,6 +350,13 @@ bool SDSvrParams::validate() {
         return false;
     }
 
+    constexpr int min_pixels = k_min_generation_dimension * k_min_generation_dimension;
+    constexpr int max_pixels = 64 * 1024 * 1024;  // DGL image::encode pixel limit.
+    if (max_generation_pixels < min_pixels || max_generation_pixels > max_pixels) {
+        LOG_ERROR("error: --max-generation-pixels must be in the range [%d, %d]", min_pixels, max_pixels);
+        return false;
+    }
+
     if (completed_ttl_seconds < 0) {
         LOG_ERROR("error: completed_ttl_seconds must be non-negative");
         return false;
@@ -364,6 +384,7 @@ std::string SDSvrParams::to_string() const {
         << "  listen_ip: " << listen_ip << ",\n"
         << "  listen_port: \"" << listen_port << "\",\n"
         << "  max_pending_jobs: " << max_pending_jobs << ",\n"
+        << "  max_generation_pixels: " << max_generation_pixels << ",\n"
         << "  completed_ttl_seconds: " << completed_ttl_seconds << ",\n"
         << "  weight_residency_ttl: " << weight_residency_ttl << ",\n"
         << "  serve_html_path: \"" << serve_html_path << "\",\n"

@@ -19,8 +19,10 @@ For each representative shape, create a `BackendProbeCase`:
   operator-specific values. It runs after allocation, outside timed execution.
   Both variants must receive equivalent logical inputs.
 - Default output validation requires matching shapes and contiguous F32 outputs,
-  checks finiteness, and applies absolute and relative tolerances. Supply
-  `compare` for other output types or validation rules.
+  checks finiteness, and applies absolute and relative tolerances. If
+  `BackendProbeOptions::max_nmse` is greater than zero, it instead accepts a
+  normalized mean squared error up to that limit, as the Vulkan convolution probe
+  does. Supply `compare` for other output types or validation rules.
 
 Graphs must be safe to execute repeatedly without modifying their inputs.
 `BackendProbeGraph` owns its GGML context and buffer, so all return paths release

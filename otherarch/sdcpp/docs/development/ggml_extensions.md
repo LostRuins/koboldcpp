@@ -170,6 +170,15 @@ CPU kernels and fusion rules live in `src/core/cpu/`, with registration collecte
 in `cpu/registration.cpp`. CUDA-style and Vulkan implementations live in their
 respective backend directories.
 
+`sd.audio_activation1d.v1` fuses BigVGAN's 2x upsampling, SnakeBeta, and
+2x downsampling on CUDA, HIP, and MUSA. The kernel processes contiguous
+F32 audio in ggml `[time, channels]` order with one alpha and beta per channel.
+Both filters have 12 taps. The upsampling filter uses F32 and the downsampling
+filter accepts F16 or F32. The fused path keeps intermediate samples in F32,
+so results can differ from the separate convolutions that use F16 im2col.
+Unsupported inputs, other backends, and upstream ggml builds use the
+original graph.
+
 `sd.i8_lora_merge.v1` takes an INT8 weight, its F32 scale tensor, and an F32 LoRA
 delta. It rotates the delta when the checkpoint uses convrot, adds it in the
 stored weight's basis, and packs a status word, the new scales, and the INT8
@@ -236,6 +245,14 @@ requires contiguous position encoding and, when present, weights. The non-affine
 fusion uses 64-channel F32 inputs and split-half RoPE. Copy fusion uses workspace
 when the destination overlaps an input. These registrations do not require
 CUTLASS. The old CUDA/HIP/MUSA RoPE dispatch is removed.
+
+The CUDA `sd.qkv_rms_rope.v1` kernel reads contiguous F32 projections shaped
+`[3*D, heads, tokens]` and writes three contiguous `[D*heads, tokens]` planes.
+Each half warp loads 16 four-channel groups for Q or K, so this layout requires
+`D = 64` and a 16-byte aligned projection. The two halves reduce independently
+using the native vectorized RMSNorm order. A single warp applies split-half
+RoPE to both and copies V. Unsupported layouts and `GGML_CUDA_DISABLE_FUSION=1`
+use the regular graph with the same projection.
 
 Shared CUDA-style kernels live in `src/core/cuda/` and are compiled separately
 for each enabled runtime. `SD_CUDA_NAMESPACE` expands to `sd_cuda`, `sd_hip`, or
@@ -322,6 +339,11 @@ small-row policy, Stream-K scheduling, Ada column bands, and separate scaling
 order. The same extension matches `GEMM -> SwiGLU [-> ConvRot]` and row
 concatenation for custom GEMM nodes. Weight scales remain explicit
 inputs, including the gate/up scale permutation recorded on every SwiGLU launch.
+For biased packed SwiGLU, the scale permutation kernel also pairs bias values
+in a second array. The epilogue adds each bias after rescaling and before
+activation. This fusion honors `GGML_CUDA_DISABLE_FUSION`.
+Bias-free plans keep the original epilogue and scale-only packing.
+
 Two independent INT8 GEMMs sharing a quantized input can also fuse with split
 SwiGLU. A paired-column iterator reads the separate gate/up weight allocations,
 and the GEMM epilogue writes only the activated output. Both intermediate
@@ -347,6 +369,26 @@ or hipBLAS directly. HIP retains the existing architecture eligibility policy;
 MUSA does not advertise INT8 BLAS support and uses scheduler fallback for GEMM.
 Standalone ConvRot kernels are compiled for all three runtimes. CUTLASS
 implementations remain CUDA-specific.
+
+`src/core/cuda/hip_wmma_i8.cu` handles packed, bias-free INT8 projections
+on wave32 devices with RDNA3, RDNA3.5 or RDNA4 integer WMMA. It packs 64-row
+panels of activations and weights into scheduler workspace. Each wave keeps
+its 64-by-64 tile of INT32 sums in registers and applies both scales before
+writing FP32 output. The kernel can also apply an indexed residual or pair
+gate and up columns for SwiGLU followed by H256 ConvRot. In the latter case
+the tensor allocator stores the activated half and the next launch uses the
+same rotation order as the fused HIP path.
+
+On gfx11, both halves of a wave read the same 16-byte K fragment. The
+packer interleaves weight rows so the even and odd accumulator rows map
+to consecutive output columns in each lane. On gfx12, each half reads
+eight bytes from each of two K fragments. Both layouts use the same
+panel space, output scales and epilogues.
+
+The fast path requires a multiple of 64 input channels and 128 output
+channels. It pads incomplete row tiles internally. Unsupported layouts,
+possible accumulator overflow and panels exceeding the original INT32
+workspace budget retain the existing HIP implementation.
 
 `src/core/cuda/i8_gated_residual.cu` implements
 `INT8 GEMM -> [Scale] -> Mul(gate) -> Add(residual) -> [Concat]` as a registered
@@ -460,12 +502,62 @@ CUDA VMM so native scratch addresses remain valid for the backend lifetime;
 legacy scratch pools retain the existing fragment path. HIP and MUSA do not yet
 provide this plan executor. sd.cpp's CUDA registrations opt in to reusable replay.
 
+## HIP WMMA attention
+
+Wave32 on gfx11 and gfx12 can pack K/V for 64- and 128-channel heads
+when both sequence lengths reach 1536. This threshold was measured on
+gfx12 and has not been tuned on gfx11. Each 16x16 tile is stored once.
+On gfx11, both half-waves read the two halves of each row. Wave32 packs
+FP16 probabilities before exchanging them between half-waves. Both the
+V-only transpose and the K/V packer interleave V channels so each lane
+can write contiguous output channels without changing the softmax key
+order. Wave64 DirectK keeps V in natural channel order and remaps rows
+when loading them. Both architectures can fold the FP32 V
+conversion and scaling into packing, apply the output scale and write
+the input panels for a compatible fused projection.
+
+The 256- and 320-channel Wave32 kernels schedule QK and PV in groups of
+two fragments to limit register pressure. When the query and accumulator
+fragments would exceed 192 VGPRs per lane, the block stages Q in shared
+memory on gfx11, or half of Q on gfx12. The first K barrier also makes
+these Q rows visible. Each output still sees the original reduction order.
+
+On gfx11 and gfx12, `hip_attention_wave64.cu` processes longer sequences.
+Each wave shares K and V loads across 16-row query tiles. DirectK uses
+two tiles on gfx11. Packed K/V uses three on gfx12, where each operand
+fragment occupies fewer registers.
+The two halves exchange the running softmax subtotal to keep the wave32
+addition order. Only the upper half has the final sum, so it must broadcast
+that sum before any tail queries exit.
+
+On gfx11, the kernel reads K directly and folds V conversion and scaling
+into the transpose, so only V needs scratch space. It stages Q in 16 KiB
+of shared memory per workgroup, permutes K and V rows for interleaved
+accumulators and restores token order when replicating the probabilities.
+On gfx12 it reads packed K/V and keeps Q in registers.
+
+This kernel uses eight 16-channel fragments and four 16-key fragments.
+Both sequence lengths must reach 8192, a crossover measured on gfx12.
+Shorter sequences, other head widths, fused output projections and devices
+without the compiled wave64 instruction keep the existing path.
+
 ## HIP WMMA projections
 
-On gfx12, FP16 and BF16 weights share graph matching, panel packing and
-FP32 accumulation. The weight type selects the input conversion and WMMA
-instruction. Both projections of a fused SwiGLU must use the same type.
-Explicit precision settings and unsupported layouts retain the native path.
+On gfx11 and gfx12, FP16 and BF16 projections share graph matching, panel
+storage, K traversal and FP32 accumulation. The weight type selects the
+input conversion and WMMA instruction. Both projections of a fused SwiGLU
+must use the same type. Explicit precision settings and unsupported layouts
+retain the native path.
+
+On gfx11, the weight packer interleaves rows for the even/odd accumulator
+layout. Both half-waves read each complete operand without duplicating
+panels in memory. Only gfx12 prefetches the next panel, since the wider
+gfx11 fragments increase register pressure. On gfx11 the epilogue rounds
+each projection to the weight type before widening it to FP32, matching
+ggml's GEMM output precision. When a down projection cannot consume packed
+input, hipBLAS writes the FP16 or BF16 result into the retired input panel
+on gfx11. A separate kernel widens it to FP32. On gfx12 hipBLAS writes
+FP32 directly.
 
 `hip_wmma.cu` handles wide projections, including indexed modulation and
 residuals. A fused attention output packs directly into the input format
@@ -478,6 +570,22 @@ the same fast SiLU arithmetic as the original FP16 fusion. Other paths
 round the product to FP32 before narrowing it. These projections can reuse
 [packed weights during tiled decoding](weights.md) and do not capture
 temporary cache addresses in reusable graphs.
+
+### HIP projections using hipBLAS
+
+On gfx11 and gfx12, `bf16.cu` also matches FP16 weights for the
+`RMSNorm -> Mul -> Mul -> Add -> MatMul` and two-input
+`SwiGLU -> [Scale] -> MatMul` fusions. The normalization can feed both
+gate and up projections when they share the same input. All projections
+in a match must use the same weight type. Standalone gate and up tensors
+remain FP32. On gfx11 the fused FP16 projections return half precision,
+so SwiGLU widens those results before computing the activation.
+
+`swiglu_f16.cu` handles both FP16 and BF16 weights for
+`MatMul -> Bias -> SwiGLU -> MatMul` on these devices. It reuses the
+activation buffer for the packed hidden state. When the final output
+overlaps its weight, the first projection buffer holds the result until
+the down projection finishes. Compatible WMMA bias fusions take priority.
 
 ## Vulkan execution services
 
@@ -545,13 +653,50 @@ arithmetic, and cooperative-matrix properties; shape selection stays in sd.cpp.
 Shader variants preserve the former tiling and compilation policy, including
 SwiGLU, residual, row-concatenation, and modulation paths. Kernels use public
 Vulkan dispatch, buffer, copy, and workspace services without private backend
-headers. Vulkan currently handles packed group-256 activations with separate
-weight scales; unsupported custom nodes fall back to CPU.
+headers. Vulkan handles packed group-256 activations with separate weight
+scales. The AMD INT8 kernel also accepts unpadded INT8 activations
+with a separate FP32 scale per row for supported tiles and K values that
+cannot overflow the INT32 accumulator. Unsupported custom nodes fall back to CPU.
 
-AMD CM1 supports indexed residuals for BF16 and bias-free INT8 projections.
+The Vulkan host code and shaders share the layout definitions in
+`src/core/vulkan/shaders/wmma_layout.h` and `convrot_layout.h`. The WMMA
+matrix dimensions and subgroup width determine the fragment size. The
+number of fragments per wave and waves per workgroup determine the tile
+shape. Check the matrix properties, subgroup support and shared memory
+on the device before selecting a tile. For INT8 with signed byte inputs,
+the worst product is 16384, so K must fit in `INT32_MAX / 16384`.
+
+The Wave32 ConvRot shader fuses rotation and INT8 quantization with SwiGLU,
+SiTU, GELU, scale with bias, SiLU times a second input, or sigmoid times a
+second input. SwiGLU and SiTU accept two inputs or a packed input with
+either gate order. Rowwise quantization skips the rotation. Both paths
+require complete 256-element groups for fusion. Eight subgroups process
+eight groups per pass. The single-pass variant retains up to 64 values per
+lane and skips unused groups in the final pass. Wider rows use two passes.
+
+ConvRot can also follow RMSNorm with or without a weight vector and
+modulation. The fused kernel stores one FP32 row and two FP32 reduction
+values per thread in shared memory. The device limit determines the
+maximum row width. On AMD, LayerNorm uses the native Vulkan reduction to
+preserve variance rounding. Its following multiply or modulation can still
+fuse with ConvRot and quantization. Other devices require a whole number
+of pairs of 512-column passes for fused LayerNorm.
+
+When the INT8 projection itself can apply SwiGLU, it writes only the
+activated half of the channels. A separate dispatch performs ConvRot and
+quantization, since the scale depends on all projection tiles in the row.
+
+AMD CM1 supports indexed residuals for FP16, BF16 and bias-free INT8 projections.
 NV cooperative matrix 2 supports them for bias-free INT8 projections. The gate
 comes from the token's row in the strided modulation table. The product
 rounds before the residual addition, matching the standalone operator.
+
+AMD CM1 attention accepts batched Q, K and V with a contiguous channel
+dimension. Token, head and batch strides are in scalar elements. The
+strides must preserve four-element Q loads and, for unpacked K, the
+four- or eight-element loads used by its staging path. The packer reads
+individual elements of V and tiled K. Each batch uses separate packed
+planes. A contiguous mask can repeat over heads and batches.
 
 The AMD CM1 attention kernels can pack K and transposed V into contiguous
 16×16 fragments, avoiding repeated staging of K in shared memory. A startup
@@ -563,17 +708,44 @@ allocation size, with an aligned offset for K. Other configurations retain
 V-only packing. The tiled kernel can also apply a following scalar
 multiplication when writing its output.
 
-On devices that also pass the Wave64 fragment probe, the packed K/V path
+The probe also recognizes replicated inputs with interleaved accumulators
+on RDNA3 and RDNA3.5. These layouts read K directly and pack only transposed V.
+Both paths can convert a strided FP32 V while packing and apply the output
+scale while storing. Drivers exposing eight logical input elements with
+interleaved accumulators use cooperative loads from packed K/V on Wave32.
+The Wave32 packer interleaves V rows for these accumulators so each lane
+can store consecutive output channels. If the estimated fragment storage
+exceeds 256 vector registers per lane, the kernel stages all replicated Q
+fragments or half of the packed Q fragments in shared memory. The query
+tile shrinks by whole waves as needed to fit alongside K. For an even
+number of staged-path channel tiles, the Wave32 shader processes pairs of
+fragments per key tile while preserving the order of each accumulation.
+
+For a single-use FP32 V scale and permutation, the packer can read the
+original strides and apply the scale before converting to FP16. This can
+also eliminate a preceding contiguous copy. When an output scale, view,
+reshape and biased FP16 or BF16 projection follow attention, the kernel
+rounds directly into the projection input in workspace. Its range must be
+aligned and fit alongside the packed V and any packed K.
+
+On devices that also pass the corresponding Wave64 fragment probe, attention
 processes two 16-row query tiles per subgroup. Both tiles reuse the same K
-and V fragments. Each lane holds four elements. To preserve the Wave32
+and V fragments. Each lane holds four accumulator elements. To preserve the Wave32
 summation order, the two halves of the wave pass a running softmax sum
 back and forth after every four additions. The upper half holds the final
 denominator and broadcasts it once per row before normalization.
-Other supported layouts and masked inputs keep the Wave32 kernel.
+For replicated inputs, the workgroup stages 128 FP16 query rows in shared
+memory. A permutation of K rows keeps even and odd keys in Wave32 summation
+order. The probability exchange restores token order before multiplication
+by V. Masked inputs and devices without the required Wave64 layout or
+shared memory keep the Wave32 kernel.
 
-The AMD INT8 and BF16 CM1 kernels use 128×128 projection tiles by default.
+The AMD INT8 CM1 kernel uses 128×128 projection tiles by default.
+Devices supporting Wave32 can use a 64×64 tile with two waves for
+fewer than 128 rows or widths divisible by 64 but not by 128. The shared shader uses the subgroup
+width for panel loads and tail stores.
 For matrices with at least 2048 rows and a projection width divisible by
-256, the four-vector kernels can use 256×256 tiles. Eight Wave64 subgroups
+256, the four-vector kernel can use 256×256 tiles. Eight Wave64 subgroups
 each compute 128×64 values. This requires 512 workgroup invocations and
 48 KiB of shared memory (56 KiB for INT8 SwiGLU). Four adjacent row tiles
 reuse the same weights. The kernels mask partial token rows.
@@ -585,26 +757,47 @@ groups eight tiles at 2048 rows and above, interleaving 16 rows for a
 2 KiB aligned INT8 row stride and two rows otherwise.
 
 `src/core/vulkan/bf16.cpp` registers a preferred `MUL_MAT` kernel on AMD
-devices that support Wave64 and 16×16×16 KHR cooperative matrices with BF16
-inputs and FP32 accumulation. The extension packs contiguous FP32 activations
-into BF16 plan workspace and multiplies them by contiguous BF16 weights.
-For reduction dimensions divisible by 2048, BF16 keeps the eight-vector
-kernel with 128×128 tiles.
-The reduction dimension must be divisible by 32 and the output width by 128.
-Small matrices, batched operations, requests for FP32 activation precision,
+devices that support Wave64 and 16×16×16 KHR cooperative matrices. The
+extension packs contiguous FP32 activations into the weight type in plan
+workspace. BF16 uses FP32 accumulation. FP16 uses FP16 accumulation by
+default and selects the FP32 accumulator variant for an explicit FP32
+accumulation request. Each combination requires matching device matrix
+properties. Both FP32 accumulator variants use the same panel sizes and
+epilogues. The standard tiles have 128 rows and 128 or 256 projection
+columns. The two-wave 64×64 tile handles narrower widths and short rows.
+The reduction dimension must be divisible by 32 and the output width by 64.
+Fused projections with at least one 16-row fragment can use smaller grids
+below the native split-K threshold of 2048. The kernels consume the original
+weight buffers and pack only activations.
+Other small matrices, batched operations, requests for FP32 activation precision,
 and devices without the required features keep the native ggml path.
 
 When a packed SwiGLU consumes the projection exclusively, each wave pairs
 the gate and up columns and applies SiLU to the gate in FP32 registers.
 The workgroup stores a half-width tile directly, skipping the full projection
-buffer. If a compatible BF16 down projection is the sole consumer of
-SwiGLU, the kernel rounds the FP32 result directly into BF16 workspace
-for that projection. Split inputs and swapped gates keep the separate
-operators.
+buffer. If a down projection with matching weight and accumulator types
+is the sole consumer of SwiGLU, the kernel rounds the FP32 result directly
+into workspace for that projection. An optional scale without bias is
+applied before rounding.
+
+Two adjacent bias-free projections of the same input can also feed
+SwiGLU. Each must have a single consumer, the same shape, weight type
+and accumulator type. The kernel reads separate weight buffers and
+shares the activation panel. If the two projections cannot be paired,
+the down projection can still combine two contiguous FP32 inputs
+during packing. Swapped gates retain the separate path.
+
+RMSNorm and weight multiplication can pack the projection input directly.
+The packer also handles a following modulation, indexed modulation or
+per-channel multiplication followed by a full-size residual addition.
+The normalized input can feed both projections of a paired SwiGLU.
+The plain RMSNorm packer retains at most 32 values per thread, covering
+up to 16384 columns.
 
 Vulkan fuses RMSNorm, weight multiplication and modulation when the native
-reduction uses 512 threads and the row fits in 12 iterations (257–6144
-columns). The host and shaders share these bounds in `shaders/rms_limits.h`.
+reduction uses 512 threads (more than 256 columns). The shader uses
+12, 16 or 32 iterations and a runtime loop for wider rows. The host and
+shaders share these bounds in `shaders/rms_limits.h`.
 Full subgroups of 32 or 64 lanes with arithmetic support use a subgroup
 reduction. Other devices use a shared-memory tree reduction. A separate
 Vulkan fusion combines a per-channel gate and residual addition for contiguous
@@ -658,7 +851,20 @@ FP32 accumulator layouts before registering SageAttention and INT8 attention.
 `sage_pack.comp` packs strided inputs into scheduler workspace. When a
 contiguous query view follows a fusible RMSNorm, multiply and RoPE chain,
 the RoPE shader writes INT8 queries and their scales directly into that
-workspace. Other graphs keep the separate query pack. `sage_cm1.comp`
+workspace. On AMD, a second probe checks the Wave32 probability operand
+independently for INT8 attention and SageAttention1. Matching fragments
+pass probabilities in registers. With interleaved accumulators, the same
+shuffle as Flash Attention builds either eight consecutive values or a
+replicated group of sixteen. Other layouts use shared memory. For interleaved
+accumulators the packer groups even and odd key scales separately and the
+kernel permutes V rows in shared memory for consecutive output channels.
+
+On matching AMD layouts a single-use RMSNorm, multiply, RoPE and view
+chain can also pack K independently or together with Q. The first pass
+reduces rotated keys into eight partial sums per channel using the future
+V buffer. The second pass repeats the rotation, subtracts the mean and
+writes quantized rows. The existing fused RoPE layout covers 128 channels.
+Other graphs keep the separate input packs. `sage_cm1.comp`
 computes online softmax over 64 keys at a time. For INT8 PV it quantizes
 probabilities relative to each tile's maximum and subtracts 128 to use signed
 cooperative matrices. Adding 128 times the tile's quantized V column sums
@@ -695,13 +901,24 @@ output directly on the backend stream. The launch sequence is graph capture
 safe. HIP accepts unmasked layers up to head dimension 128 in SageAttention1,
 SageAttention2 (RDNA4 only) and INT8 modes.
 
-For RDNA4 SageAttention2, the HIP scheduler can fuse two single-use
+For INT8 and SageAttention1 on RDNA3, RDNA3.5 and RDNA4, and for SageAttention2 on RDNA4,
+the HIP scheduler can fuse two single-use
 `RMSNorm -> Mul -> split-half RoPE -> View` chains with the attention node.
 This path handles 128-channel F32 heads. It packs Q directly and recomputes
 rotated K after reducing its channel means, avoiding both rotated F32 buffers.
-The reduction uses the existing 512-token chunks and K workspace. The ordinary
-path remains available when a chain has another consumer, the layout is
-unsupported, or `GGML_CUDA_DISABLE_FUSION` is set to 1.
+INT8 and SageAttention1 can fuse K alone when a reshape breaks the Q chain.
+INT8 V statistics share the existing K workspace and 512-token reduction chunks.
+The ordinary path remains available for unsupported layouts, shared intermediates
+or when `GGML_CUDA_DISABLE_FUSION` is set to 1.
+
+The HIP INT8 attention kernel keeps the same 64-key quantization group on
+all three architectures. On gfx11 both INT8 and SageAttention1 exchange packed
+probabilities between half-waves and interleave V channels during transposition so the
+even and odd WMMA accumulators can write contiguous output channels.
+Both ordinary and fused rotary quantization store the even K scales
+followed by the odd scales in each 16-key tile on gfx11. Each half-wave
+can then load eight adjacent scales. Q scales and the key mask still
+use the original token order.
 
 The FP8 value packer reduces, transposes and quantizes F32 V in one pass for
 eligible grids. For strided sequences above 8192 and up to 16384 padded

@@ -125,7 +125,10 @@ sd_status_t sd_upscale(sd_upscaler_t* upscaler, const sd_upscale_opt_t* options,
         program.inputs.emplace("input_image", sd::dgl::Value::object(std::shared_ptr<sd_tensor_t>(sd_tensor_retain(input), sd_tensor_free)));
         auto value  = request.execute_program(program, config.post.repeats == 1 ? &upscaler->program : nullptr);
         auto result = std::make_unique<sd_result_t>();
-        sd::api::append_program_image(*result, value, program.source);
+        if (upscaler->context.execution.dry_run)
+            result->kind = SD_RESULT_IMAGE;
+        else
+            sd::api::append_program_image(*result, value, program.source);
         *out = result.release();
         return SD_STATUS_OK;
     },

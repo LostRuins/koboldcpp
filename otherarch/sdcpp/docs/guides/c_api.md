@@ -490,6 +490,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `diffusion_flash_attn` | `bool` | context |
 | `diffusion_model_path` | `string` | context |
 | `disable_prefetch` | `bool` | context |
+| `dry_run` | `bool` | context, upscaler. At creation, enable memory estimates only. Successful calls return a result of the requested kind with zero images or frames. Free it with `sd_result_free`. |
 | `disable_segmented_compute` | `bool` | context. Deprecated alias for `segmented_compute`: `true` is `off`, `false` is `auto`; `segmented_compute` wins if both are set |
 | `eager_load` | `bool` | context |
 | `embeddings` | `embeddings` | context |

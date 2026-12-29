@@ -16,11 +16,36 @@ fn fit_canvas(input, width, height, mode) {
     return tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = mode)
 }
 
+{% if flags.strength_as_noise_level %}
+// Strength is the noise level of the starting input instead of a share of the steps. The plan starts at its first sigma
+// at or below the sigma of that noise level and keeps at least its last step. The strength can change after rendering,
+// so its range is checked here. From 1 on the whole plan runs as with the default slicing, and the noise level is 0 so
+// that the target of diffusion models stays finite. The noise level is an F32 tensor so that it rounds like the plan.
+fn slice_sigmas_by_strength(sigmas, strength) {
+    count = tensor::numel(sigmas)
+    whole = math::round(tensor::threshold(tensor::vector([strength], dtype = "f32"), 1)[0])
+    level = tensor::vector([strength * (1 - whole)], dtype = "f32")
+    target = {{strength_sigma}}[0]
+    // The plan descends, so the index of that first sigma is the number of sigmas above the target. threshold() tests >=,
+    // so the negated values are tested against the negated target.
+    above = count - tensor::count_nonzero(tensor::threshold(tensor::affine(sigmas, scale = -1), -target))
+    kept = sigmas[math::min(above, count - 2) * (1 - whole):]
+{% if flags.force_first_sigma %}
+    // The target replaces the first sigma only if it lies above the second one, so the order is kept and a step remains,
+    // also when the plan ends above the target or the strength is 0. Otherwise the index list is empty.
+    forced = (1 - whole) * (1 - tensor::count_nonzero(tensor::threshold(kept[1:2], target)))
+    return tensor::index_fill(kept, axis = 0, indices = [0][:forced], value = target)
+{% else %}
+    return kept
+{% endif %}
+}
+{% else %}
 fn slice_sigmas_by_strength(sigmas, strength) {
     steps = tensor::numel(sigmas) - 1
     retained = math::min(math::floor(steps * strength) + 1, steps)
     return sigmas[steps - retained:]
 }
+{% endif %}
 
 {% if flags.layered %}
 fn decode_layer(index, args) {

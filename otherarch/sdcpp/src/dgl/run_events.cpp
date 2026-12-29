@@ -15,7 +15,7 @@ namespace sd::dgl {
     }
 
     void RunEvents::emit(const sd_generation_progress_t& progress) const {
-        if (callbacks_.progress)
+        if (callbacks_.progress && !parent_)
             callbacks_.progress(&progress, callbacks_.progress_data);
     }
 

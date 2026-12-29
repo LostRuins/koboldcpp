@@ -65,9 +65,12 @@ tree for the compatibility layer's private headers.
 
 WebP and WebM support are enabled by default. The library links `libwebp`,
 `libwebpdemux`, the WebP muxer and `libwebm`. These codecs are shared by
-DGL, the CLI and the server. The built-in WebM reader handles independent VP8
-frames, including older files with PCM16 audio. The built-in writer produces
-silent VP8 WebM. WebM with audio uses FFmpeg with Opus. AVI supports PCM16 audio.
+DGL, the CLI and the server. CMake builds the bundled codecs as static
+libraries even when sd.cpp or ggml is built as a shared library.
+
+The built-in WebM reader handles independent VP8
+frames with Opus audio, and older files with PCM16 audio. The built-in writer
+produces VP8 WebM with mono or stereo Opus audio. AVI supports PCM16 audio.
 See [DGL media input and output](dgl.md#media-input-and-output) for format and
 codec details.
 
@@ -86,6 +89,23 @@ mkdir build && cd build
 cmake .. -DSD_USE_SYSTEM_WEBP=ON -DSD_USE_SYSTEM_WEBM=ON
 cmake --build . --config Release
 ```
+
+### Opus audio
+
+`SD_OPUS` links `libopus` for WebM audio. It requires `SD_WEBM` and defaults to
+`ON` when the `thirdparty/opus` submodule is initialized. To use a system
+package, add `-DSD_OPUS=ON -DSD_USE_SYSTEM_OPUS=ON` to the CMake command
+above. Setting both options also enables Opus in a build directory that
+previously cached `SD_OPUS=OFF`.
+
+With `SD_OPUS=OFF`, reading Opus tracks or writing WebM with audio requires
+[FFmpeg](dgl.md#ffmpeg-fallback). The built-in reader can still read WebM
+files with PCM16 audio and no codec delay.
+
+When distributing binaries that include `libopus`, include its license notice.
+For bundled builds, use `thirdparty/opus/COPYING`. For system builds, use the
+notice shipped with the package or the `COPYING` file from the matching
+`libopus` source release.
 
 ## OpenSSL support
 
@@ -289,10 +309,12 @@ GPU driver. Native FP8 also requires `GL_EXT_float_e4m3` in `glslc` and
 `VK_EXT_shader_float8` with compatible cooperative matrices. Use `-v` to
 check the detected matrix shape and FP8 accumulation modes.
 
-Native BF16 matrix multiplication requires a `glslc` that supports
-`GL_EXT_bfloat16` and a GPU driver that exposes BF16 cooperative matrices.
+Native BF16 matrix multiplication requires a GPU driver that exposes BF16
+cooperative matrices. ggml compiles its Vulkan shaders on demand with Shaderc.
+The sd.cpp AMD BF16 kernel is compiled at build time and requires a `glslc`
+that supports `GL_EXT_bfloat16`.
 The Linux x86-64 and Windows x64 release builds use Vulkan SDK 1.4.328.1.
-If CMake reports `GL_EXT_bfloat16 not supported by glslc`, use a fresh build
+If CMake reports `GL_EXT_bfloat16 unavailable in glslc`, use a fresh build
 directory and pass `-DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK/bin/glslc"` with
 the SDK environment set up. Check the selected GPU in `sd-cli --list-devices`
 for `bf16: 1`. Builds without native support can still load BF16 weights.

@@ -49,6 +49,8 @@ struct DeviceMemoryRequest {
     bool release_only = false;
     // Protected weights a reclaim may release because the caller loads them again; not counted as missing.
     const std::vector<ggml_tensor*>* reloadable_params = nullptr;
+    // A dry-run layer split supplies only the weights planned for this backend.
+    bool planned_placement = false;
 
     // Runtime buffers only; the manager accounts for weights separately.
     size_t runtime_peak_bytes() const {

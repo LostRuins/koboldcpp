@@ -1,6 +1,7 @@
 #ifndef __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 #define __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 
+#include "core/dry_run.h"
 #include "core/pe_cache.h"
 #include "model/diffusion/qwen_image.hpp"
 
@@ -566,6 +567,10 @@ namespace Qwen {
                 };
                 return restore_trailing_singleton_dims(GGMLRunner::compute(build, n_threads, false), x.dim());
             };
+            std::optional<sd::DryRun::Fallback> fallback;
+            if (cache.mode != QwenImage21PrefixCache::Mode::NONE || has_cache_tensors()) {
+                fallback.emplace();
+            }
             auto result = run(cache);
             if (result.empty() && !flash_attn_used) {
                 // Casting an F16 cache back to F32 cannot recover its original values.
@@ -583,6 +588,7 @@ namespace Qwen {
                 free_cache_ctx_and_buffer();
                 prefix_cache_disabled = true;
                 LOG_WARN("Qwen Image 2.1: insufficient memory for prefix caching; retrying without it for this sampling run");
+                fallback.reset();
                 return run(QwenImage21PrefixCache{});
             }
             if (!result.empty() && cache.mode == QwenImage21PrefixCache::Mode::STORE) {

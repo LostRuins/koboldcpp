@@ -303,6 +303,7 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.boolean("diffusion_conv_direct", &sd::ContextConfig::diffusion_conv_direct);
     ctx.boolean("diffusion_flash_attn", &sd::ContextConfig::diffusion_flash_attn);
     ctx.boolean("disable_prefetch", &sd::ContextConfig::disable_prefetch);
+    ctx.for_operations(Context | Upscaler).boolean("dry_run", &sd::ContextConfig::dry_run);
     ctx.choice("segmented_compute", &sd::ContextConfig::segmented_compute, str_to_sd_segmented_compute, SD_SEGMENTED_COMPUTE_COUNT);
     // Deprecated alias for segmented_compute (true -> off, false -> auto), kept so existing
     // sd_opt_set_bool("disable_segmented_compute", ...) callers keep working.

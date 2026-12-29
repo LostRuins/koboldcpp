@@ -1308,6 +1308,18 @@ namespace sd::weights {
         return nullptr;
     }
 
+    std::string Residency::weights_key(ggml_tensor* tensor) const {
+        auto* param = resolve_param_tensor(tensor);
+        if (param == nullptr)
+            return {};
+        const auto* state = store_.tensor_index().at(param);
+        if (state->resource == nullptr)
+            return {};
+        if (state->component != ModelComponent::LoRA && !state->resource->shared_weights_key_.empty())
+            return state->resource->shared_weights_key_;
+        return "#" + std::to_string(state->resource->id);
+    }
+
     bool Residency::resolve(const std::vector<ggml_tensor*>& tensors,
                                                       std::vector<TensorState*>& required_states,
                                                       ggml_backend_t compute_backend) const {

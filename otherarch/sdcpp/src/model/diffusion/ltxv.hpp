@@ -979,8 +979,9 @@ namespace LTXV {
             auto av_ca_v2a_gate_noise_timestep =
                 std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_v2a_gate_adaln_single"])->forward(ctx, av_ca_v2a_gate_input).first;
 
-            auto mark_prelude = [](ggml_tensor* tensor, const char* name) {
-                sd::ggml_graph_cut::mark_graph_cut(tensor, "ltxav.prelude", name);
+            const std::string prelude = "ltxav.prelude";
+            auto mark_prelude         = [&](ggml_tensor* tensor, const char* name) {
+                sd::ggml_graph_cut::mark_graph_cut(tensor, prelude, name);
             };
             mark_prelude(vx, "vx");
             mark_prelude(ax, "ax");
@@ -1010,22 +1011,6 @@ namespace LTXV {
             retain_timestep(av_ca_a2v_gate_noise_timestep, "v_cross_gate");
             retain_timestep(av_ca_audio_scale_shift_timestep, "a_cross_scale_shift");
             retain_timestep(av_ca_v2a_gate_noise_timestep, "a_cross_gate");
-
-            // Graph cuts retain computed tensors. Materialize the shared RoPE inputs once
-            // so later segments can consume them without repeatedly uploading them.
-            auto retain_rope = [&](ggml_tensor* pe, const char* name) {
-                if (pe != nullptr && pe->buffer == nullptr) {
-                    if (pe->op == GGML_OP_NONE) {
-                        pe = ggml_dup(ctx->ggml_ctx, pe);
-                    }
-                    mark_prelude(pe, name);
-                }
-                return pe;
-            };
-            v_pe       = retain_rope(v_pe, "v_pe");
-            a_pe       = retain_rope(a_pe, "a_pe");
-            v_cross_pe = retain_rope(v_cross_pe, "v_cross_pe");
-            a_cross_pe = retain_rope(a_cross_pe, "a_cross_pe");
 
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<BasicAVTransformerBlock>(blocks["transformer_blocks." + std::to_string(i)]);

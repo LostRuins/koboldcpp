@@ -90,8 +90,11 @@ protected:
         int8_convrot_group_size = 0;
         auto weight_storage     = tensor_storage_map.find(prefix + "weight");
         w4_convrot_kind         = weight_storage != tensor_storage_map.end() ? weight_storage->second.w4_convrot_kind : 0;
-        enum ggml_type wtype    = get_type(prefix + "weight", tensor_storage_map, GGML_TYPE_F32);
-        if (!w4_convrot_kind && (in_features % ggml_blck_size(wtype) != 0 || force_f32)) {
+
+        const bool is_int8_tensorwise = weight_storage != tensor_storage_map.end() && weight_storage->second.is_int8_tensorwise;
+        const bool is_comfy_quant     = is_int8_tensorwise || w4_convrot_kind != 0;
+        enum ggml_type wtype          = get_type(prefix + "weight", tensor_storage_map, GGML_TYPE_F32);
+        if (!is_comfy_quant && (in_features % ggml_blck_size(wtype) != 0 || force_f32)) {
             wtype = GGML_TYPE_F32;
         }
         if (w4_convrot_kind) {
@@ -103,8 +106,7 @@ protected:
             enum ggml_type wtype = GGML_TYPE_F32;
             params["bias"]       = ggml_new_tensor_1d(ctx, wtype, out_features);
         }
-        const bool is_int8_tensorwise = weight_storage != tensor_storage_map.end() && weight_storage->second.is_int8_tensorwise;
-        auto weight_scale_storage     = tensor_storage_map.find(prefix + "weight_scale");
+        auto weight_scale_storage = tensor_storage_map.find(prefix + "weight_scale");
         if (weight_scale_storage != tensor_storage_map.end()) {
             const int64_t scale_nelements = weight_scale_elements(weight_scale_storage->second, out_features, prefix + "weight_scale");
             params["weight_scale"]        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
@@ -117,7 +119,7 @@ protected:
             params["weight_s_rel"] = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, in_features / 16, out_features);
 #endif
         }
-        if (is_int8_tensorwise || w4_convrot_kind) {
+        if (is_comfy_quant) {
             GGML_ASSERT(wtype == GGML_TYPE_I8);
             GGML_ASSERT(w4_convrot_kind == 2 || has_weight_scale);
             int8_convrot            = weight_storage->second.int8_convrot;

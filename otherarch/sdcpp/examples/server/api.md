@@ -367,7 +367,7 @@ uses `{"vae_format": "flux"}` and Qwen Image Edit 2511 uses
 
 Supported defaults:
 
-- Integer `width`/`height` (64–4096), `steps` (1–1000), `video_frames`
+- Integer `width`/`height` (64–16384), `steps` (1–1000), `video_frames`
   (1–4096), `fps` (1–240), `shifted_timestep` (0–1000), and
   `high_noise_steps` (1–1000 or -1 for automatic).
 - Numeric `cfg_scale`, `img_cfg_scale`, `distilled_guidance`, `flow_shift`,
@@ -926,12 +926,24 @@ Built-in entries include `None`, `Lanczos`, `Nearest`, `Latent`, `Latent (neares
 
 `limits`
 
+`limits.max_generation_pixels` reports the server's `--max-generation-pixels`
+setting (4096–67108864, default 33554432). The server checks width × height
+per image or video frame, independently of batch size and frame count.
+Each side must also fit `limits.max_width` and `limits.max_height` (both 16384).
+For example, 8192 × 4096 fits the default budget exactly.
+
+The server checks the base request and the hires target separately. For
+scale-based hires, it rounds each scaled dimension to the nearest pixel
+before multiplying. These checks use requested dimensions. Model alignment
+and learned upscalers can change the final output size.
+
 | Field | Type |
 | --- | --- |
 | `limits.min_width` | `integer` |
 | `limits.max_width` | `integer` |
 | `limits.min_height` | `integer` |
 | `limits.max_height` | `integer` |
+| `limits.max_generation_pixels` | `integer` |
 | `limits.max_batch_count` | `integer` |
 | `limits.max_queue_size` | `integer` |
 
@@ -1690,7 +1702,7 @@ Output format behavior:
 - `output_format` defaults to the first available video format
 - `webp` means animated WebP
 - `avi` means MJPG AVI
-- `webm` uses built-in WebM support when available and otherwise requires FFmpeg
+- `webm` uses built-in WebM support when available and otherwise requires FFmpeg; audio also needs a build with Opus support or FFmpeg
 - `mp4` uses FFmpeg and returns fragmented H.264/AAC MP4
 
 ### Result Payload

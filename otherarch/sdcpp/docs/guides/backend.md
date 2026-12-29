@@ -196,8 +196,27 @@ With `--mmap`, device-backed mappings count toward these budgets at their full
 mapped-file size, once per device buffer even when multiple parameter blocks
 share it. Mappings retained in the loader cache continue to count.
 
-Auto-fit plans with whole-component weight sizes and a compute reserve of
-2 GiB for `diffusion` and `te` and 1 GiB for other components. Components keep
+Auto-fit first dry-runs the graph when at least one component can move to
+another discrete GPU with a positive budget. Each model call builds and
+measures its compute graph without allocating compute buffers or writing
+outputs. The plan counts the weights the component reads and reserves its
+peak compute memory, including live caches, plus 128 MiB. When the weights
+and that peak exceed the GPU's budget, the reserve uses the largest graph
+segment, including its live caches. GPU tiled VAE decoding includes the rolling
+window in the estimate and falls back to host tiling if it does not fit.
+For layer splits, the plan reports compute memory per backend and reserves
+the largest per-device peak plus headroom on each participating GPU.
+When neither the whole graph nor its segments
+fit, calls with a fallback, such as VAE tiling, take it as execution would; other
+calls keep their full measurement. LoRA variants count toward their base component.
+Components the dry run does not reach keep their whole weight size and a
+reserve of 2 GiB for `diffusion` and `te` and 1 GiB for other components.
+The placement plan includes cached models first loaded inside an iteration
+during measurement. If automatic measurement stops early, the defaults also
+serve as minimum reserves for partially measured components. An explicit
+`--dry-run` reports an error if it cannot obtain a graph estimate after
+trying available fallbacks. With `-v`, the plan prints the measured sizes
+and how long the dry run took. Components keep
 their runtime backend as their params backend; weights that do not fit move to
 RAM, then disk, as described in [weight residency](#weight-residency). When the
 main GPU and the RAM available for weights cannot hold all weights, components

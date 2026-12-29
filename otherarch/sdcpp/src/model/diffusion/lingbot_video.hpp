@@ -574,6 +574,8 @@ namespace LingBotVideo {
             ctx->expand_graph(temb6);
 
             sd::ggml_graph_cut::mark_graph_cut(hidden_states, "lingbot_video.prelude", "hidden_states");
+            sd::ggml_graph_cut::mark_graph_cut(t_emb, "lingbot_video.prelude", "t_emb");
+            sd::ggml_graph_cut::mark_graph_cut(temb6, "lingbot_video.prelude", "temb6");
 
             for (int i = 0; i < config.depth; i++) {
                 auto block    = std::dynamic_pointer_cast<LingBotVideoBlock>(blocks["blocks." + std::to_string(i)]);

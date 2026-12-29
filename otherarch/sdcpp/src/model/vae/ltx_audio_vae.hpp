@@ -597,10 +597,12 @@ namespace LTXV {
 
     struct SnakeBeta1D : public UnaryBlock {
         int64_t channels;
-        float eps = 1e-9f;
 
         explicit SnakeBeta1D(int64_t channels)
             : channels(channels) {}
+
+        ggml_tensor* alpha_param() { return params["alpha"]; }
+        ggml_tensor* beta_param() { return params["beta"]; }
 
         void init_params(ggml_context* ctx,
                          const String2TensorStorage& tensor_storage_map = {},
@@ -618,21 +620,17 @@ namespace LTXV {
             beta             = ggml_reshape_4d(ctx->ggml_ctx, beta, 1, beta->ne[0], 1, 1);
             auto oscillation = ggml_sin(ctx->ggml_ctx, ggml_mul(ctx->ggml_ctx, x, alpha));
             oscillation      = ggml_mul(ctx->ggml_ctx, oscillation, oscillation);
-            auto eps_tensor  = ggml_ext_scale(ctx, ggml_ext_ones(ctx, 1, 1, 1, 1), eps);
+            auto eps_tensor  = ggml_ext_scale(ctx, ggml_ext_ones(ctx, 1, 1, 1, 1), SDAudioActivation1D::eps);
             oscillation      = ggml_div(ctx->ggml_ctx, oscillation, ggml_add(ctx->ggml_ctx, beta, eps_tensor));
             return ggml_add(ctx->ggml_ctx, x, oscillation);
         }
     };
 
     struct Activation1D : public GGMLBlock {
-        int64_t channels;
-        int up_ratio         = 2;
-        int down_ratio       = 2;
-        int up_kernel_size   = 12;
-        int down_kernel_size = 12;
+        static constexpr int ratio = SDAudioActivation1D::ratio;
+        static constexpr int taps  = SDAudioActivation1D::taps;
 
-        explicit Activation1D(int64_t channels)
-            : channels(channels) {
+        explicit Activation1D(int64_t channels) {
             blocks["act"] = std::make_shared<SnakeBeta1D>(channels);
         }
 
@@ -640,8 +638,8 @@ namespace LTXV {
                          const String2TensorStorage& tensor_storage_map = {},
                          const std::string prefix                       = "") override {
             ggml_type down_type                 = audio_conv_weight_type(get_type(prefix + "downsample.lowpass.filter", tensor_storage_map, GGML_TYPE_F16));
-            params["downsample.lowpass.filter"] = ggml_new_tensor_3d(ctx, down_type, down_kernel_size, 1, 1);
-            params["upsample.filter"]           = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, up_kernel_size, 1, 1);
+            params["downsample.lowpass.filter"] = ggml_new_tensor_3d(ctx, down_type, taps, 1, 1);
+            params["upsample.filter"]           = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, taps, 1, 1);
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
@@ -649,21 +647,28 @@ namespace LTXV {
             auto up_filter   = params["upsample.filter"];
             auto down_filter = params["downsample.lowpass.filter"];
 
-            int up_pad       = up_kernel_size / up_ratio - 1;
-            int up_pad_left  = up_pad * up_ratio + (up_kernel_size - up_ratio) / 2;
-            int up_pad_right = up_pad * up_ratio + (up_kernel_size - up_ratio + 1) / 2;
+#ifndef SD_USE_UPSTREAM_GGML
+            if (ctx->backend) {
+                sd_ggml_register_extensions(ctx->backend);
+                ggml_tensor* inputs[] = {ggml_is_contiguous(x) ? x : ggml_cont(ctx->ggml_ctx, x),
+                                         up_filter, down_filter, act->alpha_param(), act->beta_param()};
+                auto fused            = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_audio_activation1d_op(), inputs, 5, nullptr);
+                if (fused && ggml_backend_supports_op(ctx->backend, fused)) {
+                    return fused;
+                }
+            }
+#endif
 
-            x = replicate_pad_1d(ctx, x, up_pad, up_pad);
-            x = depthwise_conv_transpose1d(ctx, x, up_filter, up_ratio);
-            x = ggml_ext_slice(ctx, x, 0, up_pad_left, x->ne[0] - up_pad_right);
+            constexpr int up_pad = taps / ratio - 1;
+            constexpr int crop   = up_pad * ratio + (taps - ratio) / 2;
+            x                    = replicate_pad_1d(ctx, x, up_pad, up_pad);
+            x                    = depthwise_conv_transpose1d(ctx, x, up_filter, ratio);
+            x                    = ggml_ext_slice(ctx, x, 0, crop, x->ne[0] - crop);
 
             x = act->forward(ctx, x);
 
-            int down_pad_left  = down_kernel_size / 2 - (down_kernel_size % 2 == 0 ? 1 : 0);
-            int down_pad_right = down_kernel_size / 2;
-            x                  = replicate_pad_1d(ctx, x, down_pad_left, down_pad_right);
-            x                  = depthwise_conv1d(ctx, x, down_filter, down_ratio, 0);
-            return x;
+            x = replicate_pad_1d(ctx, x, taps / 2 - 1, taps / 2);
+            return depthwise_conv1d(ctx, x, down_filter, ratio, 0);
         }
     };
 

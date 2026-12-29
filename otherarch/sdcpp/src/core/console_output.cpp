@@ -713,6 +713,7 @@ static void sd_log_dispatch(sd_log_level_t level, const std::string& origin, con
 }
 
 static thread_local bool verbose_to_debug = false;
+static thread_local bool all_to_debug     = false;
 
 sd::ScopedVerboseToDebug::ScopedVerboseToDebug()
     : previous_(std::exchange(verbose_to_debug, true)) {}
@@ -721,8 +722,15 @@ sd::ScopedVerboseToDebug::~ScopedVerboseToDebug() {
     verbose_to_debug = previous_;
 }
 
+sd::ScopedLogsToDebug::ScopedLogsToDebug()
+    : previous_(std::exchange(all_to_debug, true)) {}
+
+sd::ScopedLogsToDebug::~ScopedLogsToDebug() {
+    all_to_debug = previous_;
+}
+
 void log_printf(sd_log_level_t level, const char* file, int line, const char* format, ...) {
-    if (level == SD_LOG_VERBOSE && verbose_to_debug)
+    if (all_to_debug || (level == SD_LOG_VERBOSE && verbose_to_debug))
         level = SD_LOG_DEBUG;
     va_list args;
     va_start(args, format);

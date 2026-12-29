@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <exception>
+#include <stdexcept>
 #include <utility>
 
+#include "core/dry_run.h"
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_runner.h"
@@ -164,6 +166,12 @@ bool GGMLRunner::runner_start() {
 
 void GGMLRunner::runner_end() {
     GGML_ASSERT(!graph_active_);
+    if (sd::DryRun::active() != nullptr) {
+        execution_session_.end_dry_run();
+        free_compute_ctx();
+        compute_ctx_buffer_.reset();
+        return;
+    }
     execution_engine_->end(execution_session_);
     token_tile_hint_.reset();
     free_compute_ctx();
@@ -303,7 +311,9 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute_with_token_tiles(
         capacity_failure_recoverable = recoverable_scope.saved || next != 0;
         auto result                  = compute([&] { return build_graph(rows); }, n_threads, false);
         if (last_compute_status_ == GGML_STATUS_SUCCESS) {
-            token_tile_hint_ = TokenTileHint{shape_key, budget, rows};
+            if (sd::DryRun::active() == nullptr) {
+                token_tile_hint_ = TokenTileHint{shape_key, budget, rows};
+            }
             return result;
         }
         if (last_compute_failure_ != sd::AllocStatus::DeviceAllocFailed || next == 0) {
@@ -326,7 +336,8 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         LOG_ERROR("%s does not support reentrant graph execution", get_desc().c_str());
         return std::nullopt;
     }
-    if (!runner_start()) {
+    auto* dry_run = sd::DryRun::active();
+    if (!dry_run && !runner_start()) {
         runner_end();
         return std::nullopt;
     }
@@ -339,6 +350,9 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
             }
         }
     } runner_guard{*this, auto_runner_end};
+    if (dry_run) {
+        return dry_run_compute(*dry_run, get_graph, no_return, read_outputs);
+    }
     graph_active_ = true;
     bool success  = false;
     struct GraphEndGuard {
@@ -386,6 +400,64 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         LOG_ERROR("%s graph submission failed: %s", get_desc().c_str(), error.what());
     }
     return std::nullopt;
+}
+
+std::optional<sd::Tensor<float>> GGMLRunner::dry_run_compute(sd::DryRun& dry_run,
+                                                             get_graph_cb_t get_graph,
+                                                             bool no_return,
+                                                             const std::function<bool()>& read_outputs) {
+    graph_active_ = true;
+    struct GraphEndGuard {
+        GGMLRunner& runner;
+        ~GraphEndGuard() {
+            runner.execution_session_.cache().graph_end(false);
+            runner.free_compute_ctx();
+            runner.graph_active_ = false;
+        }
+    } graph_guard{*this};
+    // A measurement only reports a capacity failure to callers with a fallback; see
+    // sd::DryRun::Fallback. Failures a real run would not have stop the dry run instead, since
+    // a caller may not handle them. Graph builders can decline a graph, as in a real run.
+    auto stop = [&](const char* reason) {
+        throw std::runtime_error(get_desc() + " dry run " + reason);
+    };
+    ggml_cgraph* graph = nullptr;
+    if (!prepare_compute_graph(get_graph, &graph)) {
+        return std::nullopt;
+    }
+    params_tensor_set_dirty_ = true;
+    rebuild_params_tensor_set();
+    sd::ComputeTask task;
+    task.description                  = get_desc();
+    task.graph                        = graph;
+    task.output                       = no_return ? nullptr : ggml_get_tensor(compute_ctx, final_result_name.c_str());
+    task.weights                      = collect_used_param_tensors(graph);
+    task.inputs                       = backend_tensor_data_map;
+    task.n_threads                    = 1;
+    task.no_return                    = no_return;
+    task.capacity_failure_recoverable = capacity_failure_recoverable;
+    auto result                       = execution_engine_->dry_run(execution_session_, task, dry_run);
+    last_compute_status_              = result.status;
+    last_compute_failure_             = result.failure;
+    if (result.status != GGML_STATUS_SUCCESS) {
+        if (result.failure == sd::AllocStatus::DeviceAllocFailed) {
+            return std::nullopt;
+        }
+        if (result.failure == sd::AllocStatus::AllocFailed) {
+            stop("could not measure graph memory");
+        }
+        stop("failed");
+    }
+    if (read_outputs && !read_outputs()) {
+        last_compute_status_ = GGML_STATUS_FAILED;
+        return std::nullopt;
+    }
+    if (!no_return && (task.output == nullptr || task.output->type != GGML_TYPE_F32)) {
+        stop("has no F32 output");
+    }
+    auto output = sd::make_sd_tensor_from_ggml<float>(task.output);
+    execution_session_.cache().dry_run_end(graph);
+    return output;
 }
 
 void GGMLRunner::set_graph_cut_layer_split_enabled(bool enabled) {

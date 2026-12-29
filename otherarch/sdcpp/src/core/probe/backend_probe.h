@@ -18,6 +18,9 @@ struct BackendProbeOptions {
     double min_improvement       = 0.05;
     float absolute_tolerance     = 0.001f;
     float relative_tolerance     = 0.02f;
+    // When > 0, the outputs match if their normalized mean squared error (test-backend-ops' NMSE) is at most this,
+    // instead of every element within absolute_tolerance + relative_tolerance * |reference|.
+    double max_nmse = 0.;
 };
 
 class BackendProbeGraph {

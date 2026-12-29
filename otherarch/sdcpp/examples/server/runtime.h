@@ -15,6 +15,10 @@
 
 using json = nlohmann::json;
 
+constexpr int k_min_generation_dimension      = 64;
+constexpr int k_max_generation_dimension      = 16384;
+constexpr int k_default_max_generation_pixels = 32 * 1024 * 1024;
+
 struct ArgOptions;
 struct SDContextParams;
 struct AsyncJobManager;
@@ -26,6 +30,7 @@ struct SDSvrParams {
     std::string listen_ip     = "127.0.0.1";
     int listen_port           = 8368;
     int max_pending_jobs      = 64;
+    int max_generation_pixels = k_default_max_generation_pixels;
     int completed_ttl_seconds = 600;
     int weight_residency_ttl  = -1;
     std::string serve_html_path;
@@ -44,6 +49,7 @@ struct SDSvrParams {
     ArgOptions get_options();
     void add_access_options(ArgOptions& options, const std::vector<ArgOptions>& groups);
     bool validate();
+    bool validate_generation_dimensions(const SDGenerationParams& params, std::string& error_message) const;
     bool resolve_and_validate();
     std::string to_string() const;
 
@@ -120,8 +126,7 @@ public:
     PromptImageCallbackGuard& operator=(const PromptImageCallbackGuard&) = delete;
 };
 
-constexpr int k_max_generation_dimension = 4096;
-constexpr int k_max_adetailer_steps      = 100;
+constexpr int k_max_adetailer_steps = 100;
 
 bool validate_server_img_gen_request(const ServerRuntime& runtime,
                                      const ImgGenJobRequest& request,

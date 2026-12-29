@@ -150,6 +150,9 @@ namespace sd::dgl {
         } else if (key == "auto_fit") {
             if (!parse_strict_bool(value, auto_fit_))
                 throw std::runtime_error("auto_fit expects a boolean");
+        } else if (key == "dry_run") {
+            if (!parse_strict_bool(value, dry_run))
+                throw std::runtime_error("dry_run expects a boolean");
         } else if (key == "batched_cfg") {
             bool enabled;
             if (!parse_strict_bool(value, enabled))

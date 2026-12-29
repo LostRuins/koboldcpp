@@ -126,6 +126,13 @@ void i64_to_i32_vec(int64_t* src, int32_t* dst, int64_t n) {
     }
 }
 
+// ggml_quantize_chunk() asserts on any other type, such as the integer types and f8_e5m2.
+static bool can_convert_to_type(ggml_type type) {
+    const ggml_type_traits* traits = ggml_get_type_traits(type);
+    return type == GGML_TYPE_F32 ||
+           (traits->to_float != nullptr && (traits->is_quantized || traits->from_float_ref != nullptr));
+}
+
 void convert_tensor(void* src,
                     ggml_type src_type,
                     void* dst,
@@ -137,6 +144,9 @@ void convert_tensor(void* src,
     if (src_type == dst_type) {
         size_t nbytes = n * ggml_type_size(src_type) / ggml_blck_size(src_type);
         memcpy(((char*)dst), ((char*)src), nbytes);
+    } else if (!can_convert_to_type(dst_type)) {
+        throw std::runtime_error(sd_format("conversion from %s to %s is not supported",
+                                           ggml_type_name(src_type), ggml_type_name(dst_type)));
     } else if (src_type == GGML_TYPE_F32) {
         if (dst_type == GGML_TYPE_F16) {
             ggml_fp32_to_fp16_row((float*)src, (ggml_fp16_t*)dst, n);
@@ -1563,13 +1573,19 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         }
                         std::string processed_name = convert_tensor_name(tensor_storage.name, imatrix_version);
                         std::vector<float> imatrix = get_imatrix_collector().get_values(processed_name);
-                        convert_tensor((void*)target_buf,
-                                       tensor_storage.type,
-                                       convert_buf,
-                                       dst_tensor->type,
-                                       (int)tensor_storage.nelements() / (int)tensor_storage.ne[0],
-                                       (int)tensor_storage.ne[0],
-                                       std::move(imatrix));
+                        try {
+                            convert_tensor((void*)target_buf,
+                                           tensor_storage.type,
+                                           convert_buf,
+                                           dst_tensor->type,
+                                           (int)tensor_storage.nelements() / (int)tensor_storage.ne[0],
+                                           (int)tensor_storage.ne[0],
+                                           std::move(imatrix));
+                        } catch (const std::exception& e) {
+                            LOG_ERROR("failed to convert tensor '%s': %s", tensor_storage.name.c_str(), e.what());
+                            failed = true;
+                            break;
+                        }
                     } else {
                         convert_buf = target_buf;
                     }

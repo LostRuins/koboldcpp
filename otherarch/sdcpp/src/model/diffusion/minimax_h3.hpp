@@ -1091,10 +1091,6 @@ namespace MiniMaxH3 {
                                         curve_fractions);
             sd::ggml_graph_cut::mark_graph_cut(t_emb, "minimax_h3.prelude", "t_emb");
             auto pe = build_rope(ctx, position_ids);
-            if (modulation_indices) {
-                modulation_indices = ggml_cont(ctx->ggml_ctx, modulation_indices);
-                sd::ggml_graph_cut::mark_graph_cut(modulation_indices, "minimax_h3.prelude", "modulation_indices");
-            }
             for (int64_t i = 0; i < config.num_layers; ++i) {
                 const auto name = "blocks." + std::to_string(i);
                 auto block      = std::dynamic_pointer_cast<TransformerBlock>(blocks[name]);
