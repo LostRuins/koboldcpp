@@ -532,6 +532,27 @@ The reduction dimension must be divisible by 32 and the output width by 128.
 Small matrices, batched operations, requests for FP32 activation precision,
 and devices without the required features keep the native ggml path.
 
+When a packed SwiGLU consumes the projection exclusively, each wave pairs
+the gate and up columns and applies SiLU to the gate in FP32 registers.
+The workgroup stores a 128×64 tile directly, skipping the full projection
+buffer. Split inputs and swapped gates keep the separate operators.
+
+The Vulkan RMSNorm fusion handles 5376-column inputs on devices with
+subgroup arithmetic and full subgroups of 32 or 64 lanes. Each 512-thread
+workgroup reduces one row before applying the affine weight and modulation. A separate
+Vulkan fusion combines a per-channel gate and residual addition for contiguous
+FP32 matrices. It rounds the product before adding the residual. All three
+fusions honor `GGML_VK_DISABLE_FUSION` and retain intermediate outputs when
+another consumer needs them.
+
+For untiled MiniMax H3 blocks, the Vulkan path probes both indexed
+operators with the current sequence length and table layout. Each token
+selects one row of a compact, strided modulation table. RMSNorm can fuse
+the scale and shift lookup, and the gated residual reads its gate from
+the same layout. This keeps the sequence together through the projections
+without expanding the tables to one row per token. Unsupported layouts
+and tiled attention keep the per-span path.
+
 ## SageAttention
 
 The `ggml_ext_sage_attn` entry point is declared and implemented in sd.cpp's

@@ -29,9 +29,9 @@ var {
     # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cpu"
     # @input {"type":"integer","label":"Width"}
-    width = 1024
+    width = 2048
     # @input {"type":"integer","label":"Height"}
-    height = 1024
+    height = 2048
 
     # @input {"type":"sampler","label":"Method"}
     method = "euler"

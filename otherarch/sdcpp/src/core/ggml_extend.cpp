@@ -483,6 +483,26 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
     return x;
 }
 
+// True if the backend supports every node of the graph that produces root. The walk stops at x and w.
+static bool ggml_ext_graph_supported(ggml_backend_t backend, ggml_tensor* root, ggml_tensor* x, ggml_tensor* w) {
+    std::vector<ggml_tensor*> nodes{root};
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        auto node = nodes[i];
+        if (node == x || node == w) {
+            continue;
+        }
+        if (!ggml_backend_supports_op(backend, node)) {
+            return false;
+        }
+        for (auto source : node->src) {
+            if (source != nullptr) {
+                nodes.push_back(source);
+            }
+        }
+    }
+    return true;
+}
+
 ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
                               ggml_tensor* x,
                               ggml_tensor* w,
@@ -504,10 +524,44 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
     auto ctx     = runner_ctx->ggml_ctx;
     auto backend = runner_ctx->backend;
     if (allow_conv2d && w->ne[2] == 1 && x->ne[2] == 1 && x->ne[3] == IC && p2 == 0) {
-        auto x2 = ggml_reshape_4d(ctx, ggml_ext_cont(runner_ctx, x), x->ne[0], x->ne[1], IC, 1);
-        auto w2 = ggml_reshape_4d(ctx, w, w->ne[0], w->ne[1], IC, w->ne[3] / IC);
-        x2      = ggml_ext_conv_2d(runner_ctx, x2, w2, b, s0, s1, p0, p1, d0, d1, runner_ctx->conv2d_direct_enabled, false, false, scale);
-        return ggml_reshape_4d(ctx, x2, x2->ne[0], x2->ne[1], 1, w->ne[3] / IC);
+        const int64_t OC = w->ne[3] / IC;
+        auto w2          = ggml_reshape_4d(ctx, w, w->ne[0], w->ne[1], IC, OC);
+        auto conv_2d     = [&](ggml_tensor* input, int pad_h) {
+            input = ggml_reshape_4d(ctx, ggml_ext_cont(runner_ctx, input), input->ne[0], input->ne[1], IC, 1);
+            return ggml_ext_conv_2d(runner_ctx, input, w2, b, s0, s1, p0, pad_h, d0, d1, runner_ctx->conv2d_direct_enabled, false, false, scale);
+        };
+        // Take the full-frame 2D convolution only if the backend supports the whole graph.
+        auto full = conv_2d(x, p1);
+        if (backend == nullptr || ggml_ext_graph_supported(backend, full, x, w)) {
+            return ggml_reshape_4d(ctx, full, full->ne[0], full->ne[1], 1, OC);
+        }
+        // Otherwise bound the im2col storage with strips of output rows. Every strip keeps the
+        // exact convolution halo, so the result equals the full-frame convolution.
+        const int64_t kh_eff          = d1 * (w->ne[1] - 1) + 1;
+        const int64_t oh              = (x->ne[1] + 2 * p1 - kh_eff) / s1 + 1;
+        const int64_t ow              = full->ne[0];
+        const int64_t row_bytes       = ow * IC * w->ne[0] * w->ne[1] * 2;
+        const int64_t max_patch_bytes = 256LL * 1024 * 1024;
+        const int64_t rows            = std::max<int64_t>(1, max_patch_bytes / row_bytes);
+        if (rows < oh) {
+            std::vector<ggml_tensor*> strips;
+            for (int64_t y = 0; y < oh; y += rows) {
+                const int64_t end = std::min(oh, y + rows);
+                const int64_t top = y * s1 - p1, bottom = (end - 1) * s1 - p1 + kh_eff;
+                auto strip        = ggml_ext_slice(runner_ctx, x, 1, std::max<int64_t>(0, top), std::min(x->ne[1], bottom), false);
+                strip             = ggml_ext_pad_ext(runner_ctx, strip, 0, 0, int(std::max<int64_t>(0, -top)),
+                                                     int(std::max<int64_t>(0, bottom - x->ne[1])), 0, 0, 0, 0);
+                strips.push_back(conv_2d(strip, 0));
+            }
+            if (backend == nullptr || ggml_ext_graph_supported(backend, strips[0], x, w)) {
+                auto output = ggml_ext_zeros(runner_ctx, ow, oh, 1, OC);
+                for (size_t i = 0; i < strips.size(); ++i) {
+                    auto strip = ggml_reshape_4d(ctx, strips[i], strips[i]->ne[0], strips[i]->ne[1], 1, OC);
+                    output     = ggml_set_inplace(ctx, output, strip, output->nb[1], output->nb[2], output->nb[3], i * rows * output->nb[1]);
+                }
+                return output;
+            }
+        }
     }
     if (scale != 1.f) {
         x = ggml_ext_scale(runner_ctx, x, scale);
@@ -534,21 +588,7 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
         auto convolution = ggml_conv_3d(ctx, w, x, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
         if (backend != nullptr) {
             // im2col can support large buffers that its reshape/GEMM consumers cannot.
-            std::vector<ggml_tensor*> nodes{convolution};
-            bool supported = true;
-            for (size_t i = 0; i < nodes.size() && supported; ++i) {
-                auto node = nodes[i];
-                if (node == x || node == w) {
-                    continue;
-                }
-                supported = ggml_backend_supports_op(backend, node);
-                for (auto source : node->src) {
-                    if (source != nullptr) {
-                        nodes.push_back(source);
-                    }
-                }
-            }
-            if (!supported) {
+            if (!ggml_ext_graph_supported(backend, convolution, x, w)) {
                 int64_t OC    = w->ne[3] / IC;
                 int64_t N     = x->ne[3] / IC;
                 auto fallback = ggml_conv_3d_direct(ctx, w, x, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);

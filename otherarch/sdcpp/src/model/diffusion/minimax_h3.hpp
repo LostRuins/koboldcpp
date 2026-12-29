@@ -671,8 +671,8 @@ namespace MiniMaxH3 {
 
 #ifndef SD_USE_UPSTREAM_GGML
             if (modulation_indices) {
-                // Keep the six compact tables outside the projection chains. CUDA
-                // can then consume their row lookups in the quantizer and epilogue.
+                // Keep the six compact tables outside the projection chains so
+                // fused kernels can look up the modulation row directly.
                 ctx->expand_graph(x);
                 ggml_tensor* tables[6];
                 const size_t row_bytes = config.hidden_size * sizeof(float);
@@ -1576,8 +1576,30 @@ namespace MiniMaxH3 {
             auto runner_ctx                 = get_context(graph);
             ggml_tensor* modulation_indices = nullptr;
 #ifndef SD_USE_UPSTREAM_GGML
-            if (!token_indices && sd_backend_is_cuda_family(runner_ctx.backend)) {
-                const int64_t tokens = static_cast<int64_t>(layout.positions.size() / 3);
+            const int64_t tokens  = static_cast<int64_t>(layout.positions.size() / 3);
+            auto supports_indexed = [&]() {
+                if (sd_backend_is_cuda_family(runner_ctx.backend))
+                    return true;
+                if (!sd_backend_is(runner_ctx.backend, "Vulkan"))
+                    return false;
+                const std::unique_ptr<ggml_context, decltype(&ggml_free)> probe(
+                    ggml_init({6 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+                if (!probe)
+                    return false;
+                auto c     = probe.get();
+                auto x     = ggml_new_tensor_2d(c, GGML_TYPE_F32, config.hidden_size, tokens);
+                auto ids   = ggml_new_tensor_1d(c, GGML_TYPE_I32, tokens);
+                auto mods  = ggml_new_tensor_2d(c, GGML_TYPE_F32, 6 * config.hidden_size, 3 * layout.timesteps.size());
+                auto table = ggml_view_2d(c, mods, config.hidden_size, mods->ne[1], mods->nb[1], x->nb[1]);
+                for (bool residual : {false, true}) {
+                    ggml_tensor* inputs[] = {x, table, residual ? x : table, ids};
+                    auto op               = ggml_ext_op_create(c, sd_ggml_indexed_modulation_op(residual), inputs, 4, nullptr);
+                    if (!op || !ggml_backend_supports_op(runner_ctx.backend, op))
+                        return false;
+                }
+                return true;
+            };
+            if (!token_indices && supports_indexed()) {
                 std::vector<int32_t> indices(tokens);
                 for (const auto& span : layout.segments) {
                     GGML_ASSERT(span.start >= 0 && span.start <= span.end && span.end <= tokens &&

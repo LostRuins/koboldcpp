@@ -253,7 +253,7 @@ copy. The runner queues the current segment's computation before filling the
 slots for the next segment. If it cannot allocate staging memory, uploads
 from pageable RAM may block.
 
-When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute. On devices that support asynchronous transfer, the runner can upload weights for the next segment with parameters while the current segment computes. No opt-in streaming flag is required.
+When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom — or when `--segmented-compute on` is set — it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute. On devices that support asynchronous transfer, the runner can upload weights for the next segment with parameters while the current segment computes. No opt-in streaming flag is required.
 
 During segmented execution, `Weights ready` shows how far the graph can run
 in order with weights already prepared or available for compute. Each graph
@@ -290,11 +290,11 @@ weights and workspace still checks the managed budget.
 - `--max-vram <GiB>` optionally lowers the live-memory limit. A positive value is a managed per-device budget, `0` uses the device's current free memory without an explicit budget, and a negative value snapshots free memory at startup while reserving that many GiB (`--max-vram -1` reserves about 1 GiB). Driver contexts and unrelated external allocations remain outside the managed budget.
 - `--max-ram <GiB>` caps host memory used by managed weight buffers in `sd-cli` and `sd-server`, including DGL runs. Use a nonnegative value. `0` disables the explicit cap. Temporary compute buffers are outside this budget.
 - `--disable-prefetch` disables asynchronous weight prefetch while retaining synchronous loading, eviction, and segmented execution.
-- `--disable-segmented-compute` forces monolithic graph execution for diagnostics or compatibility, even when the automatic memory check would select segments.
+- `--segmented-compute auto|on|off` (default `auto`) controls segmented execution: `auto` preserves the memory-based selection, `on` runs graphs with cut markers segment by segment even when the whole graph fits in memory, and `off` forces monolithic graph execution for diagnostics or compatibility. Each segment is a separate GPU submission, which may help long-running jobs (for example multi-megapixel diffusion steps on AMD Vulkan) stay under driver watchdog timeouts, but does not guarantee it — an individual segment may still exceed the timeout, and raising the driver timeout remains an alternative; `on` can be slower than monolithic execution. `on` selects a segmented plan only when a valid multi-segment cut plan exists, execution is on a device rather than CPU, and the session uses a single backend; otherwise execution remains monolithic.
 
 Single-device monolithic execution also reclaims unpinned weight replicas before
 loading weights or allocating compute workspace, including graphs without cut
-markers and runs with `--disable-segmented-compute`. It still respects the managed
+markers and runs with `--segmented-compute off`. It still respects the managed
 device budget and fails if the graph cannot fit after reclamation.
 
 Segment completion releases active workspace use while retaining the runner's

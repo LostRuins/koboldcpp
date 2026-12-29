@@ -303,7 +303,12 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.boolean("diffusion_conv_direct", &sd::ContextConfig::diffusion_conv_direct);
     ctx.boolean("diffusion_flash_attn", &sd::ContextConfig::diffusion_flash_attn);
     ctx.boolean("disable_prefetch", &sd::ContextConfig::disable_prefetch);
-    ctx.boolean("disable_segmented_compute", &sd::ContextConfig::disable_segmented_compute);
+    ctx.choice("segmented_compute", &sd::ContextConfig::segmented_compute, str_to_sd_segmented_compute, SD_SEGMENTED_COMPUTE_COUNT);
+    // Deprecated alias for segmented_compute (true -> off, false -> auto), kept so existing
+    // sd_opt_set_bool("disable_segmented_compute", ...) callers keep working.
+    specs.push_back(parameter<bool>("disable_segmented_compute", ParamType::Bool, Context, [](const bool& value, sd::OptConfig& config) {
+        config.context.segmented_compute = value ? SD_SEGMENTED_COMPUTE_OFF : SD_SEGMENTED_COMPUTE_AUTO;
+    }));
     ctx.boolean("eager_load", &sd::ContextConfig::eager_load);
     ctx.array("embeddings", &sd::ContextConfig::embeddings, &sd::ContextConfig::embedding_count);
     ctx.string("embeddings_connectors_path", &sd::ContextConfig::embeddings_connectors_path);

@@ -62,8 +62,8 @@ namespace sd {
         size_t logged_segment_count_ = 0;
         bool started_                = false;
         bool executing_              = false;
-        bool segmented_compute_      = false;
-        bool prefetch_enabled_       = false;
+        enum sd_segmented_compute_t segmented_compute_ = SD_SEGMENTED_COMPUTE_AUTO;
+        bool prefetch_enabled_                         = false;
 
         size_t resident_bytes(ggml_backend_t backend) const;
         uintptr_t owner_id() const { return reinterpret_cast<uintptr_t>(this); }
@@ -75,7 +75,8 @@ namespace sd {
 
         RunnerCache& cache() { return cache_; }
         bool started() const { return started_; }
-        bool can_segment_graph() const { return segmented_compute_ && extra_backends_.empty(); }
+        bool can_segment_graph() const { return segmented_compute_ != SD_SEGMENTED_COMPUTE_OFF && extra_backends_.empty(); }
+        bool segmented_compute_forced() const { return segmented_compute_ == SD_SEGMENTED_COMPUTE_ON; }
         size_t compute_bytes() const { return workspace_.bytes(backend_); }
         size_t max_backend_bytes() const { return max_backend_bytes_; }
         void clear_plan_cache() { plan_cache_.graph_cut_plans.clear(); }

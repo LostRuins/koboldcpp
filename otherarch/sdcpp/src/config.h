@@ -114,7 +114,7 @@ namespace sd {
         bool auto_fit{};
         const char* rpc_servers{};
         const char* model_args{};
-        bool disable_segmented_compute{};  // Force monolithic graph execution even when automatic graph cutting would fit memory better
+        enum sd_segmented_compute_t segmented_compute{};  // auto: memory-based selection; on: force segmented execution when supported; off: monolithic execution
         bool batched_cfg{};                // Run the conditional and unconditional CFG branches in one batched UNet forward when supported
         float linear_scale{};              // Override linear input scaling; 0 keeps the model default
         float attn_scale{};                // Override flash-attention K/V scaling; 0 keeps the model default

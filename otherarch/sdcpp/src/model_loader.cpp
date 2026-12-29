@@ -994,7 +994,7 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
         if (enable_mmap && !is_zip) {
             sd::require_file_access(file_path, SD_DGL_FILE_READ_MODEL);
             LOG_VERBOSE("using mmap for I/O");
-            std::unique_ptr<MmapWrapper> mmapped = MmapWrapper::create(file_path, writable_mmap);
+            auto mmapped = MmapWrapper::create(file_path, writable_mmap ? MmapWrapper::Mode::CopyOnWrite : MmapWrapper::Mode::ReadOnly);
             if (mmapped) {
                 uint8_t* mmap_data             = static_cast<uint8_t*>(mmapped->writable_data());
                 ggml_backend_buffer_t buf_mmap = ggml_backend_cpu_buffer_from_ptr(mmap_data, mmapped->size());
@@ -1032,6 +1032,83 @@ static size_t mmap_required_alignment(ggml_type type, bool device_buffer) {
     return ggml_is_quantized(type) ? 4 : ggml_type_size(type);
 }
 
+static const DeviceMmapRange* find_device_range(const ModelFileData& fdata, ggml_backend_dev_t device, size_t offset, size_t size) {
+    auto ranges = fdata.device_mmap_ranges.find(device);
+    if (ranges == fdata.device_mmap_ranges.end()) {
+        return nullptr;
+    }
+    for (const auto& range : ranges->second) {
+        if (offset >= range.first && offset + size <= range.last) {
+            return &range;
+        }
+    }
+    return nullptr;
+}
+
+// Wraps the parts of the file that hold these tensors in device buffers. A device buffer makes
+// everything it covers resident on that device, so the tensors in between, which are copied or
+// belong to another component, are left out. A device maps whole pages, so the ranges are
+// page-aligned: the buffer size, which counts against --max-vram, is then what is mapped.
+static void map_device_ranges(ModelFileData& fdata,
+                              ggml_backend_dev_t device,
+                              const std::vector<std::pair<const TensorStorage*, ggml_tensor*>>& tensors) {
+    struct Range {
+        size_t first;
+        size_t last;
+        size_t max_tensor_size;
+    };
+    const size_t page_size = MmapWrapper::page_size();
+    const size_t file_size = fdata.mmapped->size();
+    std::vector<Range> ranges;
+    for (const auto& [tensor_storage, dst_tensor] : tensors) {
+        const size_t offset = tensor_storage->offset;
+        const size_t size   = tensor_storage->nbytes();
+        if (find_device_range(fdata, device, offset, size) == nullptr) {
+            const size_t first = offset / page_size * page_size;
+            const size_t last  = (offset + size + page_size - 1) / page_size * page_size;
+            ranges.push_back({first, std::min(last, file_size), size});
+        }
+    }
+    if (ranges.empty()) {
+        return;
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) { return a.first < b.first; });
+
+    std::vector<Range> merged;
+    for (const Range& range : ranges) {
+        if (!merged.empty() && range.first <= merged.back().last) {
+            merged.back().last            = std::max(merged.back().last, range.last);
+            merged.back().max_tensor_size = std::max(merged.back().max_tensor_size, range.max_tensor_size);
+        } else {
+            merged.push_back(range);
+        }
+    }
+
+    uint8_t* file_data  = static_cast<uint8_t*>(fdata.mmapped->writable_data());
+    size_t mapped_bytes = 0;
+    size_t mapped_count = 0;
+    for (const Range& range : merged) {
+        ggml_backend_buffer_t buf = sd_backend_dev_buffer_from_host_ptr(device,
+                                                                        file_data + range.first,
+                                                                        range.last - range.first,
+                                                                        range.max_tensor_size);
+        if (buf == nullptr) {
+            LOG_WARN("mmap: %s cannot map %.2f MB of '%s', loading the rest instead",
+                     ggml_backend_dev_name(device), (range.last - range.first) / (1024.0 * 1024.0), fdata.path.c_str());
+            break;
+        }
+        fdata.device_mmap_ranges[device].push_back(
+            {range.first, range.last, range.max_tensor_size, std::shared_ptr<struct ggml_backend_buffer>(buf, ggml_backend_buffer_free)});
+        mapped_bytes += range.last - range.first;
+        mapped_count++;
+    }
+    if (mapped_count > 0) {
+        LOG_INFO("mmap: mapped %.2f of %.2f MB of '%s' in %zu range(s) for %s",
+                 mapped_bytes / (1024.0 * 1024.0), fdata.mmapped->size() / (1024.0 * 1024.0),
+                 fdata.path.c_str(), mapped_count, ggml_backend_dev_name(device));
+    }
+}
+
 std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
                                                        std::set<std::string> ignore_tensors,
                                                        bool writable_mmap,
@@ -1048,6 +1125,7 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
     std::vector<MmapTensorStore> result;
     uint64_t mapped_bytes = 0;
     size_t mapped_tensors = 0;
+    size_t mapped_files   = 0;
 
     LOG_VERBOSE("memory-mapping tensors...");
 
@@ -1057,44 +1135,10 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
         if (!fdata.mmbuffer)
             continue;
 
-        // Wrapped on first use: a device buffer makes the whole file resident on that device.
-        std::shared_ptr<struct ggml_backend_buffer> file_buffer = device == nullptr ? fdata.mmbuffer : nullptr;
-        bool file_unmappable                                    = false;
-
-        auto buffer_for_file = [&]() -> ggml_backend_buffer_t {
-            if (file_buffer || file_unmappable) {
-                return file_buffer.get();
-            }
-            auto cached = fdata.device_mmbuffers.find(device);
-            if (cached != fdata.device_mmbuffers.end()) {
-                file_buffer = cached->second;
-                return file_buffer.get();
-            }
-            size_t max_tensor_size = 0;
-            for (const auto& ts : fdata.tensors) {
-                max_tensor_size = std::max(max_tensor_size, static_cast<size_t>(ts.nbytes()));
-            }
-            ggml_backend_buffer_t buf = sd_backend_dev_buffer_from_host_ptr(device,
-                                                                            fdata.mmapped->writable_data(),
-                                                                            fdata.mmapped->size(),
-                                                                            max_tensor_size);
-            if (buf == nullptr) {
-                LOG_WARN("mmap: %s cannot map '%s', loading it instead",
-                         ggml_backend_dev_name(device), fdata.path.c_str());
-                file_unmappable = true;
-                return nullptr;
-            }
-            LOG_INFO("mmap: mapped '%s' for %s", fdata.path.c_str(), ggml_backend_dev_name(device));
-            file_buffer                    = std::shared_ptr<struct ggml_backend_buffer>(buf, ggml_backend_buffer_free);
-            fdata.device_mmbuffers[device] = file_buffer;
-            return file_buffer.get();
-        };
-
         const std::vector<TensorStorage>& file_tensors = fdata.tensors;
 
-        size_t file_mapped_bytes   = 0;
-        size_t file_mapped_tensors = 0;
-        size_t misaligned_tensors  = 0;
+        std::vector<std::pair<const TensorStorage*, ggml_tensor*>> mappable;
+        size_t misaligned_tensors = 0;
 
         for (const auto& tensor_storage : file_tensors) {
             const std::string& name = tensor_storage.name;
@@ -1148,16 +1192,7 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
                 continue;
             }
 
-            ggml_backend_buffer_t buf_mmap = buffer_for_file();
-            if (buf_mmap == nullptr) {
-                break;
-            }
-            uint8_t* mmap_data = static_cast<uint8_t*>(ggml_backend_buffer_get_base(buf_mmap));
-            dst_tensor->buffer = buf_mmap;
-            dst_tensor->data   = mmap_data + tensor_offset;
-
-            file_mapped_bytes += tensor_size;
-            file_mapped_tensors++;
+            mappable.emplace_back(&tensor_storage, dst_tensor);
         }
 
         if (misaligned_tensors > 0) {
@@ -1165,10 +1200,33 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
                      misaligned_tensors, fdata.path.c_str());
         }
 
-        if (file_mapped_bytes > 0) {
-            mapped_tensors += file_mapped_tensors;
-            mapped_bytes += file_mapped_bytes;
-            result.push_back({fdata.mmapped, file_buffer});
+        if (device != nullptr) {
+            map_device_ranges(fdata, device, mappable);
+        }
+
+        std::set<ggml_backend_buffer_t> used_buffers;
+        for (const auto& [tensor_storage, dst_tensor] : mappable) {
+            const size_t tensor_size                           = tensor_storage->nbytes();
+            std::shared_ptr<struct ggml_backend_buffer> buffer = fdata.mmbuffer;
+            if (device != nullptr) {
+                const DeviceMmapRange* range = find_device_range(fdata, device, tensor_storage->offset, tensor_size);
+                if (range == nullptr || tensor_size > range->max_tensor_size) {
+                    // let load_tensors copy it
+                    continue;
+                }
+                buffer = range->buffer;
+            }
+            dst_tensor->buffer = buffer.get();
+            dst_tensor->data   = static_cast<uint8_t*>(fdata.mmapped->writable_data()) + tensor_storage->offset;
+
+            mapped_bytes += tensor_size;
+            mapped_tensors++;
+            if (used_buffers.insert(buffer.get()).second) {
+                result.push_back({fdata.mmapped, buffer});
+            }
+        }
+        if (!used_buffers.empty()) {
+            mapped_files++;
         }
     }
 
@@ -1177,7 +1235,7 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
 
     LOG_INFO("memory-mapped %zu tensors in %zu files (%.2f MB), taking %.2fs",
              mapped_tensors,
-             result.size(),
+             mapped_files,
              mapped_bytes / (1024.0 * 1024.0),
              duration_ms / 1000.0);
 
@@ -1187,8 +1245,10 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
 std::vector<ggml_backend_buffer_t> ModelLoader::get_device_mmap_buffers() const {
     std::vector<ggml_backend_buffer_t> buffers;
     for (const auto& fdata : file_data) {
-        for (const auto& entry : fdata.device_mmbuffers) {
-            buffers.push_back(entry.second.get());
+        for (const auto& entry : fdata.device_mmap_ranges) {
+            for (const auto& range : entry.second) {
+                buffers.push_back(range.buffer.get());
+            }
         }
     }
     return buffers;
@@ -1196,8 +1256,11 @@ std::vector<ggml_backend_buffer_t> ModelLoader::get_device_mmap_buffers() const 
 
 static bool file_has_mmap_buffer(const ModelFileData& file, ggml_backend_buffer_t buffer) {
     return buffer && (buffer == file.mmbuffer.get() ||
-                      std::any_of(file.device_mmbuffers.begin(), file.device_mmbuffers.end(),
-                                  [buffer](const auto& entry) { return entry.second.get() == buffer; }));
+                      std::any_of(file.device_mmap_ranges.begin(), file.device_mmap_ranges.end(),
+                                  [buffer](const auto& entry) {
+                                      return std::any_of(entry.second.begin(), entry.second.end(),
+                                                         [buffer](const auto& range) { return range.buffer.get() == buffer; });
+                                  }));
 }
 
 bool ModelLoader::is_mmap_buffer(ggml_backend_buffer_t buffer) const {
@@ -1283,6 +1346,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
         bool is_zip = fdata.is_zip;
 
         std::shared_ptr<MmapWrapper> mmapped = fdata.mmapped;
+        if (!mmapped && enable_mmap && target_tensor_names && !is_zip) {
+            mmapped = MmapWrapper::create(file_path, MmapWrapper::Mode::OnDemand);
+        }
 
         int n_threads = is_zip ? 1 : std::min(num_threads_to_use, (int)tensors_to_process.size());
         if (n_threads < 1) {

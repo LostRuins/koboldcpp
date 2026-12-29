@@ -33,8 +33,9 @@ namespace sd::api {
             execution.set("linear_type", settings.linear_type);
         execution.set("conditioning_cache_size", std::to_string(settings.conditioning_cache_size));
         for (const auto& [key, enabled] : std::map<std::string, bool>{
-                 {"auto_fit", settings.auto_fit}, {"batched_cfg", settings.batched_cfg}, {"enable_mmap", settings.enable_mmap}, {"eager_load", settings.eager_load}, {"disable_prefetch", settings.disable_prefetch}, {"disable_segmented_compute", settings.disable_segmented_compute}})
+                 {"auto_fit", settings.auto_fit}, {"batched_cfg", settings.batched_cfg}, {"enable_mmap", settings.enable_mmap}, {"eager_load", settings.eager_load}, {"disable_prefetch", settings.disable_prefetch}})
             execution.set(key, enabled ? "true" : "false");
+        execution.set("segmented_compute", sd_segmented_compute_name(settings.segmented_compute));
         if (settings.max_vram && *settings.max_vram)
             execution.set("max_vram", settings.max_vram);
         if (settings.max_ram && *settings.max_ram)

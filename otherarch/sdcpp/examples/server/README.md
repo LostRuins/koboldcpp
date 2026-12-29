@@ -58,7 +58,7 @@ To start the executable directly, run from the repository root:
 
 The Windows path above is for a Visual Studio Release build. Adjust the path
 for another build configuration or an extracted release archive. Open
-<http://127.0.0.1:1234/> after the server starts, and keep the server running
+<http://127.0.0.1:8368/> after the server starts, and keep the server running
 while using the browser.
 
 ### Select a model
@@ -653,12 +653,15 @@ configured defaults.
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--listen-ip <ip>` | `127.0.0.1` | Server listen address, or a Unix domain socket path ending in `.sock` |
-| `--listen-port <port>` | `1234` | Server listen port (ignored for Unix domain sockets) |
+| `--listen-port <port>` | `8368` | Server listen port (ignored for Unix domain sockets) |
 | `--dgl-dir <path>` | `dgl` | Script directory for the DGL editor |
 | `--output-dir <path>` | `output` | Directory for DGL writes and output previews |
 | `--no-media-view` | Off | Disable the media view endpoint |
 | `--max-pending-jobs <count>` | `64` | Maximum async jobs queued or generating |
 | `--completed-ttl-seconds <seconds>` | `600` | Retention time for completed async jobs |
+
+The default port `8368` comes from concatenating the decimal ASCII codes for
+`S` (`83`) and `D` (`68`).
 
 To serve over a Unix domain socket, pass a path ending in `.sock`, for example
 `--listen-ip /tmp/sd.sock`, and connect with

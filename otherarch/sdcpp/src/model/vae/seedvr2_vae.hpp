@@ -40,29 +40,24 @@ namespace SeedVR2 {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
             auto c       = ctx->ggml_ctx;
             const int kt = std::get<0>(kernel_size), kh = std::get<1>(kernel_size), kw = std::get<2>(kernel_size);
-            if (ctx->conv3d_direct_enabled && !ctx->weight_adapter && x->ne[2] == 1 && kt > 1 &&
-                temporal_padding_ == kt - 1 && std::get<0>(dilation) == 1) {
+            if (!ctx->weight_adapter && x->ne[2] == 1 && temporal_padding_ == kt - 1 && std::get<0>(dilation) == 1) {
                 // All causal taps read the same frame. Sum in F32 before rounding the
                 // equivalent spatial filter to F16, instead of copying and convolving the halo.
+                // The replicated frames make sum_t(W_t * x) equal to (sum_t W_t) * x for every
+                // backend and kernel depth (1x1x1 included), so the result differs from the 3D
+                // path only by the F16 rounding of the summed filter. Runs as a 2D convolution,
+                // so backends without a fast 3D path (Metal: no IM2COL_3D, scalar CONV_3D) skip it.
                 auto w       = ggml_cast(c, params["weight"], GGML_TYPE_F32);
                 w            = ggml_reshape_3d(c, w, kw * kh, kt, in_channels * out_channels);
                 auto spatial = ggml_ext_slice(ctx, w, 1, 0, 1, false);
                 for (int i = 1; i < kt; ++i)
                     spatial = ggml_add(c, spatial, ggml_ext_slice(ctx, w, 1, i, i + 1, false));
                 w = ggml_cast(c, ggml_reshape_4d(c, spatial, kw, kh, 1, in_channels * out_channels), GGML_TYPE_F16);
-                if (ctx->conv2d_direct_enabled) {
-                    w = ggml_reshape_4d(c, w, kw, kh, in_channels, out_channels);
-                    x = ggml_reshape_4d(c, ggml_ext_cont(ctx, x), x->ne[0], x->ne[1], in_channels, 1);
-                    x = ggml_ext_conv_2d(ctx, x, w, bias ? params["bias"] : nullptr,
-                                         std::get<2>(stride), std::get<1>(stride),
-                                         std::get<2>(padding), std::get<1>(padding),
-                                         std::get<2>(dilation), std::get<1>(dilation), true);
-                    return ggml_reshape_4d(c, x, x->ne[0], x->ne[1], 1, out_channels);
-                }
                 return ggml_ext_conv_3d(ctx, x, w, bias ? params["bias"] : nullptr, in_channels,
                                         std::get<2>(stride), std::get<1>(stride), std::get<0>(stride),
                                         std::get<2>(padding), std::get<1>(padding), 0,
-                                        std::get<2>(dilation), std::get<1>(dilation), 1, force_prec_f32, true);
+                                        std::get<2>(dilation), std::get<1>(dilation), 1, force_prec_f32,
+                                        ctx->conv3d_direct_enabled, 1.f, true);
             }
             if (temporal_padding_) {
                 const int64_t w = x->ne[0], h = x->ne[1], t = x->ne[2], ch = x->ne[3];

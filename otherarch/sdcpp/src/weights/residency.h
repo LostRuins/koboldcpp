@@ -204,6 +204,7 @@ namespace sd::weights {
         static bool use_streaming_prefetch(ggml_backend_t backend);
         bool admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states) override;
         bool admit_device(const DeviceAdmission& device) override;
+        bool retain_file_storage(size_t bytes) const override;
         void pin_host(const TensorState& state, ggml_backend_buffer_t buffer, HostPin& pin) override;
         size_t reclaim_pins(const TensorState& state, size_t bytes);
         bool still_current(const TensorState& state, const PrefetchExpectation& expected) const override;
@@ -274,7 +275,7 @@ namespace sd::weights {
         // Where a weight's data comes from in its model file, delivered into destination.
         static ReadTarget read_target(const TensorState& state, ggml_tensor* destination);
         bool can_mmap_storage(const TensorState& state) const;
-        size_t host_weight_bytes() const;
+        size_t host_weight_bytes(bool include_prefetch = true) const;
         // Executes the first RAM reclaim action the planner allows.
         bool evict_host_weight_block(const Request& request);
         bool make_room_for_host_weights(size_t bytes, size_t& available);

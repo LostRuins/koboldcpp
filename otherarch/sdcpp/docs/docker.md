@@ -11,9 +11,9 @@ docker run --rm -v /path/to/models:/models -v /path/to/output/:/output ghcr.io/l
 ## Run server
 
 ```shell
-docker run --rm --init -v /path/to/models:/models -v /path/to/output/:/output -p "1234:1234" --entrypoint "/sd-server" ghcr.io/leejet/stable-diffusion.cpp:master [args...]
+docker run --rm --init -v /path/to/models:/models -v /path/to/output/:/output -p "8368:8368" --entrypoint "/sd-server" ghcr.io/leejet/stable-diffusion.cpp:master [args...]
 # For example
-# docker run --rm --init -v ./models:/models -v ./build:/output -p "1234:1234" --entrypoint "/sd-server" ghcr.io/leejet/stable-diffusion.cpp:master -m /models/sd-v1-4.ckpt -p "a lovely cat" -v -o /output/output.png
+# docker run --rm --init -v ./models:/models -v ./build:/output -p "8368:8368" --entrypoint "/sd-server" ghcr.io/leejet/stable-diffusion.cpp:master -m /models/sd-v1-4.ckpt -p "a lovely cat" -v -o /output/output.png
 ```
 
 ## Building using Docker

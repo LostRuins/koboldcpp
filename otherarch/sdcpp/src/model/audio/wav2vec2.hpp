@@ -81,8 +81,8 @@ namespace Wav2Vec2 {
             auto conv       = std::dynamic_pointer_cast<Conv1d>(blocks["conv"]);
             auto layer_norm = std::dynamic_pointer_cast<LayerNorm>(blocks["layer_norm"]);
             x               = conv->forward(ctx, x);
-            // LayerNorm normalizes channels: [N, C, L] -> [N, L, C].
-            x = ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3);
+            // Metal LayerNorm needs contiguous channel rows: [N, C, L] -> [N, L, C].
+            x = ggml_ext_cont(ctx, ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));
             x = layer_norm->forward(ctx, x);
             x = ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3);
             return ggml_gelu_erf_inplace(ctx->ggml_ctx, ggml_ext_cont(ctx, x));
@@ -131,7 +131,7 @@ namespace Wav2Vec2 {
                 auto conv = std::dynamic_pointer_cast<UnaryBlock>(blocks["conv_layers." + std::to_string(i)]);
                 x         = conv->forward(ctx, x);
             }
-            return ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3);
+            return ggml_ext_cont(ctx, ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));
         }
     };
 
