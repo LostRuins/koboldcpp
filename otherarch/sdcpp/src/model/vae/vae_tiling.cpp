@@ -160,6 +160,11 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
     buffer.reset(ggml_backend_alloc_ctx_tensors(ctx, runtime_backend));
     if (!buffer)
         return TileDecodeStatus::Fallback;
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> packed_buffer(nullptr, ggml_backend_buffer_free);
+    std::unique_ptr<sd::VAETileCache> cache;
+    // One tile discovers reusable weights, the second packs them and later tiles reuse them.
+    if (ops->cache && manager && !weight_adapter && !temporal && xs.size() * ys.size() >= 3)
+        cache = ops->cache(runtime_backend, params_ctx);
     struct TileScope {
         VAE& runner;
         DeviceResidencyManager* manager;
@@ -194,6 +199,23 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
 
     if (streaming)
         free_cache_ctx_and_buffer();
+
+    auto bind_cache = [&]() {
+        if (!cache->bytes || cache->bytes > ggml_backend_get_max_size(runtime_backend))
+            return false;
+        const size_t live = ggml_backend_buffer_get_size(buffer.get());
+        DeviceMemoryRequest request{runtime_backend, owner, cache->bytes, live, manager->context_vram_limit(runtime_backend)};
+        // Optional packing must never evict weights to make room for a second copy.
+        if (!manager->residency().fits_compute_backend_capacity(request, {}, DeviceMemoryCheck::Inspect))
+            return false;
+        packed_buffer.reset(ggml_backend_alloc_buffer(runtime_backend, cache->bytes));
+        if (!packed_buffer)
+            return false;
+        manager->residency().update_runtime_residency(owner, runtime_backend, live + ggml_backend_buffer_get_size(packed_buffer.get()));
+        cache->bind(ggml_backend_buffer_get_base(packed_buffer.get()));
+        LOG_VERBOSE("VAE tile packed weights %.2f MiB", cache->bytes / 1048576.);
+        return true;
+    };
 
     auto decode_tile = [&](TileSpan x, TileSpan y, int start) -> TileDecodeStatus {
         if (blend) {
@@ -248,6 +270,8 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
             };
             if (!GGMLRunner::compute(get_graph, n_threads, false, true, merge).has_value())
                 return last_compute_status() == GGML_STATUS_ALLOC_FAILED ? TileDecodeStatus::Fallback : TileDecodeStatus::Failed;
+            if (cache && !packed_buffer && !bind_cache())
+                cache.reset();
             if (!merged)
                 return TileDecodeStatus::Fallback;
         }

@@ -242,11 +242,9 @@ upload has a device destination, then registers the source before publishing
 the upload to the reader. This keeps distant read-ahead batches pageable.
 On Linux with the bundled HIP backend, registered weights are copied by a
 kernel on the upload stream. This avoids stale SDMA reads observed when
-registered pages migrated during a transfer. For resident registered
-weights, the scheduler submits the current segment's compute before
-launching the next segment's copy kernels on the upload stream.
-Aligned prefetch copies start
-with one workgroup to limit interference with concurrent attention. Each
+registered pages migrated during a transfer. Aligned prefetch copies start
+with one 128-thread workgroup. Each thread reads two 16-byte vectors
+before storing them to limit interference with concurrent attention. Each
 device times three pairs of transfers of at least 16 MiB, alternating
 one and two workgroups. It switches to two if throughput improves by more
 than 20% in at least two pairs. The queue checks completed timings on later
@@ -417,14 +415,24 @@ checking capacity again. Staging allocations use a direct handoff.
 If the next segment already has a streaming upload and the following
 batch is ready, the scheduler can reserve a second upload. This lets
 a slow copy span two compute windows without canceling the first upload.
+On HIP the two file readers share the resident weights' upload queue so
+concurrent copy kernels do not compete for PCIe bandwidth. The second
+upload can also use weights already in RAM if a suitable device buffer
+is available.
 Quantized file uploads use fresh device blocks because binding a tensor
 can initialize its padding before the upload starts. On AMD Vulkan, CPU
 parameters normally stay pageable to limit GTT use. Streaming uploads
 from those buffers use the transfer queue's bounded host staging slots.
 
 When a device weight can move to RAM, idle buffers and cancelable model
-reads can give up their reservations to make room. The opening segments
-of a repeated graph have little preceding compute to hide an upload.
+reads can give up their reservations to make room. For unmodified device
+parameters eligible for streaming, the move leaves room for both file
+readers and one upload source. Its size estimate uses the block being
+moved, capped at one read batch. The total reserve stays within half
+the configured RAM budget.
+
+The opening segments of a repeated graph have little preceding compute
+to hide an upload.
 During speculative buffer handoff, CUDA and Vulkan leave the first four
 segments as fallback eviction candidates. HIP and AMD Vulkan use the
 first eight to cover setup segments that later passes can skip.
@@ -496,6 +504,15 @@ size when the full graph exceeds the budget. On later steps with the same
 layout, the engine can go straight to segmented execution if that estimate
 still exceeds the current budget. Before running the full graph, the engine
 checks its workspace against the current tensor bindings.
+
+During tiled VAE decoding, HIP can reuse packed FP16 and BF16 weights
+across tiles on the same stream. The first tile identifies resident
+parameters used by fused projections with bias. The tile runner checks
+the additional buffer against the device budget without reclaiming other
+allocations. If it fits, the runner accounts for it alongside the tile
+canvas and frees it after the decode. Otherwise each projection packs
+its weights in graph scratch.
+The cache is skipped for temporal tiling and active weight adapters.
 
 For a single scheduler split that writes all outputs directly into the
 graph-cut cache, the CPU can submit the next segment before the GPU

@@ -5,6 +5,9 @@
 {% else %}
     {{name}}_pixels = tensor::interpolate({{name}}_original, size = [{{width}}, {{height}}], mode = {{mode}})
 {% endif %}
+{% if resize_vision %}
+    {{name}}_vision = tensor::interpolate({{name}}_original, size = [{{vision_width}}, {{vision_height}}], mode = {{mode}})
+{% endif %}
 {% if encode %}
 {% if flags.raw_reference %}
     {{latent}} = vae_encode(vae, {{name}}_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}})

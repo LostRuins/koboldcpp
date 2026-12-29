@@ -46,33 +46,33 @@ namespace sd {
     }
 
     ContextConfig::ContextConfig() {
-        n_threads                 = sd_get_num_physical_cores();
-        conditioning_cache_size   = 4;
-        wtype                     = SD_TYPE_COUNT;
-        rng_type                  = CUDA_RNG;
-        sampler_rng_type          = RNG_TYPE_COUNT;
-        prediction                = PREDICTION_COUNT;
-        lora_apply_mode           = LORA_APPLY_AUTO;
-        max_vram                  = nullptr;
-        disable_prefetch          = false;
-        segmented_compute         = SD_SEGMENTED_COMPUTE_AUTO;
-        batched_cfg               = true;
-        eager_load                = false;
-        enable_mmap               = false;
-        flash_attn_mode           = nullptr;
-        attn_type                 = nullptr;
-        conv_direct_mode          = nullptr;
-        diffusion_flash_attn      = false;
-        sage_attn                 = false;
-        linear_scale              = 0.f;
-        attn_scale                = 0.f;
-        vae_format                = SD_VAE_FORMAT_AUTO;
-        backend                   = nullptr;
-        params_backend            = nullptr;
-        split_mode                = nullptr;
-        auto_fit                  = true;
-        rpc_servers               = nullptr;
-        model_args                = nullptr;
+        n_threads               = sd_get_num_physical_cores();
+        conditioning_cache_size = 4;
+        wtype                   = SD_TYPE_COUNT;
+        rng_type                = CUDA_RNG;
+        sampler_rng_type        = RNG_TYPE_COUNT;
+        prediction              = PREDICTION_COUNT;
+        lora_apply_mode         = LORA_APPLY_AUTO;
+        max_vram                = nullptr;
+        disable_prefetch        = false;
+        segmented_compute       = SD_SEGMENTED_COMPUTE_AUTO;
+        batched_cfg             = true;
+        eager_load              = false;
+        enable_mmap             = false;
+        flash_attn_mode         = nullptr;
+        attn_type               = nullptr;
+        conv_direct_mode        = nullptr;
+        diffusion_flash_attn    = false;
+        sage_attn               = false;
+        linear_scale            = 0.f;
+        attn_scale              = 0.f;
+        vae_format              = SD_VAE_FORMAT_AUTO;
+        backend                 = nullptr;
+        params_backend          = nullptr;
+        split_mode              = nullptr;
+        auto_fit                = true;
+        rpc_servers             = nullptr;
+        model_args              = nullptr;
     }
 
     ImageConfig::ImageConfig() {

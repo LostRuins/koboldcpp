@@ -38,6 +38,44 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group) {
 #include "sd_backend_extensions.h"
 #endif
 
+#ifdef SD_USE_VULKAN
+bool sd_ggml_vulkan_cm1_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
+bool sd_ggml_vulkan_i8_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
+bool sd_ggml_vulkan_attention_v_cast_supported(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
+#endif
+
+#ifdef SD_USE_HIP
+namespace sd_hip {
+    bool attention_v_cast_supported(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
+}
+#endif
+
+bool sd_ggml_supports_attention_v_cast(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values) {
+#ifdef SD_USE_HIP
+    if (sd_hip::attention_v_cast_supported(device, attention, values))
+        return true;
+#endif
+#ifdef SD_USE_VULKAN
+    return sd_ggml_vulkan_attention_v_cast_supported(device, attention, values);
+#else
+    (void)device;
+    (void)attention;
+    (void)values;
+    return false;
+#endif
+}
+
+bool sd_ggml_supports_fused_swiglu(ggml_backend_dev_t device, const ggml_tensor* projected) {
+#ifdef SD_USE_VULKAN
+    return projected && (sd_ggml_vulkan_cm1_swiglu_supported(device, projected) ||
+                         sd_ggml_vulkan_i8_swiglu_supported(device, projected));
+#else
+    (void)device;
+    (void)projected;
+    return false;
+#endif
+}
+
 static bool modulate_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
     if (count != 2 && count != 3) {
         return false;

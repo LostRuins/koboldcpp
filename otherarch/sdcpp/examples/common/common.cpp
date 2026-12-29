@@ -756,7 +756,7 @@ ArgOptions SDContextParams::get_options() {
          }},
         {"",
          "--sage-attn",
-         "alias of --attn-type diffusion=sage: native CUDA SageAttention in the diffusion model, with flash attention fallback",
+         "alias of --attn-type diffusion=sage: CUDA, HIP or Vulkan SageAttention in the diffusion model, with flash attention fallback",
          [this](int, const char**, int) {
              return append_attn_type("--sage-attn", "diffusion=sage") ? 0 : -1;
          }},

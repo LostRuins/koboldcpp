@@ -86,13 +86,20 @@ namespace sd::weights {
     void WeightPrefetcher::schedule_segment(
         Segment key, const DeviceMemoryRequest& memory, const std::vector<ggml_tensor*>& tensors,
         const std::vector<std::vector<ggml_tensor*>>& segments, bool next) {
+        const bool shared_queue = sd_backend_is(memory.compute_backend, "ROCm");
         auto existing = jobs_.find(key);
-        bool ahead = false;
+        // The shared upload queue also preserves order across consecutive RAM batches.
+        const bool resident_ahead = shared_queue && !next && distance(key) == 2 && existing == jobs_.end() &&
+                                    std::all_of(tensors.begin(), tensors.end(), [&](auto* tensor) {
+                                        const auto it = store_.tensor_index().find(tensor);
+                                        return it != store_.tensor_index().end() && it->second->loaded();
+                                    });
+        bool ahead = resident_ahead;
         if (existing != jobs_.end()) {
             // A ready second upload can absorb a copy that runs longer than one segment.
             if (!next && distance(key) == 2 && existing->second->streams_file() && existing->second->has_completed_host_read()) {
                 const auto first = jobs_.find({key.first, key.second - 1});
-                ahead = first != jobs_.end() && first->second->has_uploads() && first->second->streams_file();
+                ahead = first != jobs_.end() && first->second->has_uploads() && (shared_queue || first->second->streams_file());
             }
             if ((!next && !ahead) || existing->second->has_uploads())
                 return;
@@ -125,7 +132,7 @@ namespace sd::weights {
                 }), jobs.end());
             }
         }
-        auto plan = policy_.plan_prefetch(tensors, !next);
+        auto plan = policy_.plan_prefetch(tensors, !next && !resident_ahead);
         if (plan.entries.empty() && existing == jobs_.end())
             return;
 
@@ -133,7 +140,10 @@ namespace sd::weights {
         auto job = existing == jobs_.end() ? std::make_unique<PrefetchJob>() : std::move(jobs_.extract(existing).mapped());
         // Detached segment reads can run in parallel. Model reads share loaders and stay on one queue.
         const bool alternate = key.second % 2 && (job->has_file() ? job->streams_file() : plan.stream_file);
-        PrefetchResources resources{reservations_, transfers_, alternate ? streaming_transfers_ : file_transfers_,
+        // Multiple copy kernels on the same HIP device compete for PCIe bandwidth
+        // and delay the segment that is needed first. Keep both file readers active.
+        auto& file_queue = shared_queue ? transfers_ : (alternate ? streaming_transfers_ : file_transfers_);
+        PrefetchResources resources{reservations_, transfers_, file_queue,
                                     alternate ? streaming_reader_ : reader_, nullptr, &host_pool_};
         if (allow_files) {
             job->read_ahead(policy_, resources, plan);

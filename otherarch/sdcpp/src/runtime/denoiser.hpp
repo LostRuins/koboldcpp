@@ -1249,6 +1249,9 @@ struct CompVisDenoiser : public Denoiser {
     }
 
     float t_to_sigma(float t) override {
+        // Schedules computed in float can land just outside [0, TIMESTEPS - 1]
+        // (e.g. 999 - step * i ending at -2e-5), which would index log_sigmas[-1].
+        t               = std::clamp(t, 0.0f, static_cast<float>(TIMESTEPS - 1));
         int low_idx     = static_cast<int>(std::floor(t));
         int high_idx    = static_cast<int>(std::ceil(t));
         float w         = t - static_cast<float>(low_idx);

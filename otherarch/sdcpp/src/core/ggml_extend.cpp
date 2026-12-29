@@ -440,6 +440,83 @@ ggml_tensor* ggml_ext_conv_1d(GGMLRunnerContext* runner_ctx,
     return result;
 }
 
+// True if the backend supports every node of the graph that produces root. The walk stops at x and w.
+static bool ggml_ext_graph_supported(ggml_backend_t backend, ggml_tensor* root, ggml_tensor* x, ggml_tensor* w) {
+    std::vector<ggml_tensor*> nodes{root};
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        auto node = nodes[i];
+        if (node == x || node == w) {
+            continue;
+        }
+        if (!ggml_backend_supports_op(backend, node)) {
+            return false;
+        }
+        for (auto source : node->src) {
+            if (source != nullptr) {
+                nodes.push_back(source);
+            }
+        }
+    }
+    return true;
+}
+
+template <typename Conv>
+static ggml_tensor* conv_with_fallback(GGMLRunnerContext* runner_ctx,
+                                       ggml_tensor* x,
+                                       ggml_tensor* w,
+                                       int stride_h,
+                                       int pad_h,
+                                       int dilation_h,
+                                       bool direct,
+                                       bool allow_direct_fallback,
+                                       Conv conv) {
+    auto backend = runner_ctx->backend;
+    auto full    = conv(x, pad_h, direct);
+    // A backend may support im2col but reject the resulting matrix as a GEMM input.
+    if (!backend || ggml_ext_graph_supported(backend, full, x, w)) {
+        return full;
+    }
+    if (!direct && allow_direct_fallback) {
+        auto fallback = conv(x, pad_h, true);
+        if (fallback->type == full->type && ggml_backend_supports_op(backend, fallback)) {
+            return fallback;
+        }
+    }
+
+    const int64_t height = full->ne[1];
+    if (height < 2) {
+        return full;
+    }
+
+    // Both layouts use axis 1 for height. Include the entire receptive field of each
+    // output strip and pad only at the outer image boundaries.
+    const int64_t kernel_h = dilation_h * (w->ne[1] - 1) + 1;
+    int64_t rows           = (height + 1) / 2;
+    std::vector<ggml_tensor*> strips;
+    for (int64_t y = 0; y < height;) {
+        const int64_t end    = std::min(height, y + rows);
+        const int64_t top    = y * stride_h - pad_h;
+        const int64_t bottom = (end - 1) * stride_h - pad_h + kernel_h;
+        if (top >= x->ne[1] || bottom <= 0) {
+            return full;
+        }
+        auto input = ggml_ext_slice(runner_ctx, x, 1, std::max<int64_t>(0, top), std::min(x->ne[1], bottom), false);
+        input      = ggml_ext_pad_ext(runner_ctx, ggml_ext_cont(runner_ctx, input), 0, 0, int(std::max<int64_t>(0, -top)),
+                                      int(std::max<int64_t>(0, bottom - x->ne[1])), 0, 0, 0, 0);
+        auto strip = conv(input, 0, direct);
+        if (!ggml_ext_graph_supported(backend, strip, x, w)) {
+            if (end - y == 1) {
+                return full;
+            }
+            rows = (end - y + 1) / 2;
+            continue;
+        }
+        strips.push_back(strip);
+        y = end;
+    }
+    return ggml_ext_vec_concat(runner_ctx, strips, 1);
+}
+
 ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
                               ggml_tensor* x,
                               ggml_tensor* w,
@@ -468,11 +545,11 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
         p1 = 0;
     }
 
-    if (direct) {
-        x = ggml_conv_2d_direct(ctx, w, x, s0, s1, p0, p1, d0, d1);
-    } else {
-        x = ggml_conv_2d(ctx, w, x, s0, s1, p0, p1, d0, d1);
-    }
+    auto conv = [&](ggml_tensor* input, int pad_h, bool use_direct) {
+        return use_direct ? ggml_conv_2d_direct(ctx, w, input, s0, s1, p0, pad_h, d0, d1)
+                          : ggml_conv_2d(ctx, w, input, s0, s1, p0, pad_h, d0, d1);
+    };
+    x = conv_with_fallback(runner_ctx, x, w, s1, p1, d1, direct, true, conv);
     if (scale != 1.f) {
         x = ggml_ext_scale(runner_ctx, x, 1.f / scale);
     }
@@ -481,26 +558,6 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
         x = ggml_add_inplace(ctx, x, b);
     }
     return x;
-}
-
-// True if the backend supports every node of the graph that produces root. The walk stops at x and w.
-static bool ggml_ext_graph_supported(ggml_backend_t backend, ggml_tensor* root, ggml_tensor* x, ggml_tensor* w) {
-    std::vector<ggml_tensor*> nodes{root};
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        auto node = nodes[i];
-        if (node == x || node == w) {
-            continue;
-        }
-        if (!ggml_backend_supports_op(backend, node)) {
-            return false;
-        }
-        for (auto source : node->src) {
-            if (source != nullptr) {
-                nodes.push_back(source);
-            }
-        }
-    }
-    return true;
 }
 
 ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
@@ -521,84 +578,39 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
                               bool direct,
                               float scale,
                               bool allow_conv2d) {
-    auto ctx     = runner_ctx->ggml_ctx;
-    auto backend = runner_ctx->backend;
+    auto ctx         = runner_ctx->ggml_ctx;
+    auto backend     = runner_ctx->backend;
+    const int64_t OC = w->ne[3] / IC;
+    const int64_t N  = x->ne[3] / IC;
     if (allow_conv2d && w->ne[2] == 1 && x->ne[2] == 1 && x->ne[3] == IC && p2 == 0) {
-        const int64_t OC = w->ne[3] / IC;
-        auto w2          = ggml_reshape_4d(ctx, w, w->ne[0], w->ne[1], IC, OC);
-        auto conv_2d     = [&](ggml_tensor* input, int pad_h) {
-            input = ggml_reshape_4d(ctx, ggml_ext_cont(runner_ctx, input), input->ne[0], input->ne[1], IC, 1);
-            return ggml_ext_conv_2d(runner_ctx, input, w2, b, s0, s1, p0, pad_h, d0, d1, runner_ctx->conv2d_direct_enabled, false, false, scale);
-        };
-        // Take the full-frame 2D convolution only if the backend supports the whole graph.
-        auto full = conv_2d(x, p1);
-        if (backend == nullptr || ggml_ext_graph_supported(backend, full, x, w)) {
-            return ggml_reshape_4d(ctx, full, full->ne[0], full->ne[1], 1, OC);
-        }
-        // Otherwise bound the im2col storage with strips of output rows. Every strip keeps the
-        // exact convolution halo, so the result equals the full-frame convolution.
-        const int64_t kh_eff          = d1 * (w->ne[1] - 1) + 1;
-        const int64_t oh              = (x->ne[1] + 2 * p1 - kh_eff) / s1 + 1;
-        const int64_t ow              = full->ne[0];
-        const int64_t row_bytes       = ow * IC * w->ne[0] * w->ne[1] * 2;
-        const int64_t max_patch_bytes = 256LL * 1024 * 1024;
-        const int64_t rows            = std::max<int64_t>(1, max_patch_bytes / row_bytes);
-        if (rows < oh) {
-            std::vector<ggml_tensor*> strips;
-            for (int64_t y = 0; y < oh; y += rows) {
-                const int64_t end = std::min(oh, y + rows);
-                const int64_t top = y * s1 - p1, bottom = (end - 1) * s1 - p1 + kh_eff;
-                auto strip        = ggml_ext_slice(runner_ctx, x, 1, std::max<int64_t>(0, top), std::min(x->ne[1], bottom), false);
-                strip             = ggml_ext_pad_ext(runner_ctx, strip, 0, 0, int(std::max<int64_t>(0, -top)),
-                                                     int(std::max<int64_t>(0, bottom - x->ne[1])), 0, 0, 0, 0);
-                strips.push_back(conv_2d(strip, 0));
-            }
-            if (backend == nullptr || ggml_ext_graph_supported(backend, strips[0], x, w)) {
-                auto output = ggml_ext_zeros(runner_ctx, ow, oh, 1, OC);
-                for (size_t i = 0; i < strips.size(); ++i) {
-                    auto strip = ggml_reshape_4d(ctx, strips[i], strips[i]->ne[0], strips[i]->ne[1], 1, OC);
-                    output     = ggml_set_inplace(ctx, output, strip, output->nb[1], output->nb[2], output->nb[3], i * rows * output->nb[1]);
-                }
-                return output;
-            }
+        auto w2     = ggml_reshape_4d(ctx, w, w->ne[0], w->ne[1], IC, OC);
+        auto input  = ggml_reshape_4d(ctx, ggml_ext_cont(runner_ctx, x), x->ne[0], x->ne[1], IC, 1);
+        auto output = ggml_ext_conv_2d(runner_ctx, input, w2, b, s0, s1, p0, p1, d0, d1, runner_ctx->conv2d_direct_enabled, false, false, scale);
+        if (!backend || ggml_ext_graph_supported(backend, output, x, w)) {
+            return ggml_reshape_4d(ctx, output, output->ne[0], output->ne[1], 1, OC);
         }
     }
     if (scale != 1.f) {
         x = ggml_ext_scale(runner_ctx, x, scale);
     }
-    if (direct) {
-        int64_t OC = w->ne[3] / IC;
-        int64_t N  = x->ne[3] / IC;
-        x          = ggml_conv_3d_direct(ctx, w, x, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);
-    } else if (force_prec_f32) {
-        ggml_tensor* im2col = ggml_im2col_3d(ctx, w, x, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2, w->type);
-
-        int64_t OC = w->ne[3] / IC;
-        int64_t N  = x->ne[3] / IC;
-        x          = ggml_mul_mat(ctx,
-                                  ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
-                                  ggml_reshape_2d(ctx, w, w->ne[0] * w->ne[1] * w->ne[2] * IC, OC));
-        ggml_prec_set_acc(x, GGML_PREC_F32);
-
-        int64_t OD = im2col->ne[3] / N;
-        x          = ggml_reshape_4d(ctx, x, im2col->ne[1] * im2col->ne[2], OD, N, OC);
-        x          = ggml_cont(ctx, ggml_permute(ctx, x, 0, 1, 3, 2));
-        x          = ggml_reshape_4d(ctx, x, im2col->ne[1], im2col->ne[2], OD, OC * N);
-    } else {
-        auto convolution = ggml_conv_3d(ctx, w, x, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
-        if (backend != nullptr) {
-            // im2col can support large buffers that its reshape/GEMM consumers cannot.
-            if (!ggml_ext_graph_supported(backend, convolution, x, w)) {
-                int64_t OC    = w->ne[3] / IC;
-                int64_t N     = x->ne[3] / IC;
-                auto fallback = ggml_conv_3d_direct(ctx, w, x, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);
-                if (ggml_backend_supports_op(backend, fallback)) {
-                    convolution = fallback;
-                }
-            }
+    auto conv = [&](ggml_tensor* input, int pad_h, bool use_direct) {
+        if (use_direct) {
+            return ggml_conv_3d_direct(ctx, w, input, s0, s1, s2, p0, pad_h, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);
         }
-        x = convolution;
-    }
+        if (!force_prec_f32) {
+            return ggml_conv_3d(ctx, w, input, IC, s0, s1, s2, p0, pad_h, p2, d0, d1, d2);
+        }
+        auto im2col = ggml_im2col_3d(ctx, w, input, IC, s0, s1, s2, p0, pad_h, p2, d0, d1, d2, w->type);
+        auto cols   = ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[3] * im2col->ne[2] * im2col->ne[1]);
+        auto kernel = ggml_reshape_2d(ctx, w, w->ne[0] * w->ne[1] * w->ne[2] * IC, OC);
+        auto out    = ggml_mul_mat(ctx, cols, kernel);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        int64_t OD = im2col->ne[3] / N;
+        out        = ggml_reshape_4d(ctx, out, im2col->ne[1] * im2col->ne[2], OD, N, OC);
+        out        = ggml_cont(ctx, ggml_permute(ctx, out, 0, 1, 3, 2));
+        return ggml_reshape_4d(ctx, out, im2col->ne[1], im2col->ne[2], OD, OC * N);
+    };
+    x = conv_with_fallback(runner_ctx, x, w, s1, p1, d1, direct, !force_prec_f32, conv);
 
     if (scale != 1.f) {
         x = ggml_ext_scale(runner_ctx, x, 1.f / scale);
@@ -843,10 +855,10 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         if (kv_scale != 1.0f) {
             v_in = ggml_ext_scale(runner_ctx, v_in, kv_scale);
         }
-        v_in       = ggml_permute(ctx, v_in, 0, 2, 1, 3);
-        auto v_f16 = ggml_cast(ctx, v_in, GGML_TYPE_F16);
+        auto values = ggml_permute(ctx, v_in, 0, 2, 1, 3);
+        auto v_f16  = ggml_cast(ctx, values, GGML_TYPE_F16);
         if (!ggml_backend_supports_op(backend, v_f16)) {
-            v_f16 = ggml_cast(ctx, ggml_ext_cont(runner_ctx, v_in), GGML_TYPE_F16);
+            v_f16 = ggml_cast(ctx, ggml_ext_cont(runner_ctx, values), GGML_TYPE_F16);
         }
         v_in = v_f16;
         v_in = ggml_reshape_3d(ctx, v_in, v_in->ne[0], L_k, n_kv_head * N);
@@ -872,6 +884,11 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
             return nullptr;
         }
         ggml_prec_set_acc(out, GGML_PREC_F32);
+#ifndef SD_USE_UPSTREAM_GGML
+        if (values->type == GGML_TYPE_F32 && values->ne[3] == 1 &&
+            sd_ggml_supports_attention_v_cast(ggml_backend_get_device(backend), out, values))
+            out->src[2] = values;
+#endif
         if (kv_scale != 1.0f) {
             out = ggml_ext_scale(runner_ctx, out, 1.0f / kv_scale);
         }
