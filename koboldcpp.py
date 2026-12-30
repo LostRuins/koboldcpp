@@ -2579,6 +2579,14 @@ def generate(genparams, stream_flag=False):
         if max_length >= (max_context_length-min_remain_hardlimit):
             max_length = max_context_length-min_remain_hardlimit
 
+    # Trimming cuts the front of the prompt. Keep a leading system message by moving it to memory, unless memory would need over half the room.
+    system_prefix = genparams.get('_system_prefix', "")
+    if system_prefix and prompt.startswith(system_prefix) and (estimated_input_tokens < 0 or estimated_input_tokens + max_length > max_context_length):
+        kept = memory + system_prefix
+        if token_count_text(kept, False) * 2 <= max_context_length - max_length:
+            inputs.memory = kept.encode("UTF-8")
+            inputs.prompt = prompt[len(system_prefix):].encode("UTF-8")
+
     reasoning_effort = genparams.get('reasoning_effort', '')
     reasoning_effort = reasoning_effort.strip().lower() if reasoning_effort else ''
     reasoning_budget = -1
@@ -5787,6 +5795,7 @@ ws ::= | " " | "\n" [ \t]{0,20}
                 genparams.get("tools", []), genparams.get("tool_choice", "auto"))
             genparams["tools"] = effective_tools
             genparams.pop('_tool_choice_function_name', None)
+            genparams.pop('_system_prefix', None)
             if named_tool_choice:
                 genparams['_tool_choice_function_name'] = named_tool_choice
             if tool_choice_none:
@@ -5966,6 +5975,8 @@ ws ::= | " " | "\n" [ \t]{0,20}
 
                     if message['role'] == "system":
                         messages_string += system_message_end
+                        if message_index == 1 and not images_added and not audio_added: # media placeholders only work in the prompt
+                            genparams["_system_prefix"] = messages_string
                     elif message['role'] == "user":
                         messages_string += user_message_end
                     elif message['role'] == "assistant":
