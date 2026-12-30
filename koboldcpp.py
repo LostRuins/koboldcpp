@@ -7200,6 +7200,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         encap_first_loop = True
         thinkpairs = json.loads(json.dumps(thinkformats))
         responses_first_loop = True
+        responses_text = "" #visible text sent so far, without the reasoning
         anthropic_first_loop = True
         anthropic_thinking_block_open = False  # True while the thinking content_block is open
         anthropic_text_block_started = False   # True once the text content_block has been opened
@@ -7536,16 +7537,15 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                     await self.send_oai_responses_sse_event("response.content_part.added",part_added)
                                     responses_first_loop = False
                                 if tokenStr != "" or streamDone:
-                                    if tokenStr != "":
-                                        delta_event = json.dumps({"type": "response.output_text.delta", "item_id": item_id, "output_index": 0, "sequence_number":rseq_num, "logprobs":[], "content_index": 0, "delta": tokenStr})
+                                    responses_delta = delta.get("content", "") # reasoning is dropped, same as without streaming
+                                    if responses_delta != "":
+                                        responses_text += responses_delta
+                                        delta_event = json.dumps({"type": "response.output_text.delta", "item_id": item_id, "output_index": 0, "sequence_number":rseq_num, "logprobs":[], "content_index": 0, "delta": responses_delta})
                                         rseq_num += 1
                                         await self.send_oai_responses_sse_event("response.output_text.delta",delta_event)
                                     if streamDone:
                                         # content_part.done, reply full text
-                                        await asyncio.sleep(async_sleep_short)
-                                        finalraw = handle.batch_generate_pending_output(batch_request_id) if using_batch_stream else handle.get_pending_output()
-                                        finaltxt = finalraw.decode("UTF-8", "ignore")
-                                        await asyncio.sleep(async_sleep_short)
+                                        finaltxt = responses_text
                                         done_event = json.dumps({"type": "response.output_text.done", "item_id": item_id, "output_index": 0, "sequence_number":rseq_num, "content_index": 0, "text": finaltxt})
                                         rseq_num += 1
                                         await self.send_oai_responses_sse_event("response.output_text.done",done_event)
