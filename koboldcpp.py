@@ -6019,8 +6019,12 @@ ws ::= | " " | "\n" [ \t]{0,20}
         detokstr = ""
         tokids = genparams.get('context', [])
         adapter_obj = {} if chatcompl_adapter is None else chatcompl_adapter
+        system_message_start = adapter_obj.get("system_start", "")
+        system_message_end = adapter_obj.get("system_end", "")
         user_message_start = adapter_obj.get("user_start", "\n\n### Instruction:\n")
+        user_message_end = adapter_obj.get("user_end", "")
         assistant_message_start = adapter_obj.get("assistant_start", "\n\n### Response:\n")
+        assistant_message_end = adapter_obj.get("assistant_end", "")
         assistant_message_gen = adapter_obj.get("assistant_gen", assistant_message_start)
         try:
             detokstr = detokenize_ids(tokids,True)
@@ -6031,7 +6035,11 @@ ws ::= | " " | "\n" [ \t]{0,20}
         if ollama_raw:
             ollamabodyprompt = f"{detokstr}{genparams.get('prompt', '')}"
         else:
-            ollamabodyprompt = f"{detokstr}{user_message_start}{genparams.get('prompt', '')}{assistant_message_gen}"
+            if detokstr: # the context ends with the previous reply, close that turn first
+                detokstr += assistant_message_end
+            ollamabodyprompt = f"{detokstr}{user_message_start}{genparams.get('prompt', '')}{user_message_end}{assistant_message_gen}"
+            if ollamasysprompt:
+                ollamasysprompt = f"{system_message_start}{ollamasysprompt}{system_message_end}"
         ollama_stop = genparams.get('stop', [])
         if isinstance(ollama_stop, list):
             genparams["stop_sequence"] = list(ollama_stop)
