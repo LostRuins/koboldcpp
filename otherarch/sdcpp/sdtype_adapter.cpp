@@ -2393,6 +2393,7 @@ static std::string dgl_preload_loras(const SDLoadParams& lp, SDVersion version, 
     if (lora_map.items.empty()) return {};
     const std::string mode = sd_lora_apply_mode_name(lp.lora_apply_mode);
     std::string s;
+    std::string model_source = "unet", text_source = "text";
     for (size_t i = 0; i < lora_map.items.size(); ++i) {
         const auto& path = lora_map.items[i].first;
         const float mult = check_small_mult(lora_map.items[i].second);
@@ -2413,13 +2414,17 @@ static std::string dgl_preload_loras(const SDLoadParams& lp, SDVersion version, 
         }
         const std::string name = "lora_" + std::to_string(i);
         s += dgl_named(name.c_str(), "load_lora(" + dgl_quote(path) + ")");
-        const std::string args = "weight = " + std::to_string(mult) + ", mode = " + dgl_quote(mode);
+        const std::string args = "weight = " + sd::api::literal(mult) + ", mode = " + dgl_quote(mode);
         // DGL does not permit rebinding a variable, so the patched models take
         // new names (the loader block's unet/text stay the base models)
-        if (diffusion)
-            s += std::string("    ") + "unet_" + std::to_string(i) + " = apply_lora(unet, " + name + ", " + args + ")\n";
-        if (conditioning)
-            s += std::string("    ") + "text_" + std::to_string(i) + " = apply_lora(text, " + name + ", " + args + ")\n";
+        if (diffusion) {
+            s += std::string("    ") + "unet_" + std::to_string(i) + " = apply_lora(" + model_source + ", " + name + ", " + args + ")\n";
+            model_source = "unet_" + std::to_string(i);
+        }
+        if (conditioning) {
+            s += std::string("    ") + "text_" + std::to_string(i) + " = apply_lora(" + text_source + ", " + name + ", " + args + ")\n";
+            text_source = "text_" + std::to_string(i);
+        }
     }
     return s;
 }
@@ -2635,7 +2640,7 @@ static void kcpp_resolve_load_parameters(SDLoadParams& lp, KcppLoadParams& klp)
                 : lp.lora_apply_mode == LORA_APPLY_FORWARD ? "forward"
                 : "auto";
             const char * lora_dynamic_name = klp.lora_dynamic ? ", dynamic" : "";
-            printf("With LoRAs in apply mode %s%s%s:\n", lora_apply_mode_name, lora_dynamic_name);
+            printf("With LoRAs in apply mode %s%s:\n", lora_apply_mode_name, lora_dynamic_name);
             for(auto lora: klp.lora_map.items)
             {
                 printf("  %s at %f power\n", lora.first.c_str(), lora.second);
