@@ -65,11 +65,21 @@ namespace sd::dgl::models {
         const AttentionProcessor* attn2_processor           = nullptr;
         const FluxImageBlockProcessor* flux_image_processor = nullptr;
         const UNetBlockProcessor* unet_block_processor      = nullptr;
-        uint64_t qwen_prefix_id                             = 0;
+        uint64_t prefix_id                                  = 0;
 
         void blend_mask(Tensor<float>& latent) const {
-            if (!mask.empty())
+            if (mask.empty())
+                return;
+            if (mask.shape() != latent.shape() || base.shape() != latent.shape()) {
                 latent = latent * mask + base * (1.f - mask);
+                return;
+            }
+            auto* values        = latent.data();
+            const auto* weights = mask.data();
+            const auto* clean   = base.data();
+            tensor_for_each(latent.numel(), [&](int64_t i) {
+                values[i] = values[i] * weights[i] + clean[i] * (1.f - weights[i]);
+            });
         }
     };
 

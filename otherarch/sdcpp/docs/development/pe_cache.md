@@ -5,6 +5,13 @@ its cache. A cache hit skips PE generation, and `make_input()` submits the CPU
 data through ordinary graph-input allocation and upload. `GGMLRunner` has no
 PE-specific code or resource hooks.
 
+Pass the same input tensor to every block that uses it. During segmented
+execution, read-only host inputs shared by multiple segments are uploaded
+once and kept in the cut cache through their last use. If they cannot fit,
+execution falls back to uploading inputs per segment. Whole-graph execution
+uses the original inputs directly. Use `mark_graph_cut()` for computed
+intermediates that later segments need.
+
 The cache keeps the most recent key and tensor for each named PE input. A
 matching key returns the existing tensor by reference. Changing its parameters
 replaces that input's cached result. Different named inputs have independent

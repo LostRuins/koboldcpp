@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "core/ggml_compat.h"
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "weights/capacity.h"
@@ -56,9 +57,14 @@ namespace sd::weights {
                 continue;
             Allocation allocation{reinterpret_cast<uintptr_t>(block->buffer), tier, AllocationKind::Compute,
                                   ggml_backend_buffer_get_size(block->buffer)};
+            allocation.has_backing = !host;
+            if (plan.prefetch_type)
+                allocation.buffer_type = ggml_backend_buffer_get_type(block->buffer);
             for (const auto& entry : block->staged_tensors) {
                 if (auto* state = entry.first) {
                     allocation.copies.push_back(copy_of(state));
+                    if (allocation.has_backing && !state->loaded() && !reusable_lora_weight(*state))
+                        allocation.has_backing = false;
                     if (host && preserves_batch_merge(*state))
                         allocation.fixed = true;
                 }
@@ -165,6 +171,7 @@ namespace sd::weights {
         size_t released = 0;
         for (const auto& action : sd::weights::plan_reclaim(residency_snapshot(request, nullptr, &pins), request)) {
             auto& pin = *pins.at(action.allocation);
+            pin.wait_upload();
             if (!pin.registration->release())
                 continue;
             pin = {};
@@ -199,13 +206,29 @@ namespace sd::weights {
             LOG_DEBUG("weight residency kept %.2f MiB pageable on %s", bytes / (1024.0 * 1024.0), ggml_backend_name(state.compute_backend));
     }
 
-    bool Residency::evict_host_weight_block(const std::unordered_set<TensorState*>& protected_states,
-                                               const PriorityLimit* limit) {
+    bool Residency::make_room_for_host_weights(size_t bytes, size_t& available) {
+        if (fits_host_capacity_after_prefetch_reclaim(bytes, true, 0, available))
+            return true;
+
+        // Early segments tend to stay on the device. Give their RAM copies to later
+        // segments before falling back to loading those weights from file on every pass.
         Request request;
-        request.tier           = Tier::Host;
-        request.priority_limit = limit;
-        for (auto* state : protected_states)
-            request.protected_weights.insert(reinterpret_cast<WeightId>(state));
+        request.tier = Tier::Host;
+        request.filter = [](const Allocation& allocation) {
+            return allocation.kind == AllocationKind::Storage &&
+                   std::all_of(allocation.copies.begin(), allocation.copies.end(), [](const Copy& copy) {
+                       const auto* state = reinterpret_cast<const TensorState*>(copy.weight);
+                       return copy.superseded && !copy.leased && !ggml_backend_buffer_is_host(state->compute_copy()->buffer);
+                   });
+        };
+        while (evict_host_weight_block(request)) {
+            if (fits_host_capacity(bytes, true, 0, available))
+                return true;
+        }
+        return false;
+    }
+
+    bool Residency::evict_host_weight_block(const Request& request) {
         const auto actions = sd::weights::plan_reclaim(residency_snapshot(request, nullptr), request);
         if (actions.empty())
             return false;
@@ -330,6 +353,24 @@ namespace sd::weights {
         {
             bool fits = false;
             if (host) {
+                // Keep room for both file queues instead of evicting a RAM block to read back
+                // another unmodified block over the same link used by the next upload.
+                if (max_ram_bytes_ && !block.shared && first->params_backend() == first->compute_backend &&
+                    use_streaming_prefetch(first->compute_backend) &&
+                    std::all_of(block.states.begin(), block.states.end(), [](const TensorState* state) {
+                        return !state->resource->has_loras_ && state->storage_epoch() == UINT64_MAX;
+                    })) {
+                    size_t available = 0;
+                    // An in-flight upload can still own its source while both readers request new batches.
+                    const auto uploading = std::min(bytes, MAX_WEIGHT_BLOCK_BYTES);
+                    const auto reserve   = std::min(2 * MAX_WEIGHT_BLOCK_BYTES + uploading, max_ram_bytes_ / 2);
+                    // Retaining this layer avoids a file read on every later step.
+                    // Idle upload buffers and speculative reads can yield without waiting on I/O.
+                    while (!fits_host_capacity(bytes, true, 0, available) || available - bytes < reserve) {
+                        if (!prefetcher_.release_spare_host() && !prefetcher_.reclaim_model())
+                            return false;
+                    }
+                }
                 const PriorityLimit limit{next_use, last_use};
                 fits = ensure_host_capacity(bytes, protected_list, true, 0, HostCapacityPolicy::Optional, &limit);
             } else {
@@ -477,6 +518,11 @@ namespace sd::weights {
             required.insert(required.end(), reloadable.begin(), reloadable.end());
         }
         auto plan = make_reclaim_request(request.compute_backend, !request.release_only, required, protected_list);
+        const auto* buffer = request.prefetch_buffer;
+        if (buffer && !buffer->buffer && ggml_backend_supports_ordered_submissions(request.compute_backend)) {
+            plan.prefetch_type  = buffer->type;
+            plan.prefetch_bytes = buffer->bytes;
+        }
         for (size_t index = 0; index < preferred_eviction_order.size(); ++index) {
             for (auto* tensor : preferred_eviction_order[index]) {
                 const auto found = store_.tensor_index().find(resolve_param_tensor(tensor));
@@ -486,7 +532,24 @@ namespace sd::weights {
                     plan.positions.insert_or_assign(reinterpret_cast<WeightId>(found->second), index);
             }
         }
-        return reclaim_candidates(request.compute_backend, plan);
+        auto candidates = reclaim_candidates(request.compute_backend, plan);
+        if (!buffer || preferred_eviction_order.empty())
+            return candidates;
+        // The first execution can include setup segments that later passes skip.
+        // HIP copy kernels and pageable AMD Vulkan uploads need more time to overlap.
+        const bool amd = sd_backend_is(request.compute_backend, "ROCm") ||
+                         sd_backend_is_amd_vulkan(ggml_backend_get_device(request.compute_backend));
+        const size_t startup_segments = amd ? 8 : 4;
+        if (preferred_eviction_order.size() > startup_segments &&
+            (amd || sd_backend_is(request.compute_backend, "CUDA") || sd_backend_is(request.compute_backend, "Vulkan"))) {
+            std::unordered_set<ggml_tensor*> startup;
+            for (auto it = preferred_eviction_order.rbegin(); it != preferred_eviction_order.rbegin() + startup_segments; ++it)
+                startup.insert(it->begin(), it->end());
+            std::stable_partition(candidates.begin(), candidates.end(), [&](const auto& block) {
+                return std::none_of(block.tensors.begin(), block.tensors.end(), [&](auto* tensor) { return startup.count(tensor); });
+            });
+        }
+        return candidates;
     }
 
     bool Residency::evict_compute_backend_block(const WeightResidencyBlock& block, PrefetchBuffer* prefetch_buffer, const std::vector<ggml_tensor*>* protected_params) {
@@ -503,7 +566,14 @@ namespace sd::weights {
             // The old weights are unpinned. Hand the allocation to the next upload before it can enter the idle pool.
             const bool hand_off = prefetch_buffer != nullptr && !prefetch_buffer->buffer && prefetch_buffer->bytes == block.bytes &&
                                   prefetch_buffer->type == ggml_backend_buffer_get_type(block.buffer);
-            auto* kept          = store_.release_compute(it->get(), hand_off);
+            if (hand_off) {
+                prefetch_buffer->last_use = (*it)->last_use.lock();
+                if (prefetch_buffer->last_use) {
+                    (*it)->last_use.reset();
+                    (*it)->upload.reset();
+                }
+            }
+            auto* kept = store_.release_compute(it->get(), hand_off);
             if (hand_off)
                 prefetch_buffer->buffer.reset(kept);
             return true;

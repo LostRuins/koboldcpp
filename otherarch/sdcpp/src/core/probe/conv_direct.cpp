@@ -74,7 +74,12 @@ bool sd_probe_conv_direct(ggml_backend_t backend, bool conv3d) {
                 test.initialize = [conv3d](BackendProbeGraph& graph) { return initialize_conv_probe(graph, conv3d); };
                 cases.push_back(std::move(test));
             }
-            const auto result = sd_run_backend_probe(backend, 0, cases);
+            // The im2col reference is not exact either: depending on the GPU and its shaders, either path may
+            // accumulate in f16, and either may be the less exact one (#2525). So compare by NMSE, with
+            // test-backend-ops' threshold for CONV_2D and CONV_3D, rather than element by element.
+            BackendProbeOptions options;
+            options.max_nmse  = 5e-4;
+            const auto result = sd_run_backend_probe(backend, 0, cases, options);
             if (!result.completed) {
                 LOG_WARN("conv%dd direct auto: %s -> off (%s)", dims, name, result.error.c_str());
                 return false;

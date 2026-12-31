@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/alloc_status.h"
+#include "core/option_types.h"
 #include "ggml-backend.h"
 
 struct ggml_tensor;
@@ -21,6 +22,12 @@ struct PrefetchBuffer {
     ggml_backend_buffer_type_t type = nullptr;
     size_t bytes                    = 0;
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
+    std::shared_ptr<ggml_backend_event> last_use;
+
+    ~PrefetchBuffer() {
+        if (buffer && last_use)
+            ggml_backend_event_synchronize(last_use.get());
+    }
 };
 
 struct DeviceMemoryRequest {
@@ -34,12 +41,16 @@ struct DeviceMemoryRequest {
     PrefetchBuffer* prefetch_buffer = nullptr;
     // The caller has another fallback; a failure is not reported.
     bool quiet = false;
-    // The caller retries a failure with less work: it is still reported, but not logged as a warning.
+    // Report a failure without logging a warning.
     bool recoverable = false;
+    // A smaller retry is available before execution writes any results.
+    bool can_retry_with_less_work = false;
     // Making room for a demotion releases victims instead of copying them further.
     bool release_only = false;
     // Protected weights a reclaim may release because the caller loads them again; not counted as missing.
     const std::vector<ggml_tensor*>* reloadable_params = nullptr;
+    // A dry-run layer split supplies only the weights planned for this backend.
+    bool planned_placement = false;
 
     // Runtime buffers only; the manager accounts for weights separately.
     size_t runtime_peak_bytes() const {
@@ -160,7 +171,7 @@ public:
     virtual std::shared_ptr<sd::ExecutionEngine> execution_engine();
     virtual sd::weights::Residency& residency() = 0;
 
-    virtual bool segmented_compute_enabled() const = 0;
+    virtual enum sd_segmented_compute_t segmented_compute_mode() const { return SD_SEGMENTED_COMPUTE_AUTO; }
     virtual bool prefetch_enabled() const          = 0;
     virtual size_t context_vram_limit(ggml_backend_t) const { return 0; }
 };

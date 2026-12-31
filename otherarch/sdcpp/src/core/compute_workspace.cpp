@@ -4,6 +4,7 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -47,7 +48,8 @@ namespace sd {
     void ComputeWorkspace::set_extra_backends(const std::vector<ggml_backend_t>& backends) {
         if (extra_backends_ != backends) {
             GGML_ASSERT(!active_);
-            release();
+            if (!release())
+                throw std::runtime_error("cannot change backends while scheduler cleanup is pending");
             extra_backends_ = backends;
         }
     }
@@ -122,7 +124,8 @@ namespace sd {
             if (scheduler_ != nullptr) {
                 LOG_DEBUG("releasing workspace to grow scheduler capacity from %zu to %zu tensors", scheduler_capacity_, capacity);
             }
-            release_scheduler();
+            if (!release_scheduler())
+                return AllocStatus::Failed;
             // Retain enough host metadata for the largest segment seen before a workspace trim.
             size_t reserved_capacity = std::max(capacity, scheduler_capacity_);
             scheduler_               = make_scheduler(reserved_capacity, ensure_host_memory);
@@ -250,6 +253,7 @@ namespace sd {
             *copy          = *tensor;
             copies[tensor] = copy;
         }
+        uintptr_t next_address = 1;
         for (const auto& entry : copies) {
             auto source    = entry.first;
             auto copy      = entry.second;
@@ -268,20 +272,39 @@ namespace sd {
                     ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                 }
                 copy->buffer = buffer;
-                // Capability checks inspect alignment even before weights are resident.
-                copy->data  = source->data ? source->data : reinterpret_cast<void*>(ggml_backend_get_alignment(external));
+                // Some kernels compare address ranges even for distinct buffers when sizing scratch.
+                if (source->data == nullptr) {
+                    const auto alignment = ggml_backend_get_alignment(external);
+                    const auto address   = GGML_PAD(next_address, alignment);
+                    const auto size      = ggml_nbytes(source);
+                    if (address == 0 || size > UINTPTR_MAX - address) {
+                        return {};
+                    }
+                    copy->data   = reinterpret_cast<void*>(address);
+                    next_address = address + size;
+                }
                 copy->extra = nullptr;
             }
         }
+        // Views of weights not loaded yet, as in a dry run, have no storage of their own.
+        std::function<void*(const ggml_tensor*)> view_data = [&](const ggml_tensor* source) -> void* {
+            if (source->view_src == nullptr || source->buffer != nullptr) {
+                return copies.at(source)->data;
+            }
+            return static_cast<char*>(view_data(source->view_src)) + source->view_offs;
+        };
         for (const auto& entry : copies) {
             const auto* source = entry.first;
-            if (source->view_src && source->buffer) {
+            if (source->view_src) {
                 const auto* owner = source->view_src;
                 while (owner->view_src) {
                     owner = owner->view_src;
                 }
-                if (external_backend(owner) != nullptr) {
+                if (external_backend(owner) != nullptr && (source->buffer || owner->buffer == nullptr)) {
                     entry.second->buffer = copies.at(owner)->buffer;
+                    if (source->buffer == nullptr) {
+                        entry.second->data = view_data(source);
+                    }
                 }
             }
         }
@@ -342,6 +365,16 @@ namespace sd {
         }
     }
 
+#ifndef SD_USE_UPSTREAM_GGML
+    ggml_backend_submission_t ComputeWorkspace::defer_segment() {
+        GGML_ASSERT(active_ && scheduler_);
+        auto submission = ggml_backend_sched_defer(scheduler_);
+        if (submission)
+            active_ = false;
+        return submission;
+    }
+#endif
+
     bool ComputeWorkspace::segment_end() noexcept {
         if (!active_) {
             return true;
@@ -389,9 +422,21 @@ namespace sd {
                             ggml_backend_buft_is_host(buft) ? "RAM" : "VRAM",
                             ggml_backend_name(backend));
             }
-            ggml_backend_sched_free(scheduler_);
+            // A failed synchronization leaves the remaining allocations owned
+            // by the scheduler. Keep them accounted for and retry before reuse.
+            try {
+                ggml_backend_sched_free(scheduler_);
+            } catch (const std::exception& error) {
+                scheduler_capacity_ = 0;
+                LOG_ERROR("%s scheduler cleanup failed: %s", ggml_backend_name(backend_), error.what());
+                return false;
+            } catch (...) {
+                scheduler_capacity_ = 0;
+                LOG_ERROR("%s scheduler cleanup failed: unknown exception", ggml_backend_name(backend_));
+                return false;
+            }
+            scheduler_ = nullptr;
         }
-        scheduler_ = nullptr;
         peak_scheduler_bytes_.clear();
         return true;
     }

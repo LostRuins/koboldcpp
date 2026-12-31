@@ -52,6 +52,8 @@ const std::vector<ModelDefinition>& minimax_h3_definitions() {
             definition.id                               = "minimax_h3_image";
             definition.traits.supports_video_generation = false;
             definition.sampling.default_flow_shift      = 1.f;
+            definition.sampling.default_sample_steps    = 6;
+            definition.sampling.default_txt_cfg         = 1.f;
             result.push_back(std::move(definition));
         }
         {

@@ -62,7 +62,7 @@ cleanup:
 }
 ```
 
-`sd_ctx_create()` retains the model configuration. The first generation call
+`sd_ctx_create()` retains the model configuration. By default, the first generation call
 loads the components it needs and reports any loading errors through its return
 status. Weight residency follows `eager_load` and the memory budgets. Capability
 queries can probe the model family and reuse the detected type. Components stay
@@ -70,6 +70,12 @@ loaded between generation calls. With `run_once`, read when the context is
 created, each component is released after its last use in a generation run
 instead, and every run, including each image of a batch, loads the components
 again.
+
+Call `sd_ctx_preload_models()` on an idle context to load the configured
+components into its cache without running inference. It uses the same file
+access checks and loader options as generation. Set `eager_load` at context
+creation to read weights up to the available memory budgets during loading.
+Preloading returns `SD_STATUS_INVALID_ARGUMENT` for a `run_once` context.
 
 Use `sd_ctx_set_model_options()` on an idle context to replace its model
 configuration. It copies the options and resets model detection. Later
@@ -484,7 +490,8 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `diffusion_flash_attn` | `bool` | context |
 | `diffusion_model_path` | `string` | context |
 | `disable_prefetch` | `bool` | context |
-| `disable_segmented_compute` | `bool` | context |
+| `dry_run` | `bool` | context, upscaler. At creation, enable memory estimates only. Successful calls return a result of the requested kind with zero images or frames. Free it with `sd_result_free`. |
+| `disable_segmented_compute` | `bool` | context. Deprecated alias for `segmented_compute`: `true` is `off`, `false` is `auto`; `segmented_compute` wins if both are set |
 | `eager_load` | `bool` | context |
 | `embeddings` | `embeddings` | context |
 | `embeddings_connectors_path` | `string` | context |
@@ -544,6 +551,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `sample.steps` | `int` | image, video |
 | `sampler_rng_type` | `string` | context |
 | `seed` | `int` | image, video |
+| `segmented_compute` | `string` | context. `auto` (default), `on`, or `off` |
 | `split_mode` | `string` | context |
 | `strength` | `float` | image, video |
 | `t5xxl_path` | `string` | context |

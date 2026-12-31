@@ -9,6 +9,7 @@
 
 #include "dgl/ops/image.h"
 #include "dgl/ops/media_input.h"
+#include "dgl/ops/opus_audio.h"
 #include "dgl/ops/video_timing.h"
 #include "dgl/run_events.h"
 
@@ -79,11 +80,16 @@ namespace sd::dgl::ops {
         throw UnsupportedMedia("video::encode WebM requires a build with SD_WEBM=ON");
 #else
         using namespace media_encoding_detail;
+#ifndef SD_USE_OPUS
         if (options.audio.samples && options.audio.samples->bytes)
-            throw UnsupportedMedia("WebM audio encoding requires FFmpeg");
+            throw UnsupportedMedia("WebM audio encoding requires FFmpeg or a build with SD_OPUS=ON");
+#endif
         validate_video_frames(frames);
         if (options.fps_num < 1 || options.fps_num > 1000000 || options.fps_den < 1 || options.fps_den > 1000000)
             throw std::runtime_error("WebM frame rate numerator and denominator must be in [1,1000000]");
+#ifdef SD_USE_OPUS
+        const auto audio = video_audio_view(options, size_t(frames.shape()[3]));
+#endif
         MemoryWebMWriter writer;
         mkvmuxer::Segment segment;
         if (!segment.Init(&writer))
@@ -99,9 +105,40 @@ namespace sd::dgl::ops {
         if (!track || !video || !segment.CuesTrack(track))
             throw std::runtime_error("cannot create WebM VP8 track");
         video->set_codec_id("V_VP8");
+        // libwebp converts RGB with BT.601. Without a label, players may assume BT.709.
+        mkvmuxer::Colour colour;
+        colour.set_matrix_coefficients(mkvmuxer::Colour::kSmpte170MMc);
+        colour.set_range(mkvmuxer::Colour::kBroadcastRange);
+        colour.set_transfer_characteristics(mkvmuxer::Colour::kIec6196621);
+        colour.set_primaries(mkvmuxer::Colour::kIturBt709P);
+        if (!video->SetColour(colour))
+            throw std::runtime_error("cannot set WebM video colors");
         video->set_frame_rate(double(options.fps_num) / options.fps_den);
         const VideoSampling clock{{options.fps_num, options.fps_den}, size_t(frames.shape()[3])};
         video->set_default_duration(uint64_t(clock.time_ns(1)));
+#ifdef SD_USE_OPUS
+        std::unique_ptr<OpusTrackEncoder> opus;
+        uint64_t audio_track = 0;
+        if (audio.data) {
+            opus        = std::make_unique<OpusTrackEncoder>(audio);
+            audio_track = segment.AddAudioTrack(opus_sample_rate, int(audio.channels), 0);
+            auto* sound = static_cast<mkvmuxer::AudioTrack*>(segment.GetTrackByNumber(audio_track));
+            if (!audio_track || !sound || !sound->SetCodecPrivate(opus->header().data(), opus->header().size()))
+                throw std::runtime_error("cannot create WebM Opus track");
+            sound->set_codec_id(mkvmuxer::Tracks::kOpusCodecId);
+            sound->set_codec_delay(opus->codec_delay_ns());
+            // The WebM Opus mapping requires an 80 ms pre-roll after seeking.
+            sound->set_seek_pre_roll(80000000);
+        }
+        const auto write_audio = [&](uint64_t until) {
+            if (!opus)
+                return;
+            while (const auto* packet = opus->next_packet(until)) {
+                if (!segment.AddFrameWithDiscardPadding(packet->data.data(), packet->data.size(), packet->discard_padding_ns, audio_track, packet->timestamp_ns, true))
+                    throw std::runtime_error("cannot mux WebM audio packet");
+            }
+        };
+#endif
         if (!options.metadata.empty()) {
             auto* tag = segment.AddTag();
             if (!tag || !tag->add_simple_tag("DGL", options.metadata.c_str()))
@@ -110,10 +147,20 @@ namespace sd::dgl::ops {
         for (size_t frame = 0; frame < clock.count; ++frame) {
             check_run_cancelled();
             auto packet = vp8_frame(video_frame_view(frames, frame), options.quality);
+#ifdef SD_USE_OPUS
+            write_audio(uint64_t(clock.time_ns(frame)));
+#endif
             if (!segment.AddFrame(packet.data(), packet.size(), track, uint64_t(clock.time_ns(frame)), true))
                 throw std::runtime_error("cannot mux WebM video frame");
         }
-        const auto duration = uint64_t(clock.time_ns(clock.count));
+        auto duration = uint64_t(clock.time_ns(clock.count));
+#ifdef SD_USE_OPUS
+        if (audio.data) {
+            write_audio(std::numeric_limits<uint64_t>::max());
+            const VideoSampling audio_clock{{audio.sample_rate, 1}, size_t(audio.sample_count)};
+            duration = std::max(duration, uint64_t(audio_clock.time_ns(audio_clock.count)));
+        }
+#endif
         segment.set_duration(double(duration) / segment.GetSegmentInfo()->timecode_scale());
         if (!segment.Finalize())
             throw std::runtime_error("cannot finalize WebM output");

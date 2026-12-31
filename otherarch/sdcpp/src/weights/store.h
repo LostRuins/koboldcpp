@@ -29,6 +29,9 @@ namespace sd::weights {
     struct HostPin {
         std::unique_ptr<SDHostRegistration> registration;
         uint64_t attempt = 0;
+        ggml_backend_t upload_queue = nullptr;
+        std::shared_ptr<ggml_backend_event> upload;
+        void wait_upload();
 
         bool registered_for(ggml_backend_t backend) const {
             return registration && registration->registered_for(backend);
@@ -140,6 +143,8 @@ namespace sd::weights {
         std::vector<TensorState*> states;
         bool shared = false;
         HostPin pin;
+        mutable std::weak_ptr<ggml_backend_event> last_use;
+        void wait_for_readers();
     };
 
     inline HostPin* TensorState::host_pin(const CachedLoraWeight* merged) const {
@@ -151,6 +156,8 @@ namespace sd::weights {
         ggml_backend_buffer_t buffer   = nullptr;
         ggml_context* staging_ctx      = nullptr;
         std::vector<std::pair<TensorState*, ggml_tensor*>> staged_tensors;
+        std::shared_ptr<ggml_backend_event> upload;
+        mutable std::weak_ptr<ggml_backend_event> last_use;
     };
 
     using LoadedTensors = std::vector<std::pair<TensorState*, ggml_tensor*>>;

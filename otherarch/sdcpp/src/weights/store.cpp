@@ -87,7 +87,23 @@ namespace sd::weights {
         state.move_to(location);
     }
 
+    void HostPin::wait_upload() {
+        if (upload) {
+            ggml_backend_event_synchronize(upload.get());
+            upload.reset();
+            upload_queue = nullptr;
+        }
+    }
+
+    void ParamsStorageBlock::wait_for_readers() {
+        pin.wait_upload();
+        if (auto event = last_use.lock())
+            ggml_backend_event_synchronize(event.get());
+        last_use.reset();
+    }
+
     void WeightStore::replace_storage_buffer(ParamsStorageBlock& block, ggml_backend_buffer_t buffer, ggml_backend_t location) {
+        block.wait_for_readers();
         for (auto* state : block.states)
             state->move_to(location);
         block.pin = {};
@@ -138,6 +154,10 @@ namespace sd::weights {
     }
 
     void WeightStore::free_compute_staging_block(ComputeStagingBlock& block) {
+        if (auto event = block.last_use.lock())
+            ggml_backend_event_synchronize(event.get());
+        else if (block.upload)
+            ggml_backend_event_synchronize(block.upload.get());
         for (auto& staged_tensor : block.staged_tensors) {
             TensorState* state          = staged_tensor.first;
             ggml_tensor* staging_tensor = staged_tensor.second;
@@ -221,6 +241,7 @@ namespace sd::weights {
     }
 
     void WeightStore::free_params_storage_block(ParamsStorageBlock& block, bool use_model_file) {
+        block.wait_for_readers();
         use_model_file = use_model_file || below_home(block);
         if (use_model_file) {
             // The active compute copy can outlive its host source. Clear the saved binding

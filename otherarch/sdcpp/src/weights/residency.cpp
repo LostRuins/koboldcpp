@@ -493,6 +493,8 @@ namespace sd::weights {
             BackendBuffer buffer{nullptr, ggml_backend_buffer_free};
             HostPin pin;
             std::vector<CachedLoraWeight> weights;
+
+            ~HostBlock() { pin.wait_upload(); }
         };
         auto host = std::make_shared<HostBlock>();
         host->weights.resize(states.size());
@@ -767,9 +769,14 @@ namespace sd::weights {
                         epochs.push_back(UINT64_MAX);
                     } else {
                         const auto& source = cached ? cached->tensor : *state->tensor;
-                        if (auto* pin = state->host_pin(cached))
+                        auto* pin = state->host_pin(cached);
+                        if (pin)
                             pin_host(*state, source.buffer, *pin);
-                        load.copy(source, *destination);
+                        if (pin && pin->registered_for(compute_backend) &&
+                            WeightTransfer::submit_registered(compute_backend, source, *destination, false))
+                            ggml_backend_synchronize(compute_backend);
+                        else
+                            load.copy(source, *destination);
                         epochs.push_back(cached ? cached->lora_epoch : state->storage_epoch());
                     }
                 }
@@ -1038,7 +1045,7 @@ namespace sd::weights {
                 .push_back(state);
         }
         size_t host_left = 0;
-        if (host_bytes > 0 && !fits_host_capacity_after_prefetch_reclaim(host_bytes, true, 0, host_left)) {
+        if (host_bytes > 0 && !make_room_for_host_weights(host_bytes, host_left)) {
             // Reserve RAM for tensors the compute device cannot read directly from a device buffer.
             std::unordered_set<const ggml_tensor*> view_bases;
             for (auto* state : required_states) {
@@ -1301,6 +1308,18 @@ namespace sd::weights {
         return nullptr;
     }
 
+    std::string Residency::weights_key(ggml_tensor* tensor) const {
+        auto* param = resolve_param_tensor(tensor);
+        if (param == nullptr)
+            return {};
+        const auto* state = store_.tensor_index().at(param);
+        if (state->resource == nullptr)
+            return {};
+        if (state->component != ModelComponent::LoRA && !state->resource->shared_weights_key_.empty())
+            return state->resource->shared_weights_key_;
+        return "#" + std::to_string(state->resource->id);
+    }
+
     bool Residency::resolve(const std::vector<ggml_tensor*>& tensors,
                                                       std::vector<TensorState*>& required_states,
                                                       ggml_backend_t compute_backend) const {
@@ -1444,6 +1463,37 @@ namespace sd::weights {
             }
             store_.release_lease(*state);
         }
+    }
+
+    bool Residency::release_after(const std::vector<ggml_tensor*>& tensors, ggml_backend_t backend,
+                                  const std::shared_ptr<ggml_backend_event>& event) {
+        std::vector<TensorState*> states;
+        if (!resolve(tensors, states))
+            return false;
+        for (const auto* state : states) {
+            const auto epoch = state->applied_epoch();
+            if (state->resource->applying_loras_ || (epoch != UINT64_MAX && epoch != state->resource->current_lora_epoch_))
+                return false;
+            if (const auto* copy = state->compute_copy()) {
+                if (copy->compute_backend != backend)
+                    return false;
+                continue;
+            }
+            const auto* storage = state->storage_copy();
+            if (!storage || !storage->buffer || storage->shared || state->params_backend() != backend ||
+                state->compute_backend != backend || state->split_buffer_type || ggml_backend_buffer_is_host(storage->buffer))
+                return false;
+        }
+        // Only the last read on this stream matters. Exact-size handoffs wait
+        // on the upload stream, all other releases wait before freeing storage.
+        for (const auto* state : states) {
+            if (const auto* copy = state->compute_copy())
+                copy->last_use = event;
+            else
+                state->storage_copy()->last_use = event;
+        }
+        finish_compute_backend_usage(states);
+        return true;
     }
 
     void Residency::release(const std::vector<ggml_tensor*>& tensors) {

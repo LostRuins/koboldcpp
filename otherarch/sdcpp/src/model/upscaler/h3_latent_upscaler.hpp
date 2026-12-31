@@ -380,6 +380,7 @@ namespace H3VUpsampler {
             sd::ggml_graph_cut::mark_graph_cut(h, "h3_latent_upscaler.conv_in", "x");
 
             ggml_tensor* emb = embed->forward(ctx, scale_input);
+            sd::ggml_graph_cut::mark_graph_cut(emb, "h3_latent_upscaler.conv_in", "emb");
             std::set<int> temporal_set(config.in_temporal.begin(), config.in_temporal.end());
             int max_idx = 0;
             for (int idx : config.in_res) {
@@ -408,6 +409,7 @@ namespace H3VUpsampler {
 
             ggml_tensor* g   = m;
             ggml_tensor* emb = embed->forward(ctx, scale_input);
+            sd::ggml_graph_cut::mark_graph_cut(emb, "h3_latent_upscaler.out_prelude", "emb");
             std::set<int> temporal_set(config.out_temporal.begin(), config.out_temporal.end());
             int max_idx = 0;
             for (int idx : config.out_res) {

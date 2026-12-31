@@ -27,6 +27,16 @@ namespace sd {
         ScopedVerboseToDebug& operator=(const ScopedVerboseToDebug&) = delete;
     };
 
+    class ScopedLogsToDebug {
+        bool previous_;
+
+    public:
+        ScopedLogsToDebug();
+        ~ScopedLogsToDebug();
+        ScopedLogsToDebug(const ScopedLogsToDebug&)            = delete;
+        ScopedLogsToDebug& operator=(const ScopedLogsToDebug&) = delete;
+    };
+
     struct SegmentProgress;
 
     struct ConsoleProgressLine {

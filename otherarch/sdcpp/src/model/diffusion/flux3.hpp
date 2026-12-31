@@ -163,6 +163,14 @@ namespace Flux3 {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* image, ggml_tensor* text, ggml_tensor* reference, ggml_tensor* timestep, ggml_tensor* zero, ggml_tensor* target, ggml_tensor* pe) {
             auto gc             = ctx->ggml_ctx;
             const int64_t width = image->ne[0], height = image->ne[1];
+            auto mark_prelude = [](ggml_tensor* tensor, const char* name) {
+                sd::ggml_graph_cut::mark_graph_cut(tensor, "flux3.prelude", name);
+            };
+            auto mark_mod = [&](const Flux::ModulationOut& mod, const std::string& name) {
+                if (mod.shift != nullptr && mod.shift->view_src != nullptr) {
+                    mark_prelude(mod.shift->view_src, name.c_str());
+                }
+            };
             auto time_in   = std::dynamic_pointer_cast<Flux::MLPEmbedder>(blocks["time_in"]);
             auto image_vec = time_in->forward(ctx, ggml_ext_timestep_embedding(ctx, timestep, 256, 10000, 1000.f));
             auto clean_vec = time_in->forward(ctx, ggml_ext_timestep_embedding(ctx, zero, 256, 10000, 1000.f));
@@ -172,6 +180,7 @@ namespace Flux3 {
                 image_vec     = ggml_add(gc, image_vec, ref_vec);
                 clean_vec     = ggml_add(gc, clean_vec, ref_vec);
             }
+            mark_prelude(image_vec, "image_vec");
             std::vector<std::string> modes{"image"};
             std::vector<ggml_tensor*> inputs{DiT::patchify(ctx, image, 1, 1)};
             if (reference) {
@@ -188,7 +197,9 @@ namespace Flux3 {
                 const auto& mode = modes[m];
                 auto vec         = m == 0 ? image_vec : clean_vec;
                 auto early       = std::dynamic_pointer_cast<Flux::Modulation>(blocks["early_stream_modulations." + mode])->forward(ctx, vec)[0];
+                mark_mod(early, "early_" + mode);
                 single_mods.push_back(std::dynamic_pointer_cast<Flux::Modulation>(blocks["single_stream_modulations." + mode])->forward(ctx, vec)[0]);
+                mark_mod(single_mods.back(), "single_" + mode);
                 lengths.push_back(inputs[m]->ne[1]);
                 auto h                 = std::dynamic_pointer_cast<Linear>(blocks[mode == "txt" ? "txt_in" : "emb_in." + mode])->forward(ctx, inputs[m]);
                 auto mode_pe           = ggml_view_4d(gc, pe, 2, 2, 64, lengths.back(), pe->nb[1], pe->nb[2], pe->nb[3], offset * pe->nb[3]);

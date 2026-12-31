@@ -284,8 +284,15 @@ bool parse_options(int argc, const char** argv, const std::vector<ArgOptions>& o
                         return;
                     }
                     try {
-                        option.target.set(std::stoi(argv[i]));
-                    } catch (const std::invalid_argument&) {
+                        const std::string value = argv[i];
+                        size_t end              = 0;
+                        int parsed              = std::stoi(value, &end);
+                        if (end != value.size()) {
+                            invalid_arg = true;
+                        } else {
+                            option.target.set(parsed);
+                        }
+                    } catch (const std::exception&) {
                         invalid_arg = true;
                     }
                     found_arg = true;
@@ -298,8 +305,15 @@ bool parse_options(int argc, const char** argv, const std::vector<ArgOptions>& o
                         return;
                     }
                     try {
-                        option.target.set(std::stof(argv[i]));
-                    } catch (const std::invalid_argument&) {
+                        const std::string value = argv[i];
+                        size_t end              = 0;
+                        float parsed            = std::stof(value, &end);
+                        if (end != value.size() || !std::isfinite(parsed)) {
+                            invalid_arg = true;
+                        } else {
+                            option.target.set(parsed);
+                        }
+                    } catch (const std::exception&) {
                         invalid_arg = true;
                     }
                     found_arg = true;
@@ -528,7 +542,8 @@ ArgOptions SDContextParams::get_options() {
         {"",
          "--split-mode",
          "weight distribution for modules assigned multiple devices (--backend \"diffusion=cuda0&cuda1\"): "
-         "layer (whole transformer blocks per device, default) or row (matmul rows split across devices, CUDA only). "
+         "layer (whole transformer blocks per device, default) or row (matmul rows split across devices). "
+         "Row requires GGML split-buffer support. With bundled or current upstream GGML, CUDA falls back to layer. "
          "Accepts a single mode or per-module assignments, e.g. row or diffusion=row,te=layer",
          (int)',',
          &split_mode},
@@ -547,6 +562,11 @@ ArgOptions SDContextParams::get_options() {
          "optional host memory budget in GiB for managed weight buffers. 0 disables the explicit limit",
          0,
          &max_ram},
+        {"",
+         "--segmented-compute",
+         "segmented graph execution: auto (default, memory-based selection), on (force segmented execution when supported), or off (monolithic execution)",
+         0,
+         &segmented_compute},
     };
 
     options.int_options = {
@@ -571,12 +591,8 @@ ArgOptions SDContextParams::get_options() {
          "disable asynchronous weight prefetch (defaults to false)",
          true, &disable_prefetch},
         {"",
-         "--disable-segmented-compute",
-         "force monolithic graph execution even when automatic graph cutting is needed (defaults to false)",
-         true, &disable_segmented_compute},
-        {"",
          "--eager-load",
-         "read params at model-load time into the highest residency location with free capacity instead of on first use (defaults to false)",
+         "read weights at model load as capacity allows; sd-server loads the startup model before listening (defaults to false)",
          true, &eager_load},
         {"",
          "--force-sdxl-vae-conv-scale",
@@ -716,12 +732,12 @@ ArgOptions SDContextParams::get_options() {
          }},
         {"",
          "--attn-type",
-         "auto|flash|sage|int8|sol|spark|off (i8 is an alias of int8) or module assignments (default: auto), "
-         "e.g. auto,diffusion=sol,te=off. sage, int8, sol, and spark are diffusion-only and use flash attention "
+         "auto|flash|sage|sage1|sage2|sage2++|sage3|int8|sol|spark|off (i8 is an alias of int8) or module assignments (default: auto), "
+         "e.g. auto,diffusion=sol,te=off. All sage modes, int8, sol, and spark are diffusion-only and use flash attention "
          "for unsupported layers. Repeated options and their aliases merge in order",
          [this](int argc, const char** argv, int index) {
              if (++index >= argc || argv[index][0] == '\0') {
-                 LOG_ERROR("--attn-type requires auto, flash, sage, int8, sol, spark, off, or module assignments");
+                 LOG_ERROR("--attn-type requires auto, flash, sage, sage1, sage2, sage2++, sage3, int8, sol, spark, off, or module assignments");
                  return -1;
              }
              return append_attn_type("--attn-type", argv[index]) ? 1 : -1;
@@ -754,7 +770,7 @@ ArgOptions SDContextParams::get_options() {
          }},
         {"",
          "--sage-attn",
-         "alias of --attn-type diffusion=sage: native CUDA SageAttention in the diffusion model, with flash attention fallback",
+         "alias of --attn-type diffusion=sage: CUDA, HIP or Vulkan SageAttention in the diffusion model, with flash attention fallback",
          [this](int, const char**, int) {
              return append_attn_type("--sage-attn", "diffusion=sage") ? 0 : -1;
          }},
@@ -988,7 +1004,7 @@ std::string SDContextParams::to_string() const {
         << "  max_vram: \"" << max_vram << "\",\n"
         << "  max_ram: \"" << max_ram << "\",\n"
         << "  disable_prefetch: " << disable_prefetch << ",\n"
-        << "  disable_segmented_compute: " << disable_segmented_compute << ",\n"
+        << "  segmented_compute: \"" << segmented_compute.value_or("") << "\",\n"
         << "  batched_cfg: " << batched_cfg << ",\n"
         << "  eager_load: " << eager_load << ",\n"
         << "  backend: \"" << backend << "\",\n"
@@ -1029,7 +1045,7 @@ bool SDContextParams::configure_dgl(sd_dgl_ctx_t* ctx) const {
            set("enable_mmap", enable_mmap) &&
            set("eager_load", eager_load) &&
            set("disable_prefetch", disable_prefetch) &&
-           set("disable_segmented_compute", disable_segmented_compute);
+           (!segmented_compute || sd_dgl_ctx_set(ctx, "segmented_compute", segmented_compute->c_str()));
 }
 
 SDOptPtr SDContextParams::to_context_opt() {
@@ -1092,7 +1108,7 @@ SDOptPtr SDContextParams::to_context_opt() {
     opt.set_string("max_vram", max_vram);
     opt.set_string("max_ram", max_ram);
     opt.set_bool("disable_prefetch", disable_prefetch);
-    opt.set_bool("disable_segmented_compute", disable_segmented_compute);
+    opt.set_string("segmented_compute", segmented_compute);
     opt.set_bool("batched_cfg", batched_cfg);
     opt.set_bool("eager_load", eager_load);
     opt.set_bool("run_once", run_once);
@@ -1166,7 +1182,7 @@ ArgOptions SDGenerationParams::get_options() {
          &control_type},
         {"",
          "--extra-sample-args",
-         "extra sampler/scheduler/guidance args, key=value list. CFG supports guidance_schedule; APG supports apg_eta, apg_momentum, apg_norm_threshold, apg_norm_threshold_smoothing; lcm supports noise_clip_std, noise_scale_start, noise_scale_end; flux supports base_shift, max_shift; ltx2 supports max_shift, base_shift, stretch, terminal; euler_ge supports gamma; beta scheduler supports alpha, beta; logit_normal supports mu, std, logsnr_min, logsnr_max, resolution_aware; llada_image supports uniform; lms supports lms_max_order, lms_shift, lms_divisions; noise-injecting samplers support noise_sampler with value iid (default except for dpm++2m_sde_bt) or brownian_tree; brownian_tree_rng supports cpu (default), cuda, std_default or sampler_rng",
+         "extra sampler/scheduler/guidance args, key=value list. CFG supports guidance_schedule; APG supports apg_eta, apg_momentum, apg_norm_threshold, apg_norm_threshold_smoothing; lcm supports noise_clip_std, noise_scale_start, noise_scale_end; flux supports base_shift, max_shift; ltx2 supports max_shift, base_shift, stretch, terminal; euler_ge supports gamma; beta scheduler supports alpha, beta; logit_normal supports mu, std, logsnr_min, logsnr_max, resolution_aware; llada_image supports uniform; image-to-image supports strength_as_noise_level and force_first_sigma; lms supports lms_max_order, lms_shift, lms_divisions; noise-injecting samplers support noise_sampler with value iid (default except for dpm++2m_sde_bt) or brownian_tree; brownian_tree_rng supports cpu (default), cuda, std_default or sampler_rng",
          (int)',',
          &extra_sample_args},
         {"",

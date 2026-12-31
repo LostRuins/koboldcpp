@@ -215,6 +215,10 @@ SD_API void sd_ctx_free(sd_ctx_t* ctx);
 // access. It can run scripts between generation calls.
 // Its lifetime is tied to ctx. Do not pass it to sd_dgl_ctx_free().
 SD_API sd_dgl_ctx_t* sd_ctx_get_dgl_ctx(sd_ctx_t* ctx);
+// Load the configured generation components into the cache without sampling.
+// Weight placement follows eager_load and the memory budgets. Requires an idle
+// context created without run_once.
+SD_API sd_status_t sd_ctx_preload_models(sd_ctx_t* ctx);
 // Copies the new model configuration into an idle context. The execution
 // settings, callbacks, and DGL component cache belong to the existing context.
 // Returns SD_STATUS_BUSY during generation, DGL execution, or a model probe.
@@ -395,9 +399,12 @@ SD_API sd_dgl_ctx_t* sd_dgl_ctx_create(void);
 SD_API sd_dgl_ctx_t* sd_dgl_ctx_create_once(void);
 SD_API void sd_dgl_ctx_free(sd_dgl_ctx_t* ctx);
 // Sets options on an idle context: max_vram, max_ram, conditioning_cache_size, batched_cfg,
-// n_threads, auto_fit, enable_mmap, eager_load, disable_prefetch, disable_segmented_compute,
+// n_threads, auto_fit, dry_run, enable_mmap, eager_load, disable_prefetch, segmented_compute
+// (deprecated alias: disable_segmented_compute),
 // embed_metadata (default on for DGL image/video saves) and log_execution_time
 // (default on for total DGL graph execution time).
+// dry_run (default off) measures model graphs and logs memory estimates. DGL returns
+// void and native generation returns a result with no images or video frames.
 // Threading, placement and weight-loading options invalidate cached models when changed.
 SD_API bool sd_dgl_ctx_set(sd_dgl_ctx_t* ctx, const char* key, const char* value);
 

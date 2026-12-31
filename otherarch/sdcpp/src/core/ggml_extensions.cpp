@@ -24,9 +24,11 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group) {
 
 #ifndef SD_USE_UPSTREAM_GGML
 #include "core/cpu/registration.h"
+#include "core/indexed_modulation.h"
 #include "ggml-ext.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
@@ -35,6 +37,44 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group) {
 #ifdef SD_BACKEND_EXTENSIONS
 #include "sd_backend_extensions.h"
 #endif
+
+#ifdef SD_USE_VULKAN
+bool sd_ggml_vulkan_cm1_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
+bool sd_ggml_vulkan_i8_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
+bool sd_ggml_vulkan_attention_v_cast_supported(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
+#endif
+
+#ifdef SD_USE_HIP
+namespace sd_hip {
+    bool attention_v_cast_supported(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
+}
+#endif
+
+bool sd_ggml_supports_attention_v_cast(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values) {
+#ifdef SD_USE_HIP
+    if (sd_hip::attention_v_cast_supported(device, attention, values))
+        return true;
+#endif
+#ifdef SD_USE_VULKAN
+    return sd_ggml_vulkan_attention_v_cast_supported(device, attention, values);
+#else
+    (void)device;
+    (void)attention;
+    (void)values;
+    return false;
+#endif
+}
+
+bool sd_ggml_supports_fused_swiglu(ggml_backend_dev_t device, const ggml_tensor* projected) {
+#ifdef SD_USE_VULKAN
+    return projected && (sd_ggml_vulkan_cm1_swiglu_supported(device, projected) ||
+                         sd_ggml_vulkan_i8_swiglu_supported(device, projected));
+#else
+    (void)device;
+    (void)projected;
+    return false;
+#endif
+}
 
 static bool modulate_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
     if (count != 2 && count != 3) {
@@ -65,6 +105,35 @@ ggml_ext_op_t sd_ggml_modulate_op() {
         return result;
     }();
     return op;
+}
+
+template <bool Residual>
+static bool indexed_modulation_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 4 || !inputs[0] || !inputs[1] || !inputs[2] || !inputs[3])
+        return false;
+    const auto* x     = inputs[0];
+    const auto* table = inputs[1];
+    const auto* other = inputs[2];
+    const auto* ids   = inputs[3];
+    if (x->type != GGML_TYPE_F32 || !ggml_is_matrix(x) || !ggml_is_contiguous(x) || x->ne[1] > INT_MAX ||
+        table->type != GGML_TYPE_F32 || !ggml_is_matrix(table) || table->ne[0] != x->ne[0] ||
+        table->nb[0] != sizeof(float) || table->nb[1] % sizeof(float) ||
+        ids->type != GGML_TYPE_I32 || !ggml_is_vector(ids) || !ggml_is_contiguous(ids) || ids->ne[0] != x->ne[1] ||
+        other->type != GGML_TYPE_F32 || !ggml_are_same_shape(other, Residual ? x : table) ||
+        (Residual ? !ggml_is_contiguous(other) : (other->nb[0] != sizeof(float) || other->nb[1] != table->nb[1])))
+        return false;
+    out->type = GGML_TYPE_F32;
+    std::memcpy(out->ne, x->ne, sizeof(out->ne));
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_indexed_modulation_op(bool residual) {
+    static const ggml_ext_op_desc mod  = {GGML_EXT_ABI_VERSION, "sd.indexed_modulate.v1", 0, indexed_modulation_infer<false>};
+    static const ggml_ext_op_desc gate = {GGML_EXT_ABI_VERSION, "sd.indexed_residual.v1", 0, indexed_modulation_infer<true>};
+    static const auto mod_op           = ggml_ext_register_op(&mod);
+    static const auto gate_op          = ggml_ext_register_op(&gate);
+    GGML_ASSERT(mod_op && gate_op);
+    return residual ? gate_op : mod_op;
 }
 
 bool sd_ggml_modulate_describe(const ggml_tensor* node) {
@@ -152,6 +221,41 @@ bool sd_ggml_rope_describe(const ggml_tensor* node) {
            std::memcmp(output.ne, node->ne, sizeof(output.ne)) == 0;
 }
 
+static bool qkv_rms_rope_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 2 || !inputs[0] || !inputs[1] || !attributes)
+        return false;
+    const auto* x  = inputs[0];
+    const auto* pe = inputs[1];
+    float eps;
+    std::memcpy(&eps, attributes, sizeof(eps));
+    if (!std::isfinite(eps) || eps < 0.f || x->type != GGML_TYPE_F32 || pe->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(pe) || x->ne[3] != 1 ||
+        x->ne[0] <= 0 || x->ne[0] % 3 || x->ne[1] <= 0 || x->ne[2] <= 0 ||
+        pe->ne[0] != 2 || pe->ne[1] != 2 || pe->ne[2] <= 0 || pe->ne[2] > (x->ne[0] / 3) / 2 ||
+        pe->ne[3] != x->ne[2])
+        return false;
+    *out = {GGML_TYPE_F32, {x->ne[0] / 3 * x->ne[1], x->ne[2], 3, 1}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_qkv_rms_rope_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.qkv_rms_rope.v1", sizeof(float), qkv_rms_rope_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_qkv_rms_rope_describe(const ggml_tensor* node) {
+    if (ggml_ext_op_get(node) != sd_ggml_qkv_rms_rope_op() || !ggml_is_contiguous(node))
+        return false;
+    ggml_ext_tensor_desc out;
+    return qkv_rms_rope_infer(node->src, 2, ggml_ext_op_attributes(node), &out) &&
+           node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
+}
+
 static bool vae_pad_3d_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
     if (count != 1 || !attributes || !inputs[0] || inputs[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[0]))
         return false;
@@ -188,6 +292,54 @@ bool sd_ggml_vae_pad_3d_describe(const ggml_tensor* node, SDVAEPad3DParams* para
         return false;
     std::memcpy(params, attributes, sizeof(*params));
     return true;
+}
+
+static bool audio_activation1d_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 5)
+        return false;
+    const auto* x      = inputs[0];
+    const auto* up_f   = inputs[1];
+    const auto* down_f = inputs[2];
+    const auto* alpha  = inputs[3];
+    const auto* beta   = inputs[4];
+    for (int i = 0; i < count; ++i) {
+        if (!inputs[i] || !ggml_is_contiguous(inputs[i]))
+            return false;
+    }
+    if (x->type != GGML_TYPE_F32 || up_f->type != GGML_TYPE_F32 ||
+        (down_f->type != GGML_TYPE_F32 && down_f->type != GGML_TYPE_F16) ||
+        alpha->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32)
+        return false;
+    if (!ggml_is_matrix(x) || x->ne[0] <= 0 || x->ne[1] <= 0)
+        return false;
+    for (const auto* filter : {up_f, down_f}) {
+        if (!ggml_is_vector(filter) || filter->ne[0] != SDAudioActivation1D::taps)
+            return false;
+    }
+    for (const auto* param : {alpha, beta}) {
+        if (!ggml_is_vector(param) || param->ne[0] != x->ne[1])
+            return false;
+    }
+    *out = {GGML_TYPE_F32, {x->ne[0], x->ne[1], 1, 1}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_audio_activation1d_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.audio_activation1d.v1", 0, audio_activation1d_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_audio_activation1d_describe(const ggml_tensor* node) {
+    if (ggml_ext_op_get(node) != sd_ggml_audio_activation1d_op() || !ggml_is_contiguous(node) || node->src[5])
+        return false;
+    ggml_ext_tensor_desc out;
+    return audio_activation1d_infer(node->src, 5, nullptr, &out) &&
+           node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
 }
 
 static bool vae_frame_norm_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
@@ -571,7 +723,7 @@ static bool sage_attn_infer(ggml_tensor* const* inputs, int count, const void* a
     SDSageAttentionParams params;
     std::memcpy(&params, attributes, sizeof(params));
     if (!std::isfinite(params.scale) || params.scale <= 0.f || !std::isfinite(params.v_scale) || params.v_scale <= 0.f ||
-        params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_INT8)
+        params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_3)
         return false;
     for (int i = 0; i < 3; ++i) {
         const auto* t = inputs[i];
@@ -817,6 +969,10 @@ void sd_ggml_register_extensions(ggml_backend_t backend) {
     }
     if (!cpu) {
 #ifdef SD_BACKEND_EXTENSIONS
+#ifdef SD_USE_VULKAN
+        // The fragment layout probe needs an initialized backend to submit GPU work.
+        sd_ggml_register_vulkan_attention(backend);
+#endif
         for (auto register_backend : sd_backend_extensions)
             register_backend(device);
 #endif

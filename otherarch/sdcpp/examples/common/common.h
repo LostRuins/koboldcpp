@@ -164,7 +164,7 @@ struct SDContextParams {
     std::optional<std::string> max_vram;
     std::optional<std::string> max_ram;
     std::optional<bool> disable_prefetch;
-    std::optional<bool> disable_segmented_compute;
+    std::optional<std::string> segmented_compute;
     std::optional<bool> eager_load;
     std::optional<bool> run_once;
     std::optional<bool> batched_cfg;

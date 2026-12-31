@@ -11,6 +11,8 @@ previews. Choose the file matching the base model.
 | TAEHV for Wan 2.1 | [taew2_1.safetensors](https://github.com/madebyollin/taehv/blob/main/safetensors/taew2_1.safetensors) | `--taesd` / `--tae` | Qwen Image, Anima, Wan 2.1, and Wan 2.2 A14B |
 | TAEHV for Wan 2.2 5B | [taew2_2.safetensors](https://github.com/madebyollin/taehv/blob/main/safetensors/taew2_2.safetensors) | `--taesd` / `--tae` | Wan 2.2 TI2V 5B only |
 | TAEQI2.1 | [taeqi2_1.safetensors](https://huggingface.co/madebyollin/taeqi2_1/blob/main/taeqi2_1.safetensors) | `--taesd` / `--tae` | Qwen Image 2.1, including RGBA |
+| TAEF2 | [taef2.safetensors](https://huggingface.co/madebyollin/taef2/blob/main/taef2.safetensors) | `--taesd` / `--tae` | Models using the FLUX.2 VAE (e.g. FLUX.2, FLUX.3) |
+| Tiny Klein 3 (fine-tuned TAEF2) | [tiny_klein3_v2.safetensors](https://huggingface.co/Patil/tiny-flux-klien-3-vae/blob/main/tiny_klein3_v2.safetensors) (recommended) or [tiny_klein3_ft.safetensors](https://huggingface.co/Patil/tiny-flux-klien-3-vae/blob/main/tiny_klein3_ft.safetensors) | `--taesd` / `--tae` | Models using the FLUX.2 VAE (e.g. FLUX.2, FLUX.3); decoder fine-tuned for FLUX.3 Klein latents |
 
 ### TAEHV (Qwen Image, Anima, and Wan)
 
@@ -25,6 +27,31 @@ possible quality tradeoff.
 images. Download the official file directly; conversion is unnecessary. Replace
 `--vae PATH` with `--taesd taeqi2_1.safetensors` in the
 [Qwen Image 2.1 examples](qwen_image_2.1.md).
+
+### FLUX.2 / FLUX.3 (TAEF2 and tiny Klein 3)
+
+[TAEF2](https://huggingface.co/madebyollin/taef2) is a tiny autoencoder for
+the 32-channel FLUX.2 VAE latent space shared by FLUX.2 and FLUX.3 models.
+[tiny Klein 3](https://huggingface.co/Patil/tiny-flux-klien-3-vae) fine-tunes
+the TAEF2 decoder (the encoder is unchanged) for FLUX.3 Klein latents, at
+2.68M parameters versus roughly 84M for the full VAE. Its raw TAESD-format
+tensor names are accepted directly; no conversion is needed. Replace
+`--vae PATH` with `--taesd ../models/vae/tiny_klein3_v2.safetensors` on
+Linux/macOS, or `--taesd ..\models\vae\tiny_klein3_v2.safetensors` on Windows
+PowerShell, in the
+[FLUX.2 examples](flux2.md) or
+[FLUX.3 examples](flux3.md). Any model that uses the FLUX.2 VAE latent space
+can load these files; model loading and synthetic CPU encode/decode
+round-trips have been checked, but generation quality was not evaluated. In
+DGL, pass the diffusion model's family (for example `flux2_klein` or
+`flux3_klein`):
+
+```dgl
+vae = load_tae("models/vae/tiny_klein3_v2.safetensors", family = "flux2_klein")
+```
+
+A tiny autoencoder can reduce VAE memory requirements and decode much
+faster, with a possible quality tradeoff.
 
 ### Download commands
 
@@ -89,6 +116,30 @@ curl.exe -L -o ..\models\vae\taeqi2_1.safetensors https://huggingface.co/madebyo
 
 ```sh
 curl -L -o ../models/vae/taeqi2_1.safetensors https://huggingface.co/madebyollin/taeqi2_1/resolve/main/taeqi2_1.safetensors
+```
+
+**Windows (PowerShell)**
+
+```powershell
+curl.exe -L -o ..\models\vae\taef2.safetensors https://huggingface.co/madebyollin/taef2/resolve/main/taef2.safetensors
+```
+
+**Linux/macOS**
+
+```sh
+curl -L -o ../models/vae/taef2.safetensors https://huggingface.co/madebyollin/taef2/resolve/main/taef2.safetensors
+```
+
+**Windows (PowerShell)**
+
+```powershell
+curl.exe -L -o ..\models\vae\tiny_klein3_v2.safetensors https://huggingface.co/Patil/tiny-flux-klien-3-vae/resolve/main/tiny_klein3_v2.safetensors
+```
+
+**Linux/macOS**
+
+```sh
+curl -L -o ../models/vae/tiny_klein3_v2.safetensors https://huggingface.co/Patil/tiny-flux-klien-3-vae/resolve/main/tiny_klein3_v2.safetensors
 ```
 
 ## Usage

@@ -339,9 +339,17 @@ int main(int argc, const char** argv) {
         &models,
     };
 
-    if (has_current_model(runtime) && std::string_view(sd_get_model_version_name(runtime.sd_ctx)) == "Unknown") {
-        LOG_ERROR("Startup model validation failed: %s", sd_get_last_error());
-        return 1;
+    if (has_current_model(runtime)) {
+        if (ctx_params.eager_load.value_or(false)) {
+            LOG_INFO("Loading startup model before listening");
+            if (sd_ctx_preload_models(runtime.sd_ctx) != SD_STATUS_OK) {
+                LOG_ERROR("Startup model loading failed: %s", sd_get_last_error());
+                return 1;
+            }
+        } else if (std::string_view(sd_get_model_version_name(runtime.sd_ctx)) == "Unknown") {
+            LOG_ERROR("Startup model validation failed: %s", sd_get_last_error());
+            return 1;
+        }
     }
 
     try {
@@ -352,6 +360,7 @@ int main(int argc, const char** argv) {
     }
 
     std::thread async_worker(async_job_worker, std::ref(runtime));
+    std::thread download_worker(download_job_worker, std::ref(runtime));
 
     SDHttpServer svr(svr_params);
 
@@ -407,8 +416,13 @@ int main(int argc, const char** argv) {
     {
         std::lock_guard<std::mutex> lock(async_job_manager.mutex);
         async_job_manager.stop = true;
+        for (auto& entry : async_job_manager.jobs)
+            if (entry.second->kind == AsyncJobKind::DglDownload)
+                entry.second->cancel_requested.store(true);
     }
     async_job_manager.cv.notify_all();
+    async_job_manager.download_cv.notify_all();
     async_worker.join();
+    download_worker.join();
     return exit_code;
 }

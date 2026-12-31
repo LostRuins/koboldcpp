@@ -103,6 +103,7 @@ are detected from their weights.
 | ClipProj projection (for a plain Qwen3-VL-4B or Qwen3-VL-8B) | [Safetensors](https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3) | `--embeddings-connectors` | Pair with a matching Qwen3-VL-4B/8B `--llm` |
 | vae | [Safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/vae) | `--vae` | Use matching VAE |
 | audio vae | [Safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/vae) | `--audio-vae` | Required |
+| Pika H3 Flex LoRA | [FL2VA and Ref2VA adapters](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/loras) | DGL `lora_paths` | Match the adapter to the FL2VA or Ref2VA transformer. |
 
 ## Usage
 
@@ -130,6 +131,8 @@ Select optional components when required by your checkpoint or task.
 | --- | --- |
 | [Text to audio/video](../../dgl-templates/minimax_h3/minimax-h3-text-to-av.dgl) | Generate video and its soundtrack together. |
 | [pi-H3 text to audio/video](../../dgl-templates/minimax_h3/pi-h3-text-to-av.dgl) | Generate video and its soundtrack in four Euler steps with the native H3 VAEs. |
+| [Pika H3 Flex FL2VA](../../dgl-templates/minimax_h3/pika-h3-flex-fl2va.dgl) | Generate from text, optionally supplying the first frame, last frame or both. |
+| [Pika H3 Flex Ref2VA](../../dgl-templates/minimax_h3/pika-h3-flex-ref2va.dgl) | Use pictures, videos or audio clips as references. |
 | [First/last-frame conditioning](../../dgl-templates/minimax_h3/minimax-h3-first-last-frame.dgl) | Guide the video with endpoint images. |
 | [Reference to audio/video](../../dgl-templates/minimax_h3/minimax-h3-reference-to-av.dgl) | Condition on lists of pictures, videos and audio, like the ComfyUI R2V template. |
 | [Reference with frame-indexed guides](../../dgl-templates/minimax_h3/minimax-h3-reference-guides.dgl) | Advanced: add first/last-frame guides and audio anchored at an output frame to a picture reference. |
@@ -169,6 +172,23 @@ The script applies the adapter's full-weight replacements and its LoRA at
 strength `1.0`. It uses the four-step pi-H3 schedule with video shift `12`,
 audio shift `3`, maximum raw sigma `0.96`, and final step size scale `0.6`.
 The adapter with `dwd` in its name requires a separate decoder head.
+
+#### Pika H3 Flex
+
+Place the matching LoRA in `models/loras/minimax/` or set `lora_paths` to its
+location. Both templates use the MiniMax-H3 text encoder and VAEs, LoRA
+strength `1.0` and the six-step LCM schedule.
+Use the Pika adapter on its own without another acceleration LoRA.
+
+- **FL2VA** pairs `pika_h3_flex_fl2va_v1_bf16.safetensors` with the FL2VA
+  transformer. Leave both frame lists empty for text alone. Each of
+  `first_frame_paths` and `last_frame_paths` accepts one image, center-cropped
+  to the output aspect ratio.
+- **Ref2VA** pairs `pika_h3_flex_ref2va_v1_bf16.safetensors` with the Ref2VA
+  transformer. Replace the example picture with your references and update
+  the [prompt tags](#reference-to-audio-video) to match. With `video_audio`
+  enabled, only videos with a soundtrack consume an `<Audio n>` tag.
+  Standalone audio clips follow the soundtracks in the numbering.
 
 #### Reference-to-audio-video
 
@@ -581,6 +601,9 @@ They already include video flow shift 12, so keep the default flow shift.
 - Width and height are aligned upward to a multiple of 32.
 - Frame count is aligned upward to the `17k + 5` grid, with a minimum of 5.
 - MiniMax-H3 runs at 24 fps; another requested value is overridden.
+- Feed-forward layers use the backend's default matrix multiplication
+  precision. For FP16 and block-quantized weights, the model scales inputs
+  by 1/128 and restores the output scale to reduce the risk of FP16 overflow.
 - Attention head grouping is controlled by
   `--model-args minimax_h3_attn_chunk_budget=2`, in GiB (default: `2`).
   The budget estimates the size of a single FP32 Q/K tensor per group:

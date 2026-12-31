@@ -44,6 +44,7 @@ struct DGLModeParams {
     bool validate() const;
     int run(const SDContextParams& options,
             bool embed_metadata,
+            bool dry_run,
             sd_generation_progress_cb_t callback,
             void* userdata,
             const sd_progress_options_t& progress,

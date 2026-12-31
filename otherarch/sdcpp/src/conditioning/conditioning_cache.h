@@ -7,6 +7,7 @@
 
 #include "conditioning/conditioner.h"
 #include "conditioning/textual_inversion.h"
+#include "core/dry_run.h"
 #include "core/util.h"
 
 class ConditioningCache {
@@ -107,7 +108,8 @@ public:
     }
 
     SDCondition get(Conditioner& conditioner, int n_threads, const ConditionerParams& params) {
-        if (capacity_ == 0) {
+        // Dry-run conditions are zeros and must not be served to a real run.
+        if (capacity_ == 0 || sd::DryRun::active() != nullptr) {
             return conditioner.get_learned_condition(n_threads, params);
         }
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {

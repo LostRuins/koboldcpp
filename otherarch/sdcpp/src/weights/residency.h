@@ -38,8 +38,8 @@ namespace sd::weights {
         virtual ~LoraMerge() = default;
         // Commits the copies of each finished group before merging the next, so a reclaim the next
         // merge makes keeps them; reports whether device memory stopped it, and why.
-        virtual bool merge(const std::vector<MergeUnit>& units, const CommitMerged& commit, bool& capacity_failure,
-                           std::string& capacity_error) = 0;
+        virtual bool merge(const std::vector<MergeUnit>& units, const CommitMerged& commit, bool can_reduce_residency,
+                           bool& capacity_failure, std::string& capacity_error) = 0;
         // Later merges start again from the originals.
         virtual void restart() = 0;
         // F32 update bytes one merge graph takes by default; batched merges start from it.
@@ -121,9 +121,16 @@ namespace sd::weights {
         // Loads, stages and merges the weights; on success the caller holds their leases.
         AllocStatus prepare(const std::vector<ggml_tensor*>& tensors, bool prefetch_upload = false);
         void release(const std::vector<ggml_tensor*>& tensors);
+        bool release_after(const std::vector<ggml_tensor*>& tensors, ggml_backend_t backend,
+                           const std::shared_ptr<ggml_backend_event>& event);
         void evict_session_copies(const std::vector<ggml_tensor*>& tensors);
         bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors, ggml_backend_t compute_backend);
         ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const;
+        // Identifies whose weights a tensor is: the shared weights key, which a model and its LoRA
+        // variants share, else its resource. Empty for a tensor residency does not know.
+        std::string weights_key(ggml_tensor* tensor) const;
+        // Whether host memory can take an allocation now, without reclaiming anything.
+        bool host_memory_available(size_t pending) const;
 
         void register_runtime_owner(uintptr_t owner_id) { runtime_owners_.insert(owner_id); }
         void remove_runtime_owner(uintptr_t owner_id);
@@ -199,8 +206,10 @@ namespace sd::weights {
         PrefetchPlan plan_prefetch(const std::vector<ggml_tensor*>& tensors, bool files_only) const override;
         std::vector<PrefetchCandidate> prefetch_candidates(const std::vector<TensorState*>& states, bool files_only, bool model) const;
         PrefetchPublication file_publication(const TensorState& state) const;
+        static bool use_streaming_prefetch(ggml_backend_t backend);
         bool admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states) override;
         bool admit_device(const DeviceAdmission& device) override;
+        bool retain_file_storage(size_t bytes) const override;
         void pin_host(const TensorState& state, ggml_backend_buffer_t buffer, HostPin& pin) override;
         size_t reclaim_pins(const TensorState& state, size_t bytes);
         bool still_current(const TensorState& state, const PrefetchExpectation& expected) const override;
@@ -271,9 +280,10 @@ namespace sd::weights {
         // Where a weight's data comes from in its model file, delivered into destination.
         static ReadTarget read_target(const TensorState& state, ggml_tensor* destination);
         bool can_mmap_storage(const TensorState& state) const;
-        size_t host_weight_bytes() const;
+        size_t host_weight_bytes(bool include_prefetch = true) const;
         // Executes the first RAM reclaim action the planner allows.
-        bool evict_host_weight_block(const std::unordered_set<TensorState*>& protected_states, const PriorityLimit* limit);
+        bool evict_host_weight_block(const Request& request);
+        bool make_room_for_host_weights(size_t bytes, size_t& available);
         using HostPins = std::unordered_map<uintptr_t, HostPin*>;
         // With pins, the planner ranks only these registrations and leaves the RAM copies in place.
         Snapshot residency_snapshot(const Request& plan, ggml_backend_t backend, const HostPins* pins = nullptr) const;
@@ -288,7 +298,8 @@ namespace sd::weights {
         AllocStatus stage_tensors_to_compute_backend(const std::vector<TensorState*>& states);
 
         size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,
-                                          bool missing_only) const;
+                                          bool missing_only,
+                                          ggml_backend_t planned_backend = nullptr) const;
         size_t compute_backend_resident_bytes(ggml_backend_t compute_backend) const;
         // Net device bytes revoking prefetch frees for a request: what the prefetcher releases, less the
         // request's weights that lose their credit and must be allocated again.

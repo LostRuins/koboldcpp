@@ -15,6 +15,7 @@
 #include "core/ggml_tensor_utils.h"
 
 #include "core/ggml_graph_cut.h"
+#include "core/indexed_modulation.h"
 #include "model/common/block.hpp"
 #include "model/diffusion/dit.hpp"
 #include "model/diffusion/model.hpp"
@@ -209,9 +210,9 @@ namespace MiniMaxH3 {
     };
 
     struct LowRankLinear : public UnaryBlock {
-        LowRankLinear(int64_t in_features, int64_t rank, int64_t out_features, bool force_prec_f32 = false, float scale = 1.f) {
-            blocks["down"] = std::make_shared<Linear>(in_features, rank, false, false, force_prec_f32, scale);
-            blocks["up"]   = std::make_shared<Linear>(rank, out_features, false, false, force_prec_f32, scale);
+        LowRankLinear(int64_t in_features, int64_t rank, int64_t out_features) {
+            blocks["down"] = std::make_shared<Linear>(in_features, rank, false);
+            blocks["up"]   = std::make_shared<Linear>(rank, out_features, false);
         }
 
         std::shared_ptr<Linear> part(const char* name) {
@@ -225,11 +226,11 @@ namespace MiniMaxH3 {
         }
     };
 
-    static std::shared_ptr<UnaryBlock> make_linear(int64_t in_features, int64_t out_features, int64_t rank, bool force_prec_f32 = false, float scale = 1.f) {
+    static std::shared_ptr<UnaryBlock> make_linear(int64_t in_features, int64_t out_features, int64_t rank) {
         if (rank > 0) {
-            return std::make_shared<LowRankLinear>(in_features, rank, out_features, force_prec_f32, scale);
+            return std::make_shared<LowRankLinear>(in_features, rank, out_features);
         }
-        return std::make_shared<Linear>(in_features, out_features, false, false, force_prec_f32, scale);
+        return std::make_shared<Linear>(in_features, out_features, false);
     }
 
     struct MLP : public UnaryBlock {
@@ -240,26 +241,24 @@ namespace MiniMaxH3 {
             int64_t fc1_rank = 0,
             int64_t fc2_rank = 0)
             : ffn_hidden_size(ffn_hidden_size) {
-            blocks["fc1"] = make_linear(hidden_size, ffn_hidden_size * 2, fc1_rank, true, 1.f / 128.f);
-            blocks["fc2"] = make_linear(ffn_hidden_size, hidden_size, fc2_rank, true, 1.f / 128.f);
+            blocks["fc1"] = make_linear(hidden_size, ffn_hidden_size * 2, fc1_rank);
+            blocks["fc2"] = make_linear(ffn_hidden_size, hidden_size, fc2_rank);
         }
 
         void init_params(ggml_context* ctx,
                          const String2TensorStorage& tensors = {},
                          const std::string prefix            = "") override {
-            // INT8 accumulates in INT32 and returns FP32, so it needs no FP16 overflow scaling.
-            auto set_scale = [&](const std::shared_ptr<GGMLBlock>& block, const std::string& name) {
-                auto linear = std::dynamic_pointer_cast<Linear>(block);
-                linear->set_scale(get_type(prefix + name + ".weight", tensors, GGML_TYPE_F32) == GGML_TYPE_I8
-                                      ? 1.f
-                                      : 1.f / 128.f);
+            // Block-quantized weights can also use FP16 GEMM and overflow on large activations.
+            auto set_scale = [&](const std::shared_ptr<Linear>& linear, const std::string& name) {
+                const auto type = get_type(prefix + name + ".weight", tensors, GGML_TYPE_F32);
+                linear->set_scale(type == GGML_TYPE_F16 || ggml_is_quantized(type) ? 1.f / 128.f : 1.f);
             };
             for (const std::string name : {"fc1", "fc2"}) {
                 if (auto low_rank = std::dynamic_pointer_cast<LowRankLinear>(blocks[name])) {
                     set_scale(low_rank->part("down"), name + ".down");
                     set_scale(low_rank->part("up"), name + ".up");
                 } else {
-                    set_scale(blocks[name], name);
+                    set_scale(std::dynamic_pointer_cast<Linear>(blocks[name]), name);
                 }
             }
         }
@@ -283,6 +282,16 @@ namespace MiniMaxH3 {
                 // Matmul outputs are F32 even for quantized weights.
                 size_t token_bytes = ggml_row_size(GGML_TYPE_F32, std::max(x->ne[0], 2 * ffn_hidden_size)) * x->ne[2] * x->ne[3];
                 chunk_size         = static_cast<int64_t>(std::min<size_t>(chunk_size, std::max<size_t>(1, chunk_budget / token_bytes)));
+#ifndef SD_USE_UPSTREAM_GGML
+                // A fused projection stores only the activated half of the packed gate/up matrix.
+                const size_t fused_bytes = ggml_row_size(GGML_TYPE_F32, std::max(x->ne[0], ffn_hidden_size));
+                if (chunk_size < x->ne[1] && ggml_is_matrix(x) && ggml_is_contiguous(x) &&
+                    size_t(x->ne[1]) <= chunk_budget / fused_bytes) {
+                    auto* projected = fc1->forward(ctx, x);
+                    if (sd_ggml_supports_fused_swiglu(ggml_backend_get_device(ctx->backend), projected))
+                        return fc2->forward(ctx, ggml_swiglu(ctx->ggml_ctx, projected));
+                }
+#endif
             }
             if (chunk_size == x->ne[1]) {
                 return forward_chunk(x);
@@ -625,8 +634,8 @@ namespace MiniMaxH3 {
                                                 projection,
                                                 hidden_size * expand,
                                                 timestep_rows * modalities);
-        auto selected         = ggml_ext_slice(runner_ctx, reshaped, 1, row, row + 1);
-        return ggml_ext_chunk(runner_ctx, selected, expand, 0);
+        auto selected         = ggml_ext_slice(runner_ctx, reshaped, 1, row, row + 1, false);
+        return ggml_ext_chunk(runner_ctx, selected, expand, 0, false);
     }
 
     struct TransformerBlock : public GGMLBlock {
@@ -659,6 +668,7 @@ namespace MiniMaxH3 {
                              const std::vector<TokenModulationSpan>& segments,
                              ggml_tensor* pe,
                              ggml_tensor* token_indices,
+                             ggml_tensor* modulation_indices,
                              int64_t tile_rows,
                              int64_t exact_prefix,
                              const std::string& block_name) {
@@ -668,6 +678,31 @@ namespace MiniMaxH3 {
             auto mlp   = std::dynamic_pointer_cast<MLP>(blocks["mlp"]);
             auto adaln = std::dynamic_pointer_cast<AdaLayerNormModulation>(blocks["adaln_proj"]);
             auto mods  = adaln->forward(ctx, t_emb);
+
+#ifndef SD_USE_UPSTREAM_GGML
+            if (modulation_indices) {
+                // Keep the six compact tables outside the projection chains so
+                // fused kernels can look up the modulation row directly.
+                ctx->expand_graph(x);
+                ggml_tensor* tables[6];
+                const size_t row_bytes = config.hidden_size * sizeof(float);
+                GGML_ASSERT(mods->type == GGML_TYPE_F32 && ggml_is_contiguous(mods));
+                for (int i = 0; i < 6; ++i) {
+                    tables[i] = ggml_view_2d(ctx->ggml_ctx, mods, config.hidden_size, mods->ne[1] * 3, 6 * row_bytes, i * row_bytes);
+                    ctx->expand_graph(tables[i]);
+                }
+                auto indexed = [&](ggml_tensor* value, int i, ggml_tensor* residual = nullptr) {
+                    ggml_tensor* sources[] = {value, tables[i], residual ? residual : tables[i - 1], modulation_indices};
+                    return ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_indexed_modulation_op(residual != nullptr), sources, 4, nullptr);
+                };
+                auto input  = indexed(norm1->forward(ctx, x), 1);
+                auto qkv    = attn->project_qkv(ctx, {input});
+                auto proj   = attn->project_output(ctx, attn->attend(ctx, qkv, pe, exact_prefix));
+                auto res    = indexed(proj, 2, x);
+                auto hidden = indexed(norm2->forward(ctx, res), 4);
+                return indexed(mlp->forward(ctx, hidden), 5, res);
+            }
+#endif
 
             std::vector<std::vector<ggml_tensor*>> rows;
             std::vector<ggml_tensor*> inputs;
@@ -794,7 +829,7 @@ namespace MiniMaxH3 {
             auto mods      = adaln->forward(ctx, t_emb);
             auto apply     = [&](const TokenModulationSpan& segment) {
                 auto row   = modulation_row(ctx, mods, config.hidden_size, 2, 1, segment.modulation_row);
-                auto value = norm->forward(ctx, ggml_ext_slice(ctx, x, 1, segment.start, segment.end));
+                auto value = norm->forward(ctx, ggml_ext_slice(ctx, x, 1, segment.start, segment.end, false));
                 return ggml_add(ctx->ggml_ctx,
                                 ggml_add(ctx->ggml_ctx, value, ggml_mul(ctx->ggml_ctx, value, row[1])),
                                 row[0]);
@@ -953,6 +988,7 @@ namespace MiniMaxH3 {
                                                       const std::vector<TokenModulationSpan>& segments,
                                                       const std::vector<SequenceSegment>& sequence_segments,
                                                       ggml_tensor* token_indices,
+                                                      ggml_tensor* modulation_indices,
                                                       int64_t tile_rows,
                                                       const TokenModulationSpan& video_segment,
                                                       const TokenModulationSpan& audio_segment,
@@ -1012,8 +1048,6 @@ namespace MiniMaxH3 {
                 audio_rows         = audio_rows == nullptr ? audio : ggml_concat(ctx->ggml_ctx, audio_rows, audio, 1);
                 audio_embeds       = std::dynamic_pointer_cast<Linear>(blocks["audio_patch_proj"])->forward(ctx, audio_rows);
             }
-            context = refine_context(ctx, context);
-
             ggml_tensor* h = nullptr;
             auto append    = [&](ggml_tensor* value) {
                 h = h == nullptr ? value : ggml_concat(ctx->ggml_ctx, h, value, 1);
@@ -1036,13 +1070,13 @@ namespace MiniMaxH3 {
                                           audio_embeds,
                                           1,
                                           target_audio_range.first,
-                                          target_audio_range.second));
+                                          target_audio_range.second, false));
                 } else {
                     append(ggml_ext_slice(ctx,
                                           video_embeds,
                                           1,
                                           target_video_range.first,
-                                          target_video_range.second));
+                                          target_video_range.second, false));
                 }
             }
             GGML_ASSERT(h != nullptr);
@@ -1061,7 +1095,7 @@ namespace MiniMaxH3 {
                 const auto name = "blocks." + std::to_string(i);
                 auto block      = std::dynamic_pointer_cast<TransformerBlock>(blocks[name]);
                 const auto cut  = "minimax_h3." + name;
-                h               = block->forward(ctx, h, t_emb, segments, pe, token_indices, tile_rows, video_segment.start, cut);
+                h               = block->forward(ctx, h, t_emb, segments, pe, token_indices, modulation_indices, tile_rows, video_segment.start, cut);
                 sd::ggml_graph_cut::mark_graph_cut(h, cut, "hidden_states");
             }
 
@@ -1348,6 +1382,7 @@ namespace MiniMaxH3 {
         sd::Tensor<int32_t> curve_upper_index_input_cache;
         sd::Tensor<float> curve_fraction_input_cache;
         sd::Tensor<int32_t> token_index_input_cache;
+        sd::Tensor<int32_t> modulation_index_input_cache;
 
         MiniMaxH3Runner(ggml_backend_t backend,
                         const String2TensorStorage& tensors,
@@ -1406,8 +1441,22 @@ namespace MiniMaxH3 {
             return ggml_concat(ctx, video, audio, 3);
         }
 
+        ggml_tensor* refined_context(GGMLRunnerContext* ctx, ggml_cgraph* graph, const sd::Tensor<float>& input, uint64_t prefix_id) {
+            if (!prefix_id || input.shape()[0] == config.hidden_size) {
+                return model.refine_context(ctx, make_input(input));
+            }
+            const auto key = "minimax_h3.context." + std::to_string(prefix_id);
+            if (auto* cached = get_cache_tensor_by_name(key)) {
+                return cached;
+            }
+            auto* context = model.refine_context(ctx, make_input(input));
+            cache(key, context, graph);
+            return context;
+        }
+
         ggml_cgraph* build_graph(const sd::Tensor<float>& packed,
                                  const sd::Tensor<float>& context_tensor,
+                                 uint64_t prefix_id,
                                  const std::vector<sd::Tensor<float>>& condition_videos,
                                  const std::vector<sd::Tensor<float>>& condition_audios,
                                  const PackedSequenceLayout& layout,
@@ -1440,7 +1489,6 @@ namespace MiniMaxH3 {
                                              audio_values * sizeof(float),
                                              video_values * sizeof(float));
             }
-            auto context = make_input(context_tensor);
             std::vector<ggml_tensor*> condition_inputs;
             condition_inputs.reserve(condition_videos.size());
             for (const auto& condition : condition_videos) {
@@ -1530,28 +1578,64 @@ namespace MiniMaxH3 {
                 }
                 token_indices = make_input(token_index_input_cache);
             }
-            auto graph      = new_graph_custom(graph_size);
-            auto runner_ctx = get_context(graph);
-            auto output     = model.forward(&runner_ctx,
-                                            video,
-                                            audio,
-                                            context,
-                                            condition_inputs,
-                                            audio_condition_inputs,
-                                            positions,
-                                            timestep_features,
-                                            endpoint_features,
-                                            curve_indices,
-                                            curve_upper_indices,
-                                            curve_fractions,
-                                            layout.segments,
-                                            layout.sequence_segments,
-                                            token_indices,
-                                            tile_rows,
-                                            layout.video_segment,
-                                            layout.audio_segment,
-                                            sigma_v,
-                                            video_sigma_next);
+            auto graph                      = new_graph_custom(graph_size);
+            auto runner_ctx                 = get_context(graph);
+            ggml_tensor* modulation_indices = nullptr;
+#ifndef SD_USE_UPSTREAM_GGML
+            const int64_t tokens  = static_cast<int64_t>(layout.positions.size() / 3);
+            auto supports_indexed = [&]() {
+                if (!runner_ctx.backend)
+                    return false;
+                const std::unique_ptr<ggml_context, decltype(&ggml_free)> probe(
+                    ggml_init({6 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+                if (!probe)
+                    return false;
+                auto c     = probe.get();
+                auto x     = ggml_new_tensor_2d(c, GGML_TYPE_F32, config.hidden_size, tokens);
+                auto ids   = ggml_new_tensor_1d(c, GGML_TYPE_I32, tokens);
+                auto mods  = ggml_new_tensor_2d(c, GGML_TYPE_F32, 6 * config.hidden_size, 3 * layout.timesteps.size());
+                auto table = ggml_view_2d(c, mods, config.hidden_size, mods->ne[1], mods->nb[1], x->nb[1]);
+                for (bool residual : {false, true}) {
+                    ggml_tensor* inputs[] = {x, table, residual ? x : table, ids};
+                    auto op               = ggml_ext_op_create(c, sd_ggml_indexed_modulation_op(residual), inputs, 4, nullptr);
+                    if (!op || !ggml_backend_supports_op(runner_ctx.backend, op))
+                        return false;
+                }
+                return true;
+            };
+            if (!token_indices && supports_indexed()) {
+                std::vector<int32_t> indices(tokens);
+                for (const auto& span : layout.segments) {
+                    GGML_ASSERT(span.start >= 0 && span.start <= span.end && span.end <= tokens &&
+                                span.modulation_row >= 0 && span.modulation_row < int64_t(layout.timesteps.size()) * 3);
+                    std::fill(indices.begin() + span.start, indices.begin() + span.end, static_cast<int32_t>(span.modulation_row));
+                }
+                modulation_index_input_cache = sd::Tensor<int32_t>({tokens}, std::move(indices));
+                modulation_indices           = make_input(modulation_index_input_cache);
+            }
+#endif
+            auto context = refined_context(&runner_ctx, graph, context_tensor, prefix_id);
+            auto output  = model.forward(&runner_ctx,
+                                         video,
+                                         audio,
+                                         context,
+                                         condition_inputs,
+                                         audio_condition_inputs,
+                                         positions,
+                                         timestep_features,
+                                         endpoint_features,
+                                         curve_indices,
+                                         curve_upper_indices,
+                                         curve_fractions,
+                                         layout.segments,
+                                         layout.sequence_segments,
+                                         token_indices,
+                                         modulation_indices,
+                                         tile_rows,
+                                         layout.video_segment,
+                                         layout.audio_segment,
+                                         sigma_v,
+                                         video_sigma_next);
             // Convert the model's audio velocity to d(c_a) / d(sigma_v).
             if (output.second != nullptr) {
                 output.second = ggml_add(compute_ctx,
@@ -1611,7 +1695,7 @@ namespace MiniMaxH3 {
                                        r_a);
 
             auto get_graph = [&](int64_t tile_rows) {
-                return build_graph(*params.x, *params.context, conditions, audio_conditions, layout,
+                return build_graph(*params.x, *params.context, extra->prefix_id, conditions, audio_conditions, layout,
                                    extra->audio_length, sigma_v, sigma_a, audio_scale, extra->video_sigma_next, tile_rows);
             };
             const auto whole_graph = [&] {

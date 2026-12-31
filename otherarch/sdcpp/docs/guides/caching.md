@@ -133,7 +133,7 @@ and available history.
 
 ### Spectrum (UNET and DiT Models)
 
-Spectrum uses Chebyshev polynomial fitting blended with Taylor extrapolation to predict denoised outputs, skipping entire forward passes. Based on the paper [Spectrum: Adaptive Spectral Feature Forecasting for Efficient Diffusion Sampling](https://github.com/tingyu215/Spectrum).
+Spectrum uses Chebyshev polynomial fitting blended with Taylor extrapolation to predict denoised outputs, skipping entire forward passes. Based on the paper [Spectrum: Adaptive Spectral Feature Forecasting for Efficient Diffusion Sampling](https://github.com/hanjq17/Spectrum).
 
 ```bash
 sd-cli -m model.safetensors -p "a cat" --cache-mode spectrum

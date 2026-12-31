@@ -106,13 +106,18 @@ Use `--list-devices` to see the device names available on the system.
 
 ### Row split (`--split-mode row`)
 
-`--split-mode` selects how a multi-device module distributes its weights:
-`layer` (the default, described above) or `row`. It accepts a single mode or
-per-module assignments:
+Use `--split-mode layer` (the default) for CUDA. Both the bundled GGML and
+current upstream GGML lack CUDA row split support. If you request `row` on
+CUDA with either build, sd.cpp logs a warning and uses layer split, including
+its weight loading and LoRA settings.
+
+Row split requires all devices to belong to the same GGML backend registry
+and the backend to provide a compatible split buffer. For example, with two
+SYCL devices you can choose one mode or assign modes per module.
 
 ```shell
-sd-cli -m model.safetensors -p "a cat" --backend "diffusion=cuda0&cuda1" --split-mode row
-sd-cli -m model.safetensors -p "a cat" --backend "diffusion=cuda0&cuda1,te=cuda0&cuda1" --split-mode diffusion=row,te=layer
+sd-cli -m model.safetensors -p "a cat" --backend "diffusion=sycl0&sycl1" --split-mode row
+sd-cli -m model.safetensors -p "a cat" --backend "diffusion=sycl0&sycl1,te=sycl0&sycl1" --split-mode diffusion=row,te=layer
 ```
 
 
@@ -120,13 +125,9 @@ In row mode the module keeps executing on its main (first listed) device, but
 its transformer-block matmul weights are allocated in the backend's row-split
 buffer type, which slices each weight's rows across the listed devices in
 proportion to free memory and runs those matmuls on all devices in parallel.
-Compared to a layer split this uses all GPUs within every layer (instead of
-sequentially device by device) at the cost of a cross-device reduction per
-matmul - usually the faster option when the devices have fast interconnect.
-
-Row split requires a compatible split-buffer export from the linked GGML
-backend. If it is unavailable (or the listed devices belong to different backend
-registries), the module falls back to a layer split.
+The devices exchange data for each split matmul, so performance depends on
+the interconnect. If the devices are incompatible or no weights are eligible,
+the module falls back to layer split.
 Embeddings, normalization weights, biases and other non-block tensors stay in
 regular buffers on the main device.
 
@@ -136,7 +137,7 @@ GGML does not expose exact shard allocation sizes, the managed budget currently
 counts a split buffer's full size on each participating device. This is a
 conservative bound and can reject otherwise feasible layouts.
 
-LoRA mode `merge` cannot patch row-split tensors. With `--split-mode row`,
+LoRA mode `merge` cannot patch row-split tensors. When row split is active,
 `--lora-apply-mode auto` selects `forward`.
 
 ## Automatic placement (`--auto-fit on|off`)
@@ -151,8 +152,15 @@ the discrete GPU with the largest positive memory budget (the first device on a
 tie), falling back to integrated GPUs when no discrete GPU has a positive budget.
 An integrated GPU's shared system memory does not give it priority over a discrete
 GPU. Explicit assignments such as `--backend Vulkan1` still select that device.
-It then checks whether the weights fit the remaining memory budgets and moves
-components to other GPUs when they do not. The plan is printed with `-v`.
+It then checks whether the weights fit the remaining memory budgets and can
+move components to other discrete GPUs. The plan is printed with `-v`.
+
+When streaming weights from RAM, the bundled Vulkan backend can allocate
+pinned host buffers on the selected AMD GPU even when other GPUs are
+visible. Use the index from `sd-cli --list-devices`, for example
+`--backend vulkan2`. With older external ggml builds that allocate host
+buffers only on the first GPU, you can still set `GGML_VK_VISIBLE_DEVICES`
+to the AMD GPU's physical index and select `--backend vulkan0`.
 
 ```shell
 sd-cli -m model.safetensors -p "a cat" --auto-fit on
@@ -179,23 +187,45 @@ accepted, subject to the byte checks and configured budgets. Other backends use
 the cap instead of treating such reports as zero free memory. These estimates
 can trigger segmentation, buffer reclamation, or a switch to synchronous loading.
 Multi-GPU layer splitting can plan using the devices' total capacities when
-their current free memory does not leave room for the layout. Required
-allocations within the configured VRAM limit are attempted if the
-estimate still falls short. The warning includes the estimated budget and the
-tracked weight and runtime allocations.
+their current free memory does not leave room for the layout. If the estimate
+still falls short after reclamation, LoRA merging retries with fewer targets
+per graph or fewer weights held on the device. For ordinary weight loads and
+the final attempt to merge a single target and its optional scale, the runtime
+logs a warning and tries the allocation if it fits the configured VRAM limit.
 With `--mmap`, device-backed mappings count toward these budgets at their full
 mapped-file size, once per device buffer even when multiple parameter blocks
 share it. Mappings retained in the loader cache continue to count.
 
-Auto-fit plans with whole-component weight sizes and a compute reserve of
-2 GiB for `diffusion` and `te` and 1 GiB for other components. Components keep
+Auto-fit first dry-runs the graph when at least one component can move to
+another discrete GPU with a positive budget. Each model call builds and
+measures its compute graph without allocating compute buffers or writing
+outputs. The plan counts the weights the component reads and reserves its
+peak compute memory, including live caches, plus 128 MiB. When the weights
+and that peak exceed the GPU's budget, the reserve uses the largest graph
+segment, including its live caches. GPU tiled VAE decoding includes the rolling
+window in the estimate and falls back to host tiling if it does not fit.
+For layer splits, the plan reports compute memory per backend and reserves
+the largest per-device peak plus headroom on each participating GPU.
+When neither the whole graph nor its segments
+fit, calls with a fallback, such as VAE tiling, take it as execution would; other
+calls keep their full measurement. LoRA variants count toward their base component.
+Components the dry run does not reach keep their whole weight size and a
+reserve of 2 GiB for `diffusion` and `te` and 1 GiB for other components.
+The placement plan includes cached models first loaded inside an iteration
+during measurement. If automatic measurement stops early, the defaults also
+serve as minimum reserves for partially measured components. An explicit
+`--dry-run` reports an error if it cannot obtain a graph estimate after
+trying available fallbacks. With `-v`, the plan prints the measured sizes
+and how long the dry run took. Components keep
 their runtime backend as their params backend; weights that do not fit move to
 RAM, then disk, as described in [weight residency](#weight-residency). When the
 main GPU and the RAM available for weights cannot hold all weights, components
-other than `diffusion` move to another GPU, starting from the lowest priority in
-`diffusion`, `te`, `vae` order. A component moves only to a GPU whose remaining
-budget holds all of its weights and compute reserve, and it then runs there and
-keeps its weights there. Components with an explicit `--backend` assignment are
+other than `diffusion` can move to another discrete GPU, starting from the lowest
+priority in `diffusion`, `te`, `vae` order. Auto-fit skips integrated GPUs for
+these moves because they share system RAM. The target GPU must have enough
+remaining budget for all of the component's weights and compute reserve.
+The component then runs there and keeps its weights there.
+Components with an explicit `--backend` assignment are
 not moved. A GPU exposed by several backends, such as CUDA and Vulkan, counts
 once. Auto-fit prefers CUDA when both CUDA and Vulkan expose the same GPU.
 
@@ -213,7 +243,11 @@ components to another GPU even when a split layout would fit; use
 For example, a diffusion model whose full weights exceed the main GPU's budget
 keeps the weights that fit on the GPU and stores the rest in RAM. Automatic graph
 segmentation then loads the required weights for each segment.
-`--disable-segmented-compute` still disables segmentation. Actual segment weights,
+`--segmented-compute off` disables segmentation, while
+`--segmented-compute on` selects the segmented plan even when the whole
+graph fits in device memory. `on` has no effect — execution remains
+monolithic — when the graph has no valid multi-segment cut plan, on CPU, or
+in a multi-backend session. Actual segment weights,
 compute buffers and caches must fit in device memory and within any configured
 VRAM limit. Auto-fit does not change a component to CPU computation solely because
 its full weights exceed VRAM.
@@ -234,7 +268,7 @@ sd-cli -m model.safetensors -p "a cat" --conv-direct off,diffusion=on
 
 
 - `on` requests direct 2D and 3D convolution.
-- `off` uses the existing im2col-based convolution paths.
+- `off` prefers the im2col-based convolution paths.
 - `auto` first checks support for a representative F16-weight/F32-input direct
   convolution graph. Vulkan then benchmarks direct convolution against im2col
   using two small shapes per dimension, with warmup, output validation, and five
@@ -254,9 +288,16 @@ These are backend-level defaults. GGML still chooses the actual kernel based on
 weight type, shape, and hardware; enabling direct convolution does not guarantee
 that every operation uses implicit GEMM. The CUDA-family implicit GEMM paths
 require F16 weights and can use ordinary direct kernels for other cases.
-For 3D convolution, a supported direct kernel is also used as a fallback when
-the im2col decomposition is unsupported for the actual tensor sizes, including
-when an intermediate reshape or matrix multiplication exceeds backend limits.
+For standard 2D and 3D convolutions, the runner checks the full im2col graph,
+including the matrix multiplication, against the backend's limits. If the graph
+is unsupported, it tries a supported direct kernel even with `off` or a failed
+`auto` probe. A 3D im2col path requiring F32 accumulation skips this switch.
+
+If the full convolution is still unsupported, the runner tries smaller strips
+of output rows. Each strip includes the input rows needed by its kernel. This
+keeps normalization and attention on the full feature map. Joining the strips
+can still run on the CPU if the full output exceeds a backend limit. If a strip
+cannot run even at one output row, ggml schedules the original convolution.
 This option does not change the separately created image upscaler context.
 
 Repeating `--conv-direct` replaces the previous assignment string. Existing
@@ -278,8 +319,9 @@ to `auto`:
 | --- | --- |
 | `auto` | Flash attention when the backend supports it (see probing below), otherwise ordinary attention. Never selects quantized attention. |
 | `flash` | Request flash attention. Unsupported attention operations still fall back to ordinary attention. |
-| `sage` | CUDA [SageAttention](sage_attention.md) in the diffusion model. |
-| `int8` (alias `i8`) | CUDA [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
+| `sage` | Automatically select the highest natively accelerated [SageAttention](sage_attention.md) version per CUDA, HIP or Vulkan diffusion device. |
+| `sage1`, `sage2`, `sage2++`, `sage3` | Require a specific [SageAttention version](sage_attention.md) on every diffusion device. |
+| `int8` (alias `i8`) | CUDA, HIP or Vulkan [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
 | `sol` | CUDA Sol-Attn for compatible diffusion attention layers, with flash attention fallback. |
 | `spark` | CUDA [Spark-Attn](performance.md#spark-attn) for long video sequences. |
 | `off` | Ordinary attention. |
@@ -297,13 +339,12 @@ Supported modules are `diffusion`, `te`, `clip_vision`, `vae`, `controlnet`, and
 `audio_encoder`. Modules without an assignment use the default (`auto` if no
 default is supplied). A bare value or `all=`, `default=`, or `*=` sets the default;
 module-specific settings take precedence regardless of their position, and the
-last setting for the same module or default wins. `sage`, `int8`, `sol`, and `spark` are
+last setting for the same module or default wins. All SageAttention modes, `int8`, `sol`, and `spark` are
 diffusion-only settings. A bare default applies to the diffusion model,
 including the high-noise model, and other modules use `auto`. Assignments such
-as `te=sol` are rejected. Layers that `sage` or `int8` cannot handle use flash
-attention; both kernels need CUDA devices on which `auto`
-selects flash attention anyway. The local window attention of the RelayVSR
-diffusion model keeps its dedicated CUDA window kernel under `sage` and `int8`,
+as `te=sol` are rejected. Layers that SageAttention or `int8` cannot handle use flash
+attention. Both require a supported CUDA, HIP or Vulkan device. The local window attention of the RelayVSR
+diffusion model keeps its dedicated CUDA window kernel under all SageAttention modes and `int8`,
 because it is faster than quantized attention over gathered, masked tiles. Context creation does not load models, so it
 succeeds even if the selected quantized attention is unavailable on the device
 or build; loading the diffusion model, normally in the first generation call,
@@ -344,7 +385,7 @@ attention for unsupported layers, while
 
 Selection happens when a module is loaded, before its first inference, and is
 cached once per compute backend in that context. Parameter-storage backends are
-not benchmarked. Only modules that resolve to `auto`, `sage`, or `int8` need
+not benchmarked. Only modules that resolve to `auto`, a SageAttention mode, or `int8` need
 backend probing. An explicit `flash` or `off` for one module does not change
 another module's decision, even when they share a backend. Modules without
 configurable attention are rejected instead of silently ignoring their settings.
@@ -355,16 +396,18 @@ architectures. HIP also skips timing on known CDNA MFMA architectures
 (`gfx908`, `gfx90a`, `gfx940`/`gfx941`/`gfx942`, `gfx950`) and RDNA 3/3.5/4
 WMMA architectures (`gfx11xx`/`gfx12xx`). The CDNA shortcut requires
 `GGML_HIP_MMQ_MFMA` to be enabled at build time. All shortcuts still check
-support for the FA probe graph. Vulkan devices whose description identifies
-NVIDIA RTX hardware (GeForce RTX, TITAN RTX, Quadro RTX and professional RTX)
-also skip timing. This is a device-name heuristic and needs no CUDA runtime.
+support for the FA probe graph. On Vulkan, devices recognized from their
+driver descriptions as NVIDIA RTX or AMD RDNA 3/3.5/4 skip timing. Other supported
+Vulkan devices, including AMD RDNA 2 and devices with unrecognized names, run
+the benchmark below. Use `--attn-type off` to disable flash attention, or
+`--attn-type diffusion=off` to disable it only for the diffusion model.
 Metal devices skip timing as well: only Apple GPUs support the FA probe graph
 there, and on them the two timed graphs are too small to separate the paths
 reliably, while at image sizes flash attention is faster and uses less memory.
 Like the other shortcuts, this skips the benchmark's output check too; the
 checks described below apply only to benchmarked configurations.
-Unsupported graphs are disabled; other configurations, including older or
-unknown HIP architectures and other Vulkan devices, are benchmarked.
+Unsupported graphs are disabled. Other configurations, including older or
+unknown HIP architectures, are benchmarked.
 
 The probe compares ordinary and flash attention through the same attention
 builder used by models, including layout conversion and F16 conversion. It uses
@@ -381,6 +424,20 @@ Different modules can select different results. A multi-device model enables
 flash attention only if all of its compute devices select it, preserving the
 model's existing single boolean setting. This conservative rule also covers
 row-split configurations, which can fall back to layer split during initialization.
+
+On AMD Vulkan devices with Wave32 and compatible KHR cooperative matrices,
+sd.cpp runs a small matrix multiplication once per device to check how the
+driver distributes matrix elements across lanes. The optimized kernel handles
+head sizes 40, 52, 64, 72, 80, 96, 120, 128, 160, 256 and 320 with contiguous
+F32 queries and F16 keys and values, at least 512 query and key tokens, and
+a batch dimension of one. An optional contiguous F16 additive mask has ggml
+dimensions `[keys, queries, mask_heads, 1]`. The query dimension may include
+padding, and the mask head count must divide the query head count. A fully
+masked query returns zeros. Attention sinks, ALiBi, soft capping, unsupported
+shapes and unrecognized layouts use the normal backend path. Use
+`-v` to see the detected layout. Set `SD_VULKAN_DISABLE_CM1_ATTN=1` before
+startup to skip this kernel and its layout check while keeping flash attention
+available.
 
 Library callers set the `attn_type` context-option key with `sd_opt_set_string()`
 to the same string, for example `"int8"` or `"auto,diffusion=sage,te=off"`; the
@@ -460,10 +517,15 @@ With `--mmap`, weights read from the mapped model file skip RAM because
 reloads come from the page cache. Weights used by an operation that the compute
 device cannot run, such as INT8 tensorwise embeddings, are stored in RAM.
 
-A first load does not displace weights already resident in the params backend
-unless they belong to another component that is needed no sooner. Otherwise the
-new weights start at the next location on the chain. With CPU params and GPU
-compute, weights that do not fit in RAM can load directly from the model file
+A first load preserves resident weights unless they belong to another
+component that is needed no sooner. New weights that do not fit start at
+the next location on the chain.
+
+With CPU params and GPU compute, the runner first tries to free duplicate
+RAM blocks when space runs short. A block can yield if every weight in it
+already has a device copy and none is in use or reserved for prefetch.
+This leaves room for later segments in RAM while earlier segments stay on
+the GPU. Weights that still do not fit can load directly from the model file
 into their compute buffers. Weights that need host storage still require RAM.
 
 When a weight leaves a location, it is released if the next location already
@@ -474,6 +536,13 @@ following location. Reaching disk releases the weight without writing to the
 model file. Weights needed sooner by the current plan, then more recently used
 weights, have priority.
 
+On discrete Vulkan and ROCm GPUs with asynchronous uploads and a configured
+`--max-ram` limit, the runner keeps room for the next upload when moving
+weights from VRAM to RAM. It can release unshared, unmodified weights
+directly to the model file when the move would leave less than 1 GiB or
+half the RAM budget, whichever is smaller. This avoids a GPU-to-host
+copy at the cost of potentially reading the weights again from disk.
+
 Weights stored away from the compute device are copied to it while a component
 runs. These copies are released when the component finishes, so `cpu`,
 another GPU, or `disk` keeps device memory free between components. Copies of
@@ -481,13 +550,17 @@ weights whose params backend is the compute device, made after those weights
 moved to RAM or disk, stay until device memory is needed. When device memory is
 needed, GPU originals of weights with a separate merged LoRA copy move first,
 then copies that can be dropped, then resident weights that must be copied to
-the next location, then idle compute buffers. The capacity check that decides
-whether a graph needs segmentation counts the same actions.
+the next location, then idle compute buffers. Among equally urgent staged
+copies, the runner first drops blocks it can restore without reading the
+model file. It then favors buffers that the next upload can reuse directly.
+The capacity check that decides whether a graph needs segmentation counts
+the same actions.
 
 `--eager-load` reads weights when a model loads instead of on first use. Each
 weight takes the highest location on its chain with free capacity, leaving a
 2 GiB compute reserve on GPUs, without releasing resident weights. Weights that
-do not fit load on first use.
+do not fit load on first use. With a [command-line model](../../examples/server/README.md#models-loaded-at-startup),
+`sd-server --eager-load` also loads the configured components before listening.
 
 Weights with a merged LoRA follow the same chain. Releasing a
 merged weight to disk discards the merge, and the next use merges again. When

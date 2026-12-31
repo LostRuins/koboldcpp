@@ -52,16 +52,6 @@ namespace sd::dgl {
         return tensor_result(sd::Tensor<T>(std::move(shape), std::move(values)), scalar);
     }
 
-    static bool little_endian() {
-        const uint16_t endian = 1;
-        return *reinterpret_cast<const uint8_t*>(&endian) != 0;
-    }
-
-    static void swap_endian(uint8_t* bytes, size_t size, size_t stride) {
-        for (size_t i = 0; i < size; i += stride)
-            std::reverse(bytes + i, bytes + i + stride);
-    }
-
     template <typename T>
     static T scalar_number(const Value& value) {
         if (value.type().kind == Kind::Integer)
@@ -145,7 +135,10 @@ namespace sd::dgl {
     }
 
     Value execute_load_tensor(Values& args, RunState&) {
-        return Value::object(load_npy(get_string(args, "path"), tensor_byte_limit));
+        std::optional<std::string> name;
+        if (args.count("name"))
+            name = get_string(args, "name");
+        return Value::object(load_tensor_file(get_string(args, "path"), name));
     }
 
     Value execute_save_tensor(Values& args, RunState&) {
@@ -161,8 +154,7 @@ namespace sd::dgl {
         auto result = make_tensor(type, std::move(dims));
         auto* data  = static_cast<uint8_t*>(result->mutable_data());
         decode_base64(get_string(args, "data"), data, result->bytes);
-        if (!little_endian())
-            swap_endian(data, result->bytes, element_size(type));
+        from_little_endian(data, result->bytes, element_size(type));
         return Value::object(std::move(result));
     }
 

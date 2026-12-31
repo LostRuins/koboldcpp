@@ -14,7 +14,7 @@ public:
     explicit ResourceMerge(ModelManager& manager)
         : manager_(manager) {}
 
-    bool merge(const std::vector<MergeUnit>& units, const CommitMerged& commit, bool& capacity_failure, std::string& capacity_error) override {
+    bool merge(const std::vector<MergeUnit>& units, const CommitMerged& commit, bool can_reduce_residency, bool& capacity_failure, std::string& capacity_error) override {
         std::map<Resource*, std::vector<MergeUnit>> by_resource;
         for (const auto& unit : units)
             by_resource[&resource_of(*unit.target)].push_back(unit);
@@ -33,9 +33,10 @@ public:
                 continue;
             const auto names = manager_.tensor_names(*resource);
             std::vector<size_t> merged;
-            auto& progress = progress_[resource];
-            const bool ok  = sd::lora::merge_candidates(resource->loras_, candidates, manager_.merge_context(*resource, names),
-                                                        progress, merged, capacity_failure);
+            auto& progress               = progress_[resource];
+            auto context                 = manager_.merge_context(*resource, names);
+            context.can_reduce_residency = can_reduce_residency;
+            const bool ok                = sd::lora::merge_candidates(resource->loras_, candidates, context, progress, merged, capacity_failure);
             for (const auto& entry : progress) {
                 if (!entry.second.capacity_error.empty())
                     capacity_error = entry.second.capacity_error;

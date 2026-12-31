@@ -414,6 +414,25 @@ namespace sd::dgl::ops {
         std::vector<uint8_t> take_bytes() { return std::move(bytes_); }
     };
 
+    sd::Audio video_audio_view(const VideoSaveOptions& options, size_t frame_count) {
+        const auto divisor = std::gcd(options.fps_num, options.fps_den);
+        const auto fps_num = options.fps_num / divisor;
+        const auto fps_den = options.fps_den / divisor;
+        sd::Audio audio{};
+        if (options.audio.samples && options.audio.samples->bytes)
+            audio = audio_view(*options.audio.samples, options.audio.sample_rate);
+        if (options.trim_audio && audio.data) {
+            const auto duration  = uint64_t(frame_count) * uint64_t(fps_den);
+            const auto track_end = audio.sample_count * uint64_t(fps_num);
+            // Compare before multiplying the video duration by the sample rate.
+            if (duration <= (track_end - 1) / audio.sample_rate)
+                audio.sample_count = duration * audio.sample_rate / uint64_t(fps_num);
+            if (!audio.sample_count)
+                audio.data = nullptr;
+        }
+        return audio;
+    }
+
     static std::vector<uint8_t> write_avi(const sd_tensor_t& frames, const std::filesystem::path* path, const VideoSaveOptions& options) {
         validate_video_frames(frames);
         if (options.fps_num < 1 || options.fps_num > UINT32_MAX || options.fps_den < 1 || options.fps_den > UINT32_MAX)
@@ -429,19 +448,8 @@ namespace sd::dgl::ops {
         uint64_t microseconds = (1000000ull * fps_den + fps_num / 2) / fps_num;
         if (microseconds > UINT32_MAX)
             throw std::runtime_error("frame duration exceeds AVI limits");
-        sd::Audio audio{};
-        if (options.audio.samples && options.audio.samples->bytes)
-            audio = audio_view(*options.audio.samples, options.audio.sample_rate);
-        if (options.trim_audio && audio.data) {
-            const auto duration  = uint64_t(frame_count) * uint64_t(fps_den);
-            const auto track_end = audio.sample_count * uint64_t(fps_num);
-            // Compare before multiplying the video duration by the sample rate.
-            if (duration <= (track_end - 1) / audio.sample_rate)
-                audio.sample_count = duration * audio.sample_rate / uint64_t(fps_num);
-            if (!audio.sample_count)
-                audio.data = nullptr;
-        }
-        uint32_t block = audio.channels * (pcm16 ? 2 : 4);
+        const auto audio = video_audio_view(options, frame_count);
+        uint32_t block   = audio.channels * (pcm16 ? 2 : 4);
         AVIWriter writer(path);
         auto riff = writer.begin("RIFF");
         writer.id("AVI ");

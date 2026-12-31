@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <typeinfo>
 
+#include "core/dry_run.h"
 #include "core/probe/backend_probe.h"
 #include "dgl/models/component_sources.h"
 #include "dgl/run_events.h"
@@ -32,7 +33,7 @@ namespace sd::dgl::models {
         model_weights->set_n_threads(n_threads);
         model_weights->set_enable_mmap(options.enable_mmap);
         model_weights->set_prefetch_disabled(options.disable_prefetch);
-        model_weights->set_segmented_compute_disabled(options.disable_segmented_compute);
+        model_weights->set_segmented_compute_mode(options.segmented_compute);
     }
 
     bool Model::load_weights_eagerly() const {
@@ -79,7 +80,8 @@ namespace sd::dgl::models {
     }
 
     bool Model::finish_initialization() {
-        if (!initialization_pending_)
+        // The real run that follows a dry run finishes initialization, including eager loads.
+        if (!initialization_pending_ || sd::DryRun::active() != nullptr)
             return true;
         defer_initialization_ = false;
         if (eager_load_ && eager_load_supported_ && !load_weights_eagerly())

@@ -1,0 +1,28 @@
+# version: 0.0.0
+
+fn main() {
+    {{model_loader}}({{model_path|literal}}{{model_options}})
+    load_text_encoder({{text_path|literal}}{{text_options}})
+    {{vae_loader}}({{vae_path|literal}}{{vae_options}})
+{% if flags.high_model %}
+    load_dit({{high_model|literal}}{{model_options}})
+{% endif %}
+{% if flags.negative_model %}
+    load_dit({{negative_model|literal}}{{model_options}})
+{% endif %}
+{% if flags.vision %}
+    load_vision_encoder({{vision|literal}}{{te_options|args}})
+{% endif %}
+{% if flags.audio_encoder %}
+    load_audio_encoder({{audio_encoder|literal}}{{te_options|args}})
+{% endif %}
+{% if flags.audio_vae %}
+    load_audio_vae({{audio_vae|literal}}{{aux_vae_options|args}})
+{% endif %}
+{% if flags.control %}
+    controlnet::load({{control|literal}}{{control_options|args}})
+{% endif %}
+{% if flags.preview %}
+    load_tae({{preview|literal}}{{aux_vae_options|args}}, decode_only = true)
+{% endif %}
+}

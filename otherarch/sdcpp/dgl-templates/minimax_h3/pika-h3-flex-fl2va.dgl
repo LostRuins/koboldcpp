@@ -1,0 +1,108 @@
+# version: 0.0.0
+# model-source: path: "models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors", url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors", sha256: e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a
+# model-source: path: "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf", url: "https://huggingface.co/leejet/MiniMax-H3-GGUF/resolve/eee1dd2f05b755b28bd1b785925cbfeebfcba9d9/qwen3vl_32b_minimax_h3-Q4_K_M.gguf", sha256: 11e6efe70a57ce7f4838c47bdbd1a1c4b8ce10e2b7747f1b065990b70f4b05fc
+# model-source: path: "models/vae/minimax_h3_video_vae_int8_convrot.safetensors", url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a/vae/minimax_h3_video_vae_int8_convrot.safetensors", sha256: 52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e
+# model-source: path: "models/vae/minimax_h3_audio_vae_fp32.safetensors", url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a/vae/minimax_h3_audio_vae_fp32.safetensors", sha256: 8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48
+# model-source: path: "models/loras/minimax/pika_h3_flex_fl2va_v1_bf16.safetensors", url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a/loras/pika_h3_flex_fl2va_v1_bf16.safetensors", sha256: cc5453aeecd6189468409003fe4cf1b57e52ff3a830a0a154b87decbe07358b7
+# docs/models/minimax_h3.md — Pika H3 Flex text and first/last frames
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/minimax_h3_video_vae_int8_convrot.safetensors"
+    # @input {"type":"model","label":"Audio VAE","category":"vae"}
+    audio_vae_path = "models/vae/minimax_h3_audio_vae_fp32.safetensors"
+    # @input {"type":"model","label":"Pika H3 Flex FL2VA LoRA","category":"loras","list":true,"pair":"lora_strengths","min":1}
+    lora_paths = ["models/loras/minimax/pika_h3_flex_fl2va_v1_bf16.safetensors"]
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = [1.0]
+
+    # @input {"type":"image","label":"First frame (optional)","list":true,"max":1}
+    first_frame_paths = []
+    # @input {"type":"image","label":"Last frame (optional)","list":true,"max":1}
+    last_frame_paths = []
+    # @output {"label":"Output video"}
+    output_path = "output/pika-h3-flex-fl2va_%05d.avi"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "A silver tabby kitten rides a surfboard across a turquoise wave. The camera follows alongside as the kitten turns toward the beach. Breaking waves and a bright surf guitar fill the soundtrack."
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cpu"
+    # @input {"type":"integer","label":"Width","min":32,"step":32}
+    width = 864
+    # @input {"type":"integer","label":"Height","min":32,"step":32}
+    height = 480
+    # @input {"type":"integer","label":"Frames","min":5,"step":17}
+    frames = 56
+    fps = 24
+}
+
+fn fit_canvas(input, width, height) {
+    shape = tensor::shape(input)
+    crop_width = math::min(shape[1], math::floor(shape[2] * width / height))
+    crop_height = math::min(shape[2], math::floor(shape[1] * height / width))
+    size = tensor::maximum(tensor::vector([crop_width, crop_height], dtype = "i64"), tensor::full([2], 1, dtype = "i64"))
+    start = [math::floor((shape[1] - size[0]) / 2), math::floor((shape[2] - size[1]) / 2)]
+    cropped = tensor::crop(input, axes = [1, 2], start = start, size = size)
+    return tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = "bilinear")
+}
+
+fn h3_reference_noise(latent, seed) {
+    rng = make_rng("cuda", seed = seed)
+    return tensor::lerp(latent, tensor::randn_like(latent, rng = rng), 0.001)
+}
+
+fn frame_pixels(path, width, height) {
+    frame = fit_canvas(image::load(path), width, height)
+    return image::to_f32(frame, channels = 3)
+}
+
+fn frame_index(path, index) {
+    return index
+}
+
+fn encode_frame(pixels, vae, rng, seed) {
+    frame = tensor::unsqueeze(pixels, axis = 2)
+    return h3_reference_noise(vae_to_dit_latents(vae, vae_encode(vae, frame, rng = rng)), seed)
+}
+
+fn main() {
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "minimax_h3", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
+    text = load_text_encoder(text_path, family = "minimax_h3", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "minimax_h3", params_backend = "cpu")
+    audio_vae = load_audio_vae(audio_vae_path, family = "minimax_h3", params_backend = "cpu")
+
+    rng = make_rng(rng_type, seed = seed)
+    video_shape = latent_shape(vae, width = width, height = height, frames = frames)
+    audio_shape = audio_latent_shape(audio_vae, frames = frames, fps = fps)
+    tail_channels = math::ceil_div(math::product(audio_shape), video_shape[0] * video_shape[1] * video_shape[2])
+    base = tensor::zeros([video_shape[0], video_shape[1], video_shape[2], video_shape[3] + tail_channels, 1])
+
+    media = map(list::concat(first_frame_paths, last_frame_paths), process = frame_pixels, width = width, height = height)
+    indices = list::concat(map(first_frame_paths, process = frame_index, index = 0),
+        map(last_frame_paths, process = frame_index, index = frames - 1))
+    ref_latents = map(media, process = encode_frame, vae = vae, rng = rng, seed = seed)
+    condition = encode_prompt(text, prompt, width = width, height = height, media = media)
+    predict = predictor(model, condition, audio_length = audio_shape[0], ref_latents = ref_latents, keyframe_indices = indices)
+    sigmas = tensor::vector([1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0], dtype = "f32")
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = "lcm", rng = rng)
+
+    video_latent = latent[:, :, :video_shape[2], :video_shape[3]]
+    output_frames = vae_decode(vae, dit_to_vae_latents(vae, video_latent))
+    tail = latent[:, :, :, video_shape[3]:]
+    flat = tensor::reshape(tail, [tensor::numel(tail)])
+    # H3 packs audio at the video/audio shift ratio (12 / 3).
+    sound_latent = tensor::div(tensor::reshape(flat[:math::product(audio_shape)], audio_shape), 4)
+    audio = audio_vae_decode(audio_vae, sound_latent)
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio, trim_audio = true)
+    return {output_path = saved_path}
+}

@@ -11,9 +11,10 @@ namespace sd::dgl::ops {
         std::shared_ptr<models::VAE> decoder_;
         bool circular_x_;
         bool circular_y_;
+        int downsample_;
 
     public:
-        explicit PreviewObserver(std::shared_ptr<models::VAE> decoder = {}, bool circular_x = false, bool circular_y = false);
+        explicit PreviewObserver(std::shared_ptr<models::VAE> decoder = {}, bool circular_x = false, bool circular_y = false, int downsample = 1);
         std::unique_ptr<SamplingObserverSession> start(const SamplingRun& run) const override;
     };
 }

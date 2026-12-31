@@ -107,12 +107,13 @@ model guide.
 - [LingBot-Video](lingbot_video.md)
 - [LTX-2.3 / LTX-2.5](ltx2.md)
 - [MiniMax-H3](minimax_h3.md)
+- [Pika H3 Flex](minimax_h3.md#pika-h3-flex)
 - [Wan2.1 / Wan2.2](wan.md)
 
 ## Image and video super-resolution
 
 - [ESRGAN and MoSR](esrgan.md)
-- [Kandinsky ImageSR 2.0](kandinsky_imagesr.md)
+- [Kandinsky ImageSR 2.0 and Flash](kandinsky_imagesr.md)
 - [RelayVSR](relay_vsr.md)
 - [SeedVR2](seedvr2.md)
 
@@ -120,6 +121,7 @@ model guide.
 
 - [ADetailer](adetailer.md)
 - [AnimateDiff](animatediff.md)
+- [Comfy Tatami](comfy_tatami.md)
 - [IP-Adapter](ip_adapter.md)
 - [LCM / LCM-LoRA](lcm.md)
 - [LoRA](lora.md)

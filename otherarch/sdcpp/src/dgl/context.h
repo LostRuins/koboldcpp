@@ -45,6 +45,7 @@ namespace sd::dgl {
         bool batched_cfg        = true;
         bool embed_metadata     = true;
         bool log_execution_time = true;
+        bool dry_run            = false;
 
         explicit Context(bool keep_resources = true);
         void set(const std::string& key, const std::string& value);

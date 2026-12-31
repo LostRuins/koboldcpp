@@ -37,7 +37,7 @@ See the [server guide](../../examples/server/README.md#dgl-editor).
 
 For a large video input, set `max_frames` on `video::load` to limit how many
 frames it decodes. See [video input formats and limits](../dgl.md#reading-video)
-and [NumPy tensor files](../dgl.md#tensor-files).
+and [NumPy and safetensors files](../dgl.md#tensor-files).
 
 ## Model examples
 
@@ -95,9 +95,10 @@ and [NumPy tensor files](../dgl.md#tensor-files).
 | [FastWan 2.2 TI2V 5B sampling preset](../models/wan.md#fastwan22-ti2v-5b-three-step-preset) | [Text to video](../../dgl-templates/wan/wan2-2-ti2v-5b-fastwan-txt2video.dgl) · [Image to video](../../dgl-templates/wan/wan2-2-ti2v-5b-fastwan-img2video.dgl) |
 | [HunyuanVideo 1.5](../models/hunyuan_video.md) | [720p text to video](../../dgl-templates/hunyuan_video/hunyuanvideo1-5-720p-txt2video.dgl) |
 | [LingBot-Video](../models/lingbot_video.md) | [Dens 1.3B text to video](../../dgl-templates/lingbot_video/lingbot-video-dens-1-3b-txt2video.dgl) |
-| [LTX-2.3](../models/ltx2.md) | [2.3 text to video](../../dgl-templates/ltx2/ltx-2-3-dev-txt2video.dgl) · [2.3 image to video](../../dgl-templates/ltx2/ltx-2-3-dev-img2video.dgl) · [2.3 first/last frames](../../dgl-templates/ltx2/ltx-2-3-dev-first-last-frame.dgl) · [2.3 spatial latent upscale](../../dgl-templates/ltx2/ltx-2-3-spatial-upscale.dgl) |
-| [LTX-2.5](../models/ltx2.md) | [2.5 text to video](../../dgl-templates/ltx2/ltx-2-5-dev-txt2video.dgl) · [2.5 image to video](../../dgl-templates/ltx2/ltx-2-5-dev-img2video.dgl) · [2.5 spatial latent upscale](../../dgl-templates/ltx2/ltx-2-5-spatial-upscale.dgl) |
+| [LTX-2.3](../models/ltx2.md) | [Dev single-stage video](../../dgl-templates/ltx2/ltx-2-3-dev-1-stage.dgl) · [Distilled two-stage video](../../dgl-templates/ltx2/ltx-2-3-distilled-2-stage.dgl) · Both support optional first and last frames. |
+| [LTX-2.5](../models/ltx2.md) | [Dev single-stage video](../../dgl-templates/ltx2/ltx-2-5-dev-1-stage.dgl) · [Distilled two-stage video](../../dgl-templates/ltx2/ltx-2-5-distilled-2-stage.dgl) · Both support optional first and last frames. |
 | [MiniMax-H3](../models/minimax_h3.md) | [Text to audio/video](../../dgl-templates/minimax_h3/minimax-h3-text-to-av.dgl) · [pi-H3 four-step text to audio/video](../../dgl-templates/minimax_h3/pi-h3-text-to-av.dgl) · [First/last-frame conditioning](../../dgl-templates/minimax_h3/minimax-h3-first-last-frame.dgl) · [Reference to audio/video](../../dgl-templates/minimax_h3/minimax-h3-reference-to-av.dgl) · [Reference with frame-indexed guides](../../dgl-templates/minimax_h3/minimax-h3-reference-guides.dgl) · [Interpolated latent hires](../../dgl-templates/minimax_h3/minimax-h3-latent-hires.dgl) · [Learned latent hires](../../dgl-templates/minimax_h3/minimax-h3-learned-hires.dgl) · [Audio/video continuation](../../dgl-templates/minimax_h3/minimax-h3-av-continuation.dgl) |
+| [Pika H3 Flex](../models/minimax_h3.md#pika-h3-flex) | [Text or first/last frames to audio/video](../../dgl-templates/minimax_h3/pika-h3-flex-fl2va.dgl) · [References to audio/video](../../dgl-templates/minimax_h3/pika-h3-flex-ref2va.dgl) |
 | [Wan 2.1](../models/wan.md) | [Text to video, 1.3B](../../dgl-templates/wan/wan2-1-t2v-1-3b.dgl) · [Text to video, 14B](../../dgl-templates/wan/wan2-1-t2v-14b.dgl) · [Image to video, 14B](../../dgl-templates/wan/wan2-1-i2v-14b.dgl) · [First/last frames, 14B](../../dgl-templates/wan/wan2-1-first-last-frame-14b.dgl) |
 | [Wan 2.1 VACE 1.3B](../models/wan.md) | [Text to video](../../dgl-templates/wan/wan2-1-vace-1-3b-txt2video.dgl) · [Reference to video](../../dgl-templates/wan/wan2-1-vace-1-3b-ref2video.dgl) · [Video to video](../../dgl-templates/wan/wan2-1-vace-1-3b-video2video.dgl) |
 | [Wan 2.1 VACE 14B](../models/wan.md) | [Text to video](../../dgl-templates/wan/wan2-1-vace-14b-txt2video.dgl) · [Reference to video](../../dgl-templates/wan/wan2-1-vace-14b-ref2video.dgl) · [Video to video](../../dgl-templates/wan/wan2-1-vace-14b-video2video.dgl) |
@@ -111,9 +112,10 @@ and [NumPy tensor files](../dgl.md#tensor-files).
 | Model guide | Scripts |
 | --- | --- |
 | [ADetailer](../models/adetailer.md) | [Refine an existing image](../../dgl-templates/adetailer/adetailer-existing-image.dgl) · [Generate and refine](../../dgl-templates/adetailer/adetailer-generated-image.dgl) |
+| [Comfy Tatami](../models/comfy_tatami.md) | [Estimate PBR maps](../../dgl-templates/comfy_tatami/comfy-tatami-pbr-maps.dgl) |
 | [ESRGAN and MoSR](../models/esrgan.md) | [Generate and upscale](../../dgl-templates/esrgan/sd1-5-txt2img-esrgan.dgl) · [Upscale an image](../../dgl-templates/esrgan/realesrgan-x4plus-anime-6b-upscale.dgl) |
 | [IP-Adapter](../models/ip_adapter.md) | [SD 1.5 Classic](../../dgl-templates/ip_adapter/ip-adapter-sd1-5.dgl) · [SDXL Classic](../../dgl-templates/ip_adapter/ip-adapter-sdxl.dgl) · [SD 1.5 Plus](../../dgl-templates/ip_adapter/ip-adapter-plus-sd1-5.dgl) · [SDXL with ControlNet](../../dgl-templates/ip_adapter/ip-adapter-sdxl-controlnet.dgl) |
-| [Kandinsky ImageSR 2.0](../models/kandinsky_imagesr.md) | [Upscale an image at 2× or 4×](../../dgl-templates/kandinsky_imagesr/upscale.dgl) |
+| [Kandinsky ImageSR 2.0](../models/kandinsky_imagesr.md) | Enhance at 1× or upscale by 2× or 4× with [4B](../../dgl-templates/kandinsky_imagesr/upscale.dgl) or [Flash 2B](../../dgl-templates/kandinsky_imagesr/flash-upscale.dgl) |
 | [LCM and LCM-LoRA](../models/lcm.md) | [LCM-LoRA with SD 1.5](../../dgl-templates/lcm/lcm-lora-sd1-5.dgl) |
 | [LoRA](../models/lora.md) | Generation scripts list LoRAs in `lora_paths` and `lora_strengths` (empty by default). |
 | [PhotoMaker](../models/photo_maker.md) | [PhotoMaker v1](../../dgl-templates/photo_maker/photomaker-v1-sdxl.dgl) · [PhotoMaker v2](../../dgl-templates/photo_maker/photomaker-v2-sdxl.dgl) |

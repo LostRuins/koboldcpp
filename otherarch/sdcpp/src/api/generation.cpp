@@ -28,13 +28,15 @@ namespace sd::api {
     GenerationContext::GenerationContext(const sd_opt_t* source, Operation purpose)
         : model(copy_options(source), purpose), execution(!model.config.context.run_once) {
         const auto& settings = model.config.context;
+        execution.dry_run    = settings.dry_run;
         execution.set("n_threads", std::to_string(settings.n_threads));
         if (settings.linear_type)
             execution.set("linear_type", settings.linear_type);
         execution.set("conditioning_cache_size", std::to_string(settings.conditioning_cache_size));
         for (const auto& [key, enabled] : std::map<std::string, bool>{
-                 {"auto_fit", settings.auto_fit}, {"batched_cfg", settings.batched_cfg}, {"enable_mmap", settings.enable_mmap}, {"eager_load", settings.eager_load}, {"disable_prefetch", settings.disable_prefetch}, {"disable_segmented_compute", settings.disable_segmented_compute}})
+                 {"auto_fit", settings.auto_fit}, {"batched_cfg", settings.batched_cfg}, {"enable_mmap", settings.enable_mmap}, {"eager_load", settings.eager_load}, {"disable_prefetch", settings.disable_prefetch}})
             execution.set(key, enabled ? "true" : "false");
+        execution.set("segmented_compute", sd_segmented_compute_name(settings.segmented_compute));
         if (settings.max_vram && *settings.max_vram)
             execution.set("max_vram", settings.max_vram);
         if (settings.max_ram && *settings.max_ram)
@@ -245,9 +247,14 @@ namespace sd::api {
                 break;
             auto program = image_program(context, config.image, snapshot.get(), int64_t((uint64_t(seed) + uint64_t(i)) & INT64_MAX));
             auto value   = request.execute_program(program);
+            if (context.execution.dry_run) {
+                // Images in a batch run sequentially with the same graph dimensions.
+                result->kind = SD_RESULT_IMAGE;
+                break;
+            }
             append_program_image(*result, value, program.source);
         }
-        if (result->images.empty())
+        if (result->images.empty() && result->kind == SD_RESULT_INVALID)
             throw dgl::Error(SD_STATUS_CANCELLED, "generation cancelled before the next image");
         context.check_cancelled();
         *out = result.release();
@@ -264,7 +271,10 @@ namespace sd::api {
         auto program = video_program(context, config.video, snapshot.get(), resolved_seed(config.video.seed));
         auto value   = request.execute_program(program);
         auto result  = std::make_unique<sd_result_t>();
-        set_program_video(*result, value, program.source);
+        if (context.execution.dry_run)
+            result->kind = SD_RESULT_VIDEO;
+        else
+            set_program_video(*result, value, program.source);
         context.check_cancelled();
         *out = result.release();
         return SD_STATUS_OK;

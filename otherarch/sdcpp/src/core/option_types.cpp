@@ -188,6 +188,33 @@ enum lora_apply_mode_t str_to_lora_apply_mode(const char* str) {
     return LORA_APPLY_MODE_COUNT;
 }
 
+static constexpr const char* segmented_compute_to_str[] = {
+    "auto",
+    "on",
+    "off",
+};
+
+static_assert(SD_SEGMENTED_COMPUTE_COUNT == sizeof(segmented_compute_to_str) / sizeof(segmented_compute_to_str[0]),
+              "\nnumber of elements in segmented_compute_to_str[] != SD_SEGMENTED_COMPUTE_COUNT");
+
+const char* sd_segmented_compute_name(enum sd_segmented_compute_t mode) {
+    if (mode >= SD_SEGMENTED_COMPUTE_AUTO && mode < SD_SEGMENTED_COMPUTE_COUNT) {
+        return segmented_compute_to_str[mode];
+    }
+    return "NONE";
+}
+
+enum sd_segmented_compute_t str_to_sd_segmented_compute(const char* str) {
+    if (!str)
+        return SD_SEGMENTED_COMPUTE_COUNT;
+    for (int i = 0; i < SD_SEGMENTED_COMPUTE_COUNT; i++) {
+        if (!strcmp(str, segmented_compute_to_str[i])) {
+            return (enum sd_segmented_compute_t)i;
+        }
+    }
+    return SD_SEGMENTED_COMPUTE_COUNT;
+}
+
 static constexpr const char* hires_upscaler_to_str[] = {
     "None",
     "Latent",

@@ -88,7 +88,7 @@ namespace sd {
         auto manager = residency_manager_.lock();
         auto* loader = manager ? &manager->residency().prefetch() : nullptr;
         if (loader)
-            loader->enter(owner_id_, segment_index);
+            loader->enter(owner_id_, segment_index, prefetch_upload ? compute_backend_ : nullptr);
         struct ActiveSegment {
             weights::SegmentPrefetch* loader;
             uintptr_t owner;

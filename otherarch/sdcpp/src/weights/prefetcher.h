@@ -9,7 +9,7 @@ namespace sd::weights {
     class SegmentPrefetch {
     public:
         virtual ~SegmentPrefetch() = default;
-        virtual void enter(uintptr_t session, size_t segment) = 0;
+        virtual void enter(uintptr_t session, size_t segment, ggml_backend_t consumer = nullptr) = 0;
         virtual void leave(uintptr_t session)                  = 0;
         virtual void finish(uintptr_t session)                 = 0;
         virtual void schedule(uintptr_t session, size_t current,
@@ -33,7 +33,7 @@ namespace sd::weights {
         };
 
         WeightPrefetcher(PrefetchPolicy& policy, WeightStore& store) : policy_(policy), store_(store) {}
-        void enter(uintptr_t session, size_t segment) override;
+        void enter(uintptr_t session, size_t segment, ggml_backend_t consumer = nullptr) override;
         void leave(uintptr_t session) override;
         void finish(uintptr_t session) override;
         void schedule(uintptr_t session, size_t current,
@@ -59,6 +59,8 @@ namespace sd::weights {
         void clear();
 
         const PrefetchReservations& reservations() const { return reservations_; }
+        size_t spare_host_bytes() const;
+        bool release_spare_host();
 
     private:
         using Segment = std::pair<uintptr_t, size_t>;
@@ -80,6 +82,9 @@ namespace sd::weights {
         WeightTransfer transfers_;
         WeightTransfer file_transfers_;
         FileReadQueue reader_;
+        WeightTransfer streaming_transfers_;
+        FileReadQueue streaming_reader_;
+        PrefetchHostPool host_pool_;
         Jobs jobs_;
         struct ModelPhase {
             size_t phase = SIZE_MAX;

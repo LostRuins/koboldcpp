@@ -1,0 +1,77 @@
+# version: 0.0.0
+# model-source: path: "models/diffusion_models/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot.safetensors", url: "https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot/resolve/b20680de1a5f756a0fa0c4f25683c656460263e2/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot.safetensors", sha256: 8f40eb1821cf3391f54a688fa955c701d06cd577b27ac5b191636b6bd85f38d9
+# model-source: path: "models/vae/ae.sft", url: "https://huggingface.co/Comfy-Org/Z-Image-Turbo/resolve/6fc90a3b1b653e935a0d175e260736de25b84df5/split_files/vae/ae.safetensors", sha256: afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38
+# docs/models/kandinsky_imagesr.md
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    dit_path = "models/diffusion_models/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot.safetensors"
+    # @input {"type":"model","label":"FLUX.1 VAE","category":"vae"}
+    vae_path = "models/vae/ae.sft"
+    # @input {"type":"image","label":"Input image"}
+    input_path = "assets/ernie_image/turbo_example.png"
+    # @output {"label":"Output image","compare":"input_path"}
+    output_path = "output/flash-upscale_%05d.png"
+    # @input {"type":"integer","label":"Scale (1, 2 or 4)","min":1,"max":4}
+    upscale_factor = 2
+    # @input {"type":"integer","label":"Creativity","min":0,"max":8}
+    creativity = 4
+}
+
+fn calibrated_timestep(factor, level) {
+    x1 = tensor::vector([0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.10, 0.118])
+    x2 = tensor::vector([0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.30])
+    x4 = tensor::vector([0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38])
+    levels = [x1, x2, tensor::vector([]), x4][factor - 1]
+    return tensor::index_select(levels, axis = 0, indices = [level])[0]
+}
+
+fn edge_indices(start, count, length) {
+    indices = tensor::cast(tensor::arange(start, start + count), "f64")
+    return tensor::cast(tensor::clamp(indices, 0, length - 1), "i64")
+}
+
+fn pad_indices(length) {
+    # A 31-token neighborhood spans 496 pixels on the 16-pixel patch grid.
+    aligned = math::ceil_div(length, 16) * 16
+    return edge_indices(0, aligned + 496 - math::min(aligned, 496), length)
+}
+
+fn blur_axis(pixels, axis, radius) {
+    length = tensor::shape(pixels)[axis]
+    left = tensor::index_select(pixels, axis, edge_indices(-radius, length, length))
+    right = tensor::index_select(pixels, axis, edge_indices(radius, length, length))
+    return tensor::add(tensor::mul(pixels, 0.5), tensor::mul(tensor::add(left, right), 0.25))
+}
+
+fn lowpass(delta, radius) {
+    return blur_axis(blur_axis(delta, 0, radius), 1, radius)
+}
+
+fn main() {
+    timestep = calibrated_timestep(upscale_factor, creativity)
+    dit = load_dit(dit_path, attn_type = "flash")
+    vae = load_vae(vae_path, family = "flux")
+    input = image::to_f32(image::load(input_path), channels = 3)
+    shape = tensor::shape(input)
+    width = shape[0] * upscale_factor
+    height = shape[1] * upscale_factor
+    ref = tensor::clamp(tensor::interpolate(input, [width, height], mode = "bicubic"), 0, 1)
+    padded_x = tensor::index_select(ref, axis = 0, indices = pad_indices(width))
+    padded = tensor::index_select(padded_x, axis = 1, indices = pad_indices(height))
+
+    # Only the VAE is tiled. All Flash attention windows share one latent.
+    tiles = tiling(tile_size_w = 1024, tile_size_h = 1024, target_overlap = 0.25)
+    rng = make_rng("cuda", seed = 42)
+    encoded = vae_encode(vae, padded, rng = rng, posterior = "mode", tiling = tiles)
+    latent = tensor::mul(encoded, 0.3611)
+    restored = sample(latent, tensor::vector([timestep, 0.0]), predict = predictor(dit, {}), method = "euler", rng = rng)
+    decoded = vae_decode(vae, tensor::div(restored, 0.3611), dtype = "f32", tiling = tiles)
+    cropped = tensor::crop(decoded, axes = [0, 1], start = [0, 0], size = [width, height])
+
+    delta = tensor::add(ref, tensor::mul(cropped, -1.0))
+    correction = fold([1, 2, 4, 8, 16], delta, process = lowpass)
+    output = image::to_u8(tensor::clamp(tensor::add(cropped, correction), 0, 1))
+    saved_path = image::save(output_path, output)
+    return {output_path = saved_path}
+}

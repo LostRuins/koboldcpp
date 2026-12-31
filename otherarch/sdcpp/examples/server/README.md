@@ -58,7 +58,7 @@ To start the executable directly, run from the repository root:
 
 The Windows path above is for a Visual Studio Release build. Adjust the path
 for another build configuration or an extracted release archive. Open
-<http://127.0.0.1:1234/> after the server starts, and keep the server running
+<http://127.0.0.1:8368/> after the server starts, and keep the server running
 while using the browser.
 
 ### Select a model
@@ -325,12 +325,24 @@ directory are denied.
 
 ### DGL model downloads
 
-Start the server with `--autodl on` to fetch missing files declared by
-[`# model-source:`](../../docs/dgl.md#model-sources)
-when a DGL job runs. The default is `off`. Both the configured model roots
-and the download write policy must allow the target. The working directory
-is writable by default for downloads. Repeat `--allow-download-dir` to
-authorize extra roots, including the target of a linked model directory.
+When a script declares its model files with
+[`# model-source:`](../../docs/dgl.md#model-sources), the DGL editor lists
+the declared files that are missing and the script still uses. Choose
+**Download** for one file or **Download all** to fetch them in the background.
+You can start more downloads while one runs. They wait their turn, and the panel
+marks their files as **Queued**. Each download shows its progress and a button to
+cancel it or remove it from the queue. The panel disappears once the files are
+present. After a page reload, the panel resumes showing running downloads. Downloads run separately from generation jobs. A declaration
+without `sha256` shows a link instead, so that you can download the file yourself.
+In form view, the panel also lists model inputs whose file is neither in the
+server's model list nor declared by `# model-source:`.
+
+Start the server with `--autodl on` to also fetch missing declared files
+automatically when a DGL job runs. The default is `off`, and the download
+button works either way. A download target must be inside a configured model
+directory: `--model-dir`, which defaults to `models`, `--lora-model-dir` or
+`--hires-upscalers-dir`. These directories accept downloads by default,
+including a linked model directory, which resolves to its target.
 
 ```powershell
 .\build\bin\Release\sd-server.exe --model-dir models --autodl on
@@ -340,9 +352,11 @@ authorize extra roots, including the target of a linked model directory.
 ./build/bin/sd-server --model-dir models --autodl on
 ```
 
-Automatic downloads are available to requests authenticated with a server API
-key and to loopback requests that send a same-origin `Origin` header. The job
-reports download progress before loading models.
+Downloads are available to requests authenticated with a server API key and to
+loopback requests that send a same-origin `Origin` header. Other clients see
+the missing files but cannot start a download. With `--autodl on`, the job
+reports download progress before loading models. See the
+[model file download endpoints](api.md#model-file-downloads).
 The [download concurrency and proxy settings](../cli/README.md#automatic-dgl-model-downloads)
 also apply to the server.
 Set `HF_TOKEN` in the server process environment to authenticate downloads from
@@ -509,7 +523,17 @@ For example, run this Z-Image Turbo configuration from the build directory:
 `-v` enables verbose logging, and `--cfg-scale 1.0` sets the default CFG scale.
 
 The model specified on the command line is the initial model for API clients.
-Its components load when needed. The UI offers **Current server model** with
+By default, the server checks the model family before listening and loads
+components on demand. Add `--eager-load` to load the startup model's components
+before opening the listening socket. A loading error stops startup. This lets
+gateways wait for startup loading to finish by polling `/sdcpp/v1/capabilities`.
+Allow enough time for a cold start in the gateway's timeout.
+
+Preloading skips inference and respects the [memory budgets](../../docs/guides/backend.md).
+Weights that do not fit can still load on first use. Without `--model` or
+`--diffusion-model`, the server starts without preloading a model.
+
+The UI offers **Current server model** with
 generation defaults and controls for the active configuration. Generating with
 a catalog recipe makes that selection the current model.
 
@@ -629,12 +653,16 @@ configured defaults.
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--listen-ip <ip>` | `127.0.0.1` | Server listen address, or a Unix domain socket path ending in `.sock` |
-| `--listen-port <port>` | `1234` | Server listen port (ignored for Unix domain sockets) |
+| `--listen-port <port>` | `8368` | Server listen port (ignored for Unix domain sockets) |
 | `--dgl-dir <path>` | `dgl` | Script directory for the DGL editor |
 | `--output-dir <path>` | `output` | Directory for DGL writes and output previews |
 | `--no-media-view` | Off | Disable the media view endpoint |
 | `--max-pending-jobs <count>` | `64` | Maximum async jobs queued or generating |
+| `--max-generation-pixels <pixels>` | `33554432` | Maximum requested width × height per image or video frame, including hires targets. Accepts 4096–67108864 pixels, with each side limited to 16384 pixels. |
 | `--completed-ttl-seconds <seconds>` | `600` | Retention time for completed async jobs |
+
+The default port `8368` comes from concatenating the decimal ASCII codes for
+`S` (`83`) and `D` (`68`).
 
 To serve over a Unix domain socket, pass a path ending in `.sock`, for example
 `--listen-ip /tmp/sd.sock`, and connect with

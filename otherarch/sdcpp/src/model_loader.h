@@ -23,13 +23,22 @@ void convert_tensor(void* src,
 
 class MmapWrapper;
 
+// Part of a mapped file, as offsets [first, last), wrapped by a device buffer.
+struct DeviceMmapRange {
+    size_t first = 0;
+    size_t last  = 0;
+    // largest tensor the buffer was created for: a backend may split its buffer by this size
+    size_t max_tensor_size = 0;
+    std::shared_ptr<struct ggml_backend_buffer> buffer;
+};
+
 struct ModelFileData {
     std::string path;
     std::vector<TensorStorage> tensors;
     std::shared_ptr<MmapWrapper> mmapped;
     std::shared_ptr<struct ggml_backend_buffer> mmbuffer;
-    // mmapped wrapped by devices that can use host memory in place (buffer_from_host_ptr)
-    std::map<ggml_backend_dev_t, std::shared_ptr<struct ggml_backend_buffer>> device_mmbuffers;
+    // ranges of mmapped wrapped by devices that can use host memory in place (buffer_from_host_ptr)
+    std::map<ggml_backend_dev_t, std::vector<DeviceMmapRange>> device_mmap_ranges;
     bool is_zip;
 };
 

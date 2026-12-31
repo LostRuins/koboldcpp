@@ -470,7 +470,7 @@ namespace Qwen {
             txt      = txt_in->forward(ctx, txt);
             sd::ggml_graph_cut::mark_graph_cut(img, "qwen_image.prelude", "img");
             sd::ggml_graph_cut::mark_graph_cut(txt, "qwen_image.prelude", "txt");
-            // sd::ggml_graph_cut::mark_graph_cut(t_emb, "qwen_image.prelude", "t_emb");
+            sd::ggml_graph_cut::mark_graph_cut(t_emb, "qwen_image.prelude", "t_emb");
 
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<QwenImageTransformerBlock>(blocks["transformer_blocks." + std::to_string(i)]);

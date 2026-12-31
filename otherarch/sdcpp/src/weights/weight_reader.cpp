@@ -182,8 +182,9 @@ namespace sd::weights {
             }
             target.loader = source->second.get();
             target.file = 0;
-            // Whole-file mmap hints can read beyond the selected batch.
-            target.use_mmap = false;
+            // Interleaved faults on a shared mapping can starve the upload queue.
+            // Give parallel readers independent file streams for read-ahead.
+            target.use_mmap = readers == nullptr && read.threads == 1;
             if (target.sources) {
                 snapshot->sources.push_back(*target.sources);
                 target.sources = &snapshot->sources.back();
@@ -198,6 +199,9 @@ namespace sd::weights {
                 &snapshot->paths,
             };
             const FileAccessScope access(restrict_access ? authorized : FileAccessPolicy{});
+            // Prepare metadata without persistent mappings. Each batch maps only the files it reads.
+            for (const auto& reader : snapshot->readers)
+                reader.second->process_model_files(false);
             return read_weights(snapshot->targets, false);
         };
     }

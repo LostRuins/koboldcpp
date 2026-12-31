@@ -6,6 +6,12 @@
 void sd_ggml_register_extensions(ggml_backend_t backend);
 void sd_ggml_rotate_convrot(float* values, int64_t width, int group);
 
+struct SDAudioActivation1D {
+    static constexpr int ratio = 2;
+    static constexpr int taps  = 12;
+    static constexpr float eps = 1e-9f;
+};
+
 #ifndef SD_USE_UPSTREAM_GGML
 #include "ggml-ext.h"
 
@@ -15,9 +21,18 @@ bool sd_ggml_modulate_describe(const ggml_tensor* node);
 
 size_t sd_ggml_modulate_workspace_size(const ggml_tensor* node);
 
+bool sd_ggml_supports_fused_swiglu(ggml_backend_dev_t device, const ggml_tensor* projected);
+
+bool sd_ggml_supports_attention_v_cast(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
+
 ggml_ext_op_t sd_ggml_rope_op();
 
 bool sd_ggml_rope_describe(const ggml_tensor* node);
+
+// Split-half RoPE after non-affine Q/K RMSNorm. [3*D, heads, tokens] -> [D*heads, tokens, 3].
+ggml_ext_op_t sd_ggml_qkv_rms_rope_op();
+
+bool sd_ggml_qkv_rms_rope_describe(const ggml_tensor* node);
 
 struct SDVAEPad3DParams {
     int32_t left;
@@ -40,6 +55,9 @@ bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormPara
 
 ggml_ext_op_t sd_ggml_swiglu_bias_op();
 bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node);
+
+ggml_ext_op_t sd_ggml_audio_activation1d_op();
+bool sd_ggml_audio_activation1d_describe(const ggml_tensor* node);
 
 struct SDI8Attributes {
     int64_t shape[3];
@@ -159,13 +177,15 @@ ggml_ext_op_t sd_ggml_w4_op();
 
 bool sd_ggml_w4_describe(const ggml_tensor* node, SDW4Operation* operation);
 
-// AUTO selects among the SageAttention kernels for the device and never selects INT8.
+// AUTO selects the highest supported SageAttention version and never selects all-INT8.
 // INT8 is the explicit all-INT8 kernel (INT8 QK^T and u8 x s8 PV).
 enum ggml_sage_attn_mode {
     GGML_SAGE_ATTN_AUTO = 0,
     GGML_SAGE_ATTN_2,
     GGML_SAGE_ATTN_2_PLUS_PLUS,
     GGML_SAGE_ATTN_INT8,
+    GGML_SAGE_ATTN_1,
+    GGML_SAGE_ATTN_3,
 };
 
 // scale is the softmax scale. v_scale multiplies V before kernels that need an FP16 copy of

@@ -325,9 +325,10 @@ static inline bool generate_sd_video(sd_ctx_t* ctx, const SDOptPtr& opt, sd_resu
     return opt && sd_generate_video(ctx, opt.get(), result) == SD_STATUS_OK;
 }
 
-static inline sd_upscaler_t* create_sd_upscaler(const char* path, std::optional<bool> direct, std::optional<int> threads, std::optional<int> tile, const char* backend, const char* params_backend, const std::optional<std::string>& linear_type) {
+static inline sd_upscaler_t* create_sd_upscaler(const char* path, std::optional<bool> direct, std::optional<int> threads, std::optional<int> tile, const char* backend, const char* params_backend, const std::optional<std::string>& linear_type, bool dry_run = false) {
     SDOptPtr opt(sd_upscaler_opt_create());
     if (!opt || sd_opt_set_string(opt.get(), "model_path", path) != SD_STATUS_OK ||
+        (dry_run && sd_opt_set_bool(opt.get(), "dry_run", true) != SD_STATUS_OK) ||
         (direct && sd_opt_set_bool(opt.get(), "conv_direct", *direct) != SD_STATUS_OK) ||
         (tile && sd_opt_set_int(opt.get(), "tile_size", *tile) != SD_STATUS_OK) ||
         (threads && sd_opt_set_int(opt.get(), "n_threads", *threads) != SD_STATUS_OK) ||

@@ -65,9 +65,12 @@ tree for the compatibility layer's private headers.
 
 WebP and WebM support are enabled by default. The library links `libwebp`,
 `libwebpdemux`, the WebP muxer and `libwebm`. These codecs are shared by
-DGL, the CLI and the server. The built-in WebM reader handles independent VP8
-frames, including older files with PCM16 audio. The built-in writer produces
-silent VP8 WebM. WebM with audio uses FFmpeg with Opus. AVI supports PCM16 audio.
+DGL, the CLI and the server. CMake builds the bundled codecs as static
+libraries even when sd.cpp or ggml is built as a shared library.
+
+The built-in WebM reader handles independent VP8
+frames with Opus audio, and older files with PCM16 audio. The built-in writer
+produces VP8 WebM with mono or stereo Opus audio. AVI supports PCM16 audio.
 See [DGL media input and output](dgl.md#media-input-and-output) for format and
 codec details.
 
@@ -86,6 +89,23 @@ mkdir build && cd build
 cmake .. -DSD_USE_SYSTEM_WEBP=ON -DSD_USE_SYSTEM_WEBM=ON
 cmake --build . --config Release
 ```
+
+### Opus audio
+
+`SD_OPUS` links `libopus` for WebM audio. It requires `SD_WEBM` and defaults to
+`ON` when the `thirdparty/opus` submodule is initialized. To use a system
+package, add `-DSD_OPUS=ON -DSD_USE_SYSTEM_OPUS=ON` to the CMake command
+above. Setting both options also enables Opus in a build directory that
+previously cached `SD_OPUS=OFF`.
+
+With `SD_OPUS=OFF`, reading Opus tracks or writing WebM with audio requires
+[FFmpeg](dgl.md#ffmpeg-fallback). The built-in reader can still read WebM
+files with PCM16 audio and no codec delay.
+
+When distributing binaries that include `libopus`, include its license notice.
+For bundled builds, use `thirdparty/opus/COPYING`. For system builds, use the
+notice shipped with the package or the `COPYING` file from the matching
+`libopus` source release.
 
 ## OpenSSL support
 
@@ -125,7 +145,7 @@ cmake --build . --config Release
 
 The sd.cpp SageAttention extension is included when using CUDA with patched
 GGML (`SD_USE_UPSTREAM_GGML=OFF`).
-See [SageAttention](guides/sage_attention.md) for GPU requirements and `--attn-type sage|int8` usage.
+See [SageAttention](guides/sage_attention.md) for GPU requirements and `--attn-type sage|sage1|sage2|sage2++|sage3|int8` usage.
 
 This provides GPU acceleration using NVIDIA GPU. Make sure to have the CUDA toolkit installed. You can download it from your Linux distro's package manager (e.g. `apt install nvidia-cuda-toolkit`) or from here: [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads). Recommended to have at least 4 GB of VRAM.
 
@@ -139,6 +159,14 @@ When building GGML from source, sd.cpp's CUDA extensions use the same target
 architectures as GGML, including native GPU detection with `GGML_NATIVE=ON`.
 To select target GPUs explicitly, pass `-DCMAKE_CUDA_ARCHITECTURES=89` (Ada),
 for example, or a quoted list such as `-DCMAKE_CUDA_ARCHITECTURES="80;89"`.
+
+When building GGML from source, sd.cpp defaults `GGML_CUDA_FA_QUANTS` to
+`f16-f16` for CUDA, HIP and MUSA. This keeps FlashAttention enabled and skips
+unused K/V kernels. Quantized model weights and SageAttention are unaffected.
+Existing build directories keep their cached value. Pass
+`-DGGML_CUDA_FA_QUANTS=f16-f16` to adopt the default or
+`-DGGML_CUDA_FA_QUANTS=all` to compile every combination. If the deprecated
+`GGML_CUDA_FA_ALL_QUANTS` option was enabled, set it to `OFF` first.
 
 CUDA extensions use sd.cpp's `thirdparty/cutlass` submodule by default
 for eligible INT8 GEMM and CuTe attention operations. If its headers are missing,
@@ -165,6 +193,8 @@ takes precedence. Non-CUDA builds do not require CUTLASS.
 ## Build with HIPBLAS
 
 Use `-DSD_HIPBLAS=ON` for AMD GPU acceleration through HIP and hipBLAS.
+With patched GGML, compatible RDNA3, RDNA3.5 and RDNA4 targets also include
+[SageAttention and INT8 attention](guides/sage_attention.md#hip).
 Install a compatible AMD GPU driver and the ROCm SDK, including the HIP compiler,
 hipBLAS, rocBLAS, and their development files. See
 [AMD's ROCm installation guide](https://rocm.docs.amd.com/en/latest/install/rocm.html)
@@ -280,6 +310,22 @@ mkdir build && cd build
 cmake .. -DSD_VULKAN=ON
 cmake --build . --config Release
 ```
+
+[SageAttention and INT8 attention](guides/sage_attention.md#vulkan) require
+patched GGML, a `glslc` with `GL_KHR_cooperative_matrix` support and a compatible
+GPU driver. Native FP8 also requires `GL_EXT_float_e4m3` in `glslc` and
+`VK_EXT_shader_float8` with compatible cooperative matrices. Use `-v` to
+check the detected matrix shape and FP8 accumulation modes.
+
+Native BF16 matrix multiplication requires a GPU driver that exposes BF16
+cooperative matrices. ggml compiles its Vulkan shaders on demand with Shaderc.
+The sd.cpp AMD BF16 kernel is compiled at build time and requires a `glslc`
+that supports `GL_EXT_bfloat16`.
+The Linux x86-64 and Windows x64 release builds use Vulkan SDK 1.4.328.1.
+If CMake reports `GL_EXT_bfloat16 unavailable in glslc`, use a fresh build
+directory and pass `-DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK/bin/glslc"` with
+the SDK environment set up. Check the selected GPU in `sd-cli --list-devices`
+for `bf16: 1`. Builds without native support can still load BF16 weights.
 
 ## Build with OpenCL (for Adreno GPU)
 

@@ -592,7 +592,7 @@ public:
                       ? ggml_add(ctx->ggml_ctx, label_emb, emb)
                       : ggml_add(ctx->ggml_ctx, emb, label_emb);  // [N, time_embed_dim]
         }
-        // sd::ggml_graph_cut::mark_graph_cut(emb, "unet.prelude", "emb");
+        sd::ggml_graph_cut::mark_graph_cut(emb, "unet.prelude", "emb");
 
         // input_blocks
         std::vector<ggml_tensor*> hs;
