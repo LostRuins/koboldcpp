@@ -6867,7 +6867,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         native_toolcall_text = recvtxt
         #handle potential think tags, but only chat completions will return them. the others just drop them
         reasoningtxt = ""
-        if api_format==4 or api_format==8 or api_format==9: #chat completions, responses and anthropic messages, but only chat has reasoning returned
+        if api_format==4 or api_format==8 or api_format==9 or (api_format==7 and genparams.get('encapsulate_thinking', True)): #chat completions, responses, anthropic messages and ollama chat, but responses drops the reasoning
             if recvtxt:
                 for pair in thinkformats:
                     starter = pair['start']
@@ -6924,7 +6924,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                             tc["function"]["arguments"] = json.dumps(tcarg)
                     recvtxt = extract_toolcall_prose_prefix_content(strip_address_headers(recvtxt))
                     # A tool call can end reasoning without a separate closing tag.
-                    if recvtxt and not reasoningtxt and api_format in (4, 8, 9):
+                    if recvtxt and not reasoningtxt and api_format in (4, 7, 8, 9):
                         for pair in thinkformats:
                             if recvtxt.startswith(pair["start"]):
                                 reasoningtxt = recvtxt[len(pair["start"]):]
@@ -6961,6 +6961,8 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             res = {"model": modelNameToReturn,"created_at": str(datetime.now(timezone.utc).isoformat()),"response":recvtxt,"done": True,"done_reason":currfinishreason,"context": tokarr,"total_duration": 1,"load_duration": 1,"prompt_eval_count": prompttokens,"prompt_eval_duration": 1,"eval_count": comptokens,"eval_duration": 1}
         elif api_format == 7:
             ccmsg = {"role":"assistant","content":recvtxt or ""}
+            if reasoningtxt:
+                ccmsg["thinking"] = reasoningtxt
             ollama_tool_calls = convert_tool_calls_to_ollama(tool_calls)
             if ollama_tool_calls:
                 ccmsg["tool_calls"] = ollama_tool_calls
@@ -7441,13 +7443,14 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                     await self.send_oai_sse_event(event_str)
                                 elif api_format == 6 or api_format == 7:
                                     created_at = str(datetime.now(timezone.utc).isoformat())
-                                    ollama_content = ""
+                                    ollama_msg = {"role":"assistant","content":delta.get("content", "")}
+                                    if delta.get("reasoning_content", ""):
+                                        ollama_msg["thinking"] = delta["reasoning_content"]
                                     if api_format == 6:
                                         event_str = json.dumps({"model":modelNameToReturn,"created_at":created_at,"response":tokenStr,"done":False})
                                     else:
-                                        ollama_content = delta.get("content", tokenStr) if delta else tokenStr
-                                        event_str = json.dumps({"model":modelNameToReturn,"created_at":created_at,"message":{"role":"assistant","content":ollama_content},"done":False})
-                                    if api_format == 6 or ollama_content:
+                                        event_str = json.dumps({"model":modelNameToReturn,"created_at":created_at,"message":ollama_msg,"done":False})
+                                    if api_format == 6 or ollama_msg["content"] or "thinking" in ollama_msg:
                                         await self.send_ollama_stream_event(event_str)
                                 elif api_format == 9:
                                     if anthropic_first_loop:
@@ -7495,12 +7498,14 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                 await self.send_oai_sse_event(event_str)
                             elif api_format == 6 or api_format == 7: # Ollama newline-delimited JSON streaming
                                 created_at = str(datetime.now(timezone.utc).isoformat())
-                                ollama_content = delta.get("content", tokenStr) if api_format == 7 and delta else tokenStr
-                                if tokenStr and (api_format == 6 or ollama_content):
+                                ollama_msg = {"role":"assistant","content":delta.get("content", "")}
+                                if delta.get("reasoning_content", ""):
+                                    ollama_msg["thinking"] = delta["reasoning_content"]
+                                if tokenStr and (api_format == 6 or ollama_msg["content"] or "thinking" in ollama_msg):
                                     if api_format == 6:
                                         event_str = json.dumps({"model":modelNameToReturn,"created_at":created_at,"response":tokenStr,"done":False})
                                     else:
-                                        event_str = json.dumps({"model":modelNameToReturn,"created_at":created_at,"message":{"role":"assistant","content":ollama_content},"done":False})
+                                        event_str = json.dumps({"model":modelNameToReturn,"created_at":created_at,"message":ollama_msg,"done":False})
                                     await self.send_ollama_stream_event(event_str)
                                 if streamDone and not genparams.get('sync_toolcall_potential_triggered', False):
                                     prompttokens = batch_final_result.prompt_tokens if using_batch_stream else handle.get_last_input_count()
@@ -9443,8 +9448,13 @@ Change Mode<br>
                                 created_at = str(datetime.now(timezone.utc).isoformat())
                                 if not content_text and genparams.get('sync_toolcall_stream_ineligible', False):
                                     content_text = gendat.get("message", {}).get("content", "")
-                                if content_text or toolsdata_res:
+                                    reasoning_text = gendat.get("message", {}).get("thinking", "")
+                                elif toolsdata_res:
+                                    reasoning_text = "" # already streamed, the buffered rest is the tool call itself
+                                if content_text or reasoning_text or toolsdata_res:
                                     chunk_msg = {"role":"assistant","content":"" if toolsdata_res else (content_text or "")}
+                                    if reasoning_text:
+                                        chunk_msg["thinking"] = reasoning_text
                                     if toolsdata_res:
                                         chunk_msg["tool_calls"] = toolsdata_res
                                     chunk = {"model":modelNameToReturn,"created_at":created_at,"message":chunk_msg,"done":False}
