@@ -20,6 +20,8 @@ struct SDContextParams;
 struct AsyncJobManager;
 struct ServerModels;
 
+bool is_unix_socket_path(const std::string& address);
+
 struct SDSvrParams {
     std::string listen_ip     = "127.0.0.1";
     int listen_port           = 1234;

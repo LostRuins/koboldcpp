@@ -11,12 +11,12 @@ for guide structure, examples, and index updates.
 ## Example conventions
 
 Standalone [DGL versions of the documentation examples](../dgl/README.md)
-are grouped by model under `docs/dgl/`. Edit each script's
-`var` block and run it with `sd-cli -M dgl --script FILE.dgl`. Features currently
-available only through DGL are marked in their guides; use the server's DGL
-editor for those workflows rather than a native recipe.
+are grouped by model under `dgl-templates/`. Edit each script's `var` block and
+[run it from the repository root](../dgl/README.md#run-an-example) with
+`sd-cli -M dgl --script FILE.dgl`. For workflows available only through DGL,
+use the server's DGL editor for Web UI access.
 
-Run the executable examples from the CMake build directory, for example after
+Run legacy CLI examples from the CMake build directory, for example after
 `cd build` from the repository root. Each guide gives both command forms:
 
 | Platform | CLI path from the build directory | Server path |
@@ -58,7 +58,7 @@ variant; a VAE or TAE selection must match that model.
 - [FLUX.2](flux2.md)
 - [FLUX.3 Image](flux3.md)
 - [HiDream-O1-Image](hidream_o1_image.md)
-- [Ideogram4](ideogram4.md)
+- [Ideogram 4 and 4.6](ideogram4.md)
 - [Iris-3B](iris.md)
 - [Krea2](krea2.md)
 - [Lens](lens.md)

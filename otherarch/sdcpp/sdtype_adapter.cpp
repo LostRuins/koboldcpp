@@ -40,6 +40,7 @@
 #include "src/core/option_types.h"
 #include "src/model.h"
 #include "src/model_definition.h"
+#include "src/name_conversion.h"
 #include "src/api/generation.h"
 #include "src/api/generation_program.h"
 #include "src/api/generation_template.h"
@@ -62,6 +63,12 @@ namespace {
     }();
 }
 
+static float check_small_mult(float mult) {
+    if (mult > 1e-6 || mult < -1e-6)
+        return mult;
+    return 0.f;
+}
+
 struct LoraMap {
     std::vector<std::pair<std::string, float>> items;
     std::unordered_map<std::string, std::size_t> index;
@@ -74,12 +81,6 @@ struct LoraMap {
         } else {
             items[it->second].second += v;
         }
-    }
-
-    float check_small_mult(float mult) {
-        if (mult > 1e-6 || mult < -1e-6)
-            return mult;
-        return 0.f;
     }
 
     float get_mult(const std::string& k) {
@@ -422,7 +423,7 @@ struct SDLoadParams {
     bool enable_mmap = false;
     bool auto_fit = false;
     bool eager_load = false;
-    lora_apply_mode_t lora_apply_mode = LORA_APPLY_AT_RUNTIME;
+    lora_apply_mode_t lora_apply_mode = LORA_APPLY_FORWARD;
 };
 
 struct model_info {
@@ -476,7 +477,6 @@ struct KcppLoadParams {
     // LoRA
     LoraMap lora_map;
     bool lora_dynamic = false;
-    bool lora_cache = false;
     int kcpp_lora_apply_mode = 0;
 
     int quant = 0;              // decoded into wtype
@@ -2385,7 +2385,46 @@ static constexpr char dgl_loader_block[] = R"(
     }
 )";
 
-static std::string dgl_preload_script(const SDLoadParams& lp, SDVersion version, const sd::api::GenerationModel* model = nullptr) {
+// Pre-apply the load-time LoRAs to the cached components, mirroring the C API
+// generation chain (one apply_lora per LoRA, in lora_map order, same weights
+// and mode) so the first generation reuses these derived models from the DGL
+// resource cache instead of deriving them again.
+static std::string dgl_preload_loras(const SDLoadParams& lp, SDVersion version, const LoraMap& lora_map) {
+    if (lora_map.items.empty()) return {};
+    const std::string mode = sd_lora_apply_mode_name(lp.lora_apply_mode);
+    std::string s;
+    for (size_t i = 0; i < lora_map.items.size(); ++i) {
+        const auto& path = lora_map.items[i].first;
+        const float mult = check_small_mult(lora_map.items[i].second);
+        if (mult == 0.f) continue; // generation skips zero multipliers
+        ModelLoader metadata;
+        if (!metadata.init_from_file_and_convert_name(path, "lora.", version)) {
+            printf("KCPP SD: cannot inspect LoRA '%s' for preload\n", path.c_str());
+            continue;
+        }
+        bool diffusion = false, conditioning = false;
+        for (const auto& name : metadata.get_tensor_names()) {
+            diffusion |= is_diffusion_model_name(name);
+            conditioning |= is_cond_stage_model_name(name);
+        }
+        if (!diffusion && !conditioning) {
+            printf("KCPP SD: LoRA '%s' has no diffusion or text-encoder targets\n", path.c_str());
+            continue;
+        }
+        const std::string name = "lora_" + std::to_string(i);
+        s += dgl_named(name.c_str(), "load_lora(" + dgl_quote(path) + ")");
+        const std::string args = "weight = " + std::to_string(mult) + ", mode = " + dgl_quote(mode);
+        // DGL does not permit rebinding a variable, so the patched models take
+        // new names (the loader block's unet/text stay the base models)
+        if (diffusion)
+            s += std::string("    ") + "unet_" + std::to_string(i) + " = apply_lora(unet, " + name + ", " + args + ")\n";
+        if (conditioning)
+            s += std::string("    ") + "text_" + std::to_string(i) + " = apply_lora(text, " + name + ", " + args + ")\n";
+    }
+    return s;
+}
+
+static std::string dgl_preload_script(const SDLoadParams& lp, SDVersion version, const sd::api::GenerationModel* model = nullptr, const LoraMap& lora_map = LoraMap{}) {
     const auto* definition = find_model_definition(version);
     if (definition == nullptr) return {};
     const auto components = dgl_load_components(lp, *definition);
@@ -2422,6 +2461,7 @@ static std::string dgl_preload_script(const SDLoadParams& lp, SDVersion version,
         + "fn main() {\n"
         + dgl_loader_block
         + extra
+        + dgl_preload_loras(lp, version, lora_map)
         + "    return { unet = unet, text = text, vae = vae }\n"
         + "}\n";
 }
@@ -2577,7 +2617,7 @@ static void kcpp_resolve_load_parameters(SDLoadParams& lp, KcppLoadParams& klp)
     printf("\nImageGen Init - Load Model: %s\n", lp.model_path.c_str());
 
     { // LoRA parameters and initial list
-        lp.lora_apply_mode = LORA_APPLY_AT_RUNTIME;
+        lp.lora_apply_mode = LORA_APPLY_FORWARD;
         klp.lora_dynamic = false;
 
         if(klp.kcpp_lora_apply_mode >= 1 && klp.kcpp_lora_apply_mode <= 2) {
@@ -2587,19 +2627,15 @@ static void kcpp_resolve_load_parameters(SDLoadParams& lp, KcppLoadParams& klp)
             // bit 3: LoRAs can be changed dynamically
             // bit 4: cache the initial LoRA list in VRAM
             klp.lora_dynamic = !!(klp.kcpp_lora_apply_mode & (1<<3));
-            klp.lora_cache   = klp.lora_dynamic && !!(klp.kcpp_lora_apply_mode & (1<<4));
         }
-        // TODO: LoRA caching produces errors after a preloaded LoRA is later removed on a request
-        klp.lora_cache = false;
 
         if(klp.lora_map.items.size() > 0)
         {
-            const char* lora_apply_mode_name = lp.lora_apply_mode == LORA_APPLY_IMMEDIATELY ? "immediately"
-                : lp.lora_apply_mode == LORA_APPLY_AT_RUNTIME ? "at runtime"
+            const char* lora_apply_mode_name = lp.lora_apply_mode == LORA_APPLY_MERGE ? "merge"
+                : lp.lora_apply_mode == LORA_APPLY_FORWARD ? "forward"
                 : "auto";
             const char * lora_dynamic_name = klp.lora_dynamic ? ", dynamic" : "";
-            const char * lora_cache_name = klp.lora_cache ? ", with caching" : "";
-            printf("With LoRAs in apply mode %s%s%s:\n", lora_apply_mode_name, lora_dynamic_name, lora_cache_name);
+            printf("With LoRAs in apply mode %s%s%s:\n", lora_apply_mode_name, lora_dynamic_name);
             for(auto lora: klp.lora_map.items)
             {
                 printf("  %s at %f power\n", lora.first.c_str(), lora.second);
@@ -2796,7 +2832,7 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
         // reuses these cached components instead of loading its own copies.
         try {
             auto dgl_ctx = sd_ctx_get_dgl_ctx(new_params->sd_ctx);
-            const std::string script = dgl_preload_script(lp, info.version, &new_params->sd_ctx->engine->model);
+            const std::string script = dgl_preload_script(lp, info.version, &new_params->sd_ctx->engine->model, klp.lora_map);
             debugprintf("Preloading models via DGL:\n%s", script.c_str());
             sd_dgl_result_t* result = nullptr;
             const sd_status_t prep_status = sd_dgl_run(dgl_ctx, script.c_str(), nullptr, 0, &result);
@@ -2819,8 +2855,10 @@ bool sdtype_load_model(const sd_load_model_inputs inputs) {
     }
 
     // load-time LoRAs stay in klp.lora_map and are merged (with their multipliers)
-    // into every generation's LoRA list in sdtype_generate (gp.lora_map = klp.lora_map)
-
+    // into every generation's LoRA list in sdtype_generate (gp.lora_map = klp.lora_map);
+    // they are also pre-applied to the cached components by the DGL preload above,
+    // and since they come first in every generation's list, the generation chain
+    // reuses the derived models from the resource cache
     //load upscaler if provided
     if (klp.upscaler_filename!="") {
         const int upscale_tile_size = 128;

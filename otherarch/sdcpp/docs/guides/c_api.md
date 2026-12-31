@@ -413,7 +413,9 @@ Prediction modes are `auto`, `eps`, `v`, `edm_v`, `flow`, `flux_flow`,
 `sefi_flow`, `minit2i_flow`, `sensenova_u1_flow`, `flux3_flow`, `h3_av_flow`,
 `ming_image_flow`. Weight types use the names returned by `sd_type_name()`,
 plus `auto`. VAE formats are `auto`, `flux`, `sd3`,
-`flux2`, `wan`. LoRA apply modes are `auto`, `immediately`, `at_runtime`.
+`flux2`, `wan`. LoRA apply modes are `auto`, `merge`, and `forward`.
+The deprecated names `immediately` (use `merge`) and `at_runtime` (use
+`forward`) are still accepted and will be removed in a future release.
 Cache modes are `disabled`, `easycache`, `ucache`, `dbcache`, `taylorseer`,
 `cache_dit`, `spectrum`. Control types are `none`, `openpose`, `depth`, `scribble`, `canny`, `normal`,
 `segment`, `tile`, `repaint`, with the existing aliases such as `hed` and `lineart`.

@@ -164,8 +164,8 @@ enum preview_t str_to_preview(const char* str) {
 
 static constexpr const char* lora_apply_mode_to_str[] = {
     "auto",
-    "immediately",
-    "at_runtime",
+    "merge",
+    "forward",
 };
 
 const char* sd_lora_apply_mode_name(enum lora_apply_mode_t mode) {
@@ -176,6 +176,10 @@ const char* sd_lora_apply_mode_name(enum lora_apply_mode_t mode) {
 }
 
 enum lora_apply_mode_t str_to_lora_apply_mode(const char* str) {
+    if (!strcmp(str, "immediately"))
+        return LORA_APPLY_MERGE;
+    if (!strcmp(str, "at_runtime"))
+        return LORA_APPLY_FORWARD;
     for (int i = 0; i < LORA_APPLY_MODE_COUNT; i++) {
         if (!strcmp(str, lora_apply_mode_to_str[i])) {
             return (enum lora_apply_mode_t)i;

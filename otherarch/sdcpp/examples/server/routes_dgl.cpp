@@ -5,8 +5,14 @@
 #include <stdexcept>
 #include <string_view>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <cwctype>
+#endif
+
 #include "async_jobs.h"
 #include "common/common.h"
+#include "dgl_templates_builtin.h"
 
 namespace {
     namespace fs   = std::filesystem;
@@ -50,10 +56,57 @@ namespace {
         };
     }
 
-    bool valid_script_name(const std::string& name) {
-        return name.size() > std::string_view(".dgl").size() && name.find_first_of("/\\:*?\"<>|") == std::string::npos &&
-               std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32; }) &&
-               fs::u8path(name).extension() == ".dgl";
+    bool valid_script_component(std::string_view name) {
+        if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\:*?\"<>|") != std::string_view::npos ||
+            std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32; }))
+            return false;
+#ifdef _WIN32
+        if (name.back() == '.' || name.back() == ' ')
+            return false;
+        auto device = fs::u8path(name.substr(0, name.find('.'))).native();
+        while (!device.empty() && device.back() == L' ')
+            device.pop_back();
+        std::transform(device.begin(), device.end(), device.begin(), [](wchar_t c) { return std::towupper(c); });
+        if (device == L"CON" || device == L"PRN" || device == L"AUX" || device == L"NUL" ||
+            device == L"CONIN$" || device == L"CONOUT$" ||
+            (device.size() == 4 && (device.compare(0, 3, L"COM") == 0 || device.compare(0, 3, L"LPT") == 0) &&
+             std::wstring_view(L"123456789\u00b9\u00b2\u00b3").find(device.back()) != std::wstring_view::npos))
+            return false;
+#endif
+        return true;
+    }
+
+    bool valid_script_path(std::string_view name) {
+        for (auto separator = name.find('/'); separator != std::string_view::npos; separator = name.find('/')) {
+            if (!valid_script_component(name.substr(0, separator)))
+                return false;
+            name.remove_prefix(separator + 1);
+        }
+        return valid_script_component(name) && fs::u8path(name).extension() == ".dgl";
+    }
+
+    fs::file_status script_entry_status(const fs::path& path) {
+        const auto status = fs::symlink_status(path);
+#ifdef _WIN32
+        // Junctions can report directory status even though they redirect traversal.
+        if ((fs::is_directory(status) || fs::is_regular_file(status)) &&
+            (GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT))
+            return fs::file_status(fs::file_type::symlink);
+#endif
+        return status;
+    }
+
+    fs::file_status workspace_script_status(const fs::path& directory, const fs::path& relative) {
+        auto parent = directory;
+        for (const auto& component : relative.parent_path()) {
+            parent /= component;
+            const auto status = script_entry_status(parent);
+            if (status.type() == fs::file_type::not_found)
+                return status;
+            if (!fs::is_directory(status))
+                return fs::file_status(fs::file_type::none);
+        }
+        return script_entry_status(directory / relative);
     }
 
     bool valid_source(const std::string& source) {
@@ -136,15 +189,38 @@ static std::vector<DglJobInput> parse_dgl_inputs(const json& inputs) {
 }
 
 void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
+    svr.Get("/sdcpp/v1/dgl/templates", with_dgl_errors([](const Request&, Response& res) {
+                auto templates = json::array();
+                for (const auto& entry : k_builtin_dgl_templates) {
+                    templates.push_back(entry.id);
+                }
+                send_json(res, 200, {{"templates", std::move(templates)}});
+            }));
+
+    svr.Get("/sdcpp/v1/dgl/template", with_dgl_errors([](const Request& req, Response& res) {
+                const auto id    = req.get_param_value("id");
+                const auto entry = std::find_if(k_builtin_dgl_templates.begin(), k_builtin_dgl_templates.end(),
+                                                [&id](const auto& candidate) { return candidate.id == id; });
+                if (entry == k_builtin_dgl_templates.end()) {
+                    send_error(res, 404, "Template not found");
+                    return;
+                }
+                send_json(res, 200, {{"source", entry->source}});
+            }));
+
     auto workspace = std::make_shared<DglWorkspace>(runtime.svr_params->dgl_dir);
     svr.Get("/sdcpp/v1/dgl/scripts", with_dgl_errors([workspace](const Request&, Response& res) {
                 std::lock_guard<std::mutex> lock(workspace->mutex);
                 std::vector<std::string> names;
                 if (fs::exists(workspace->directory)) {
-                    for (const auto& entry : fs::directory_iterator(workspace->directory)) {
-                        auto name = entry.path().filename().u8string();
-                        if (valid_script_name(name) && fs::is_regular_file(entry.symlink_status()))
-                            names.push_back(std::move(name));
+                    for (auto entry = fs::recursive_directory_iterator(workspace->directory, fs::directory_options::skip_permission_denied);
+                         entry != fs::recursive_directory_iterator{}; ++entry) {
+                        const auto status = script_entry_status(entry->path());
+                        const auto name   = entry->path().filename().u8string();
+                        if (!fs::is_directory(status) || !valid_script_component(name))
+                            entry.disable_recursion_pending();
+                        if (fs::is_regular_file(status) && valid_script_path(name))
+                            names.push_back(entry->path().lexically_relative(workspace->directory).generic_u8string());
                     }
                 }
                 std::sort(names.begin(), names.end());
@@ -153,31 +229,36 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
 
     svr.Get("/sdcpp/v1/dgl/script", with_dgl_errors([workspace](const Request& req, Response& res) {
                 const auto name = req.get_param_value("name");
-                if (!valid_script_name(name)) {
-                    send_error(res, 400, "Expected a .dgl file name");
+                if (!valid_script_path(name)) {
+                    send_error(res, 400, "Expected a relative path to a .dgl script (use / between folders)");
                     return;
                 }
                 std::lock_guard<std::mutex> lock(workspace->mutex);
-                const auto path = workspace->directory / fs::u8path(name);
-                if (!fs::is_regular_file(fs::symlink_status(path))) {
+                const auto relative = fs::u8path(name);
+                if (!fs::is_regular_file(workspace_script_status(workspace->directory, relative))) {
                     send_error(res, 404, "Script not found");
                     return;
                 }
-                send_json(res, 200, {{"source", read_script(path)}});
+                send_json(res, 200, {{"source", read_script(workspace->directory / relative)}});
             }));
 
     svr.Post("/sdcpp/v1/dgl/script", with_dgl_errors([workspace](const Request& req, Response& res) {
                  const auto body   = json::parse(req.body);
                  const auto name   = body.at("name").get<std::string>();
                  const auto source = body.at("source").get<std::string>();
-                 if (!valid_script_name(name) || !valid_source(source)) {
-                     send_error(res, 400, "Expected a .dgl file name and UTF-8 source");
+                 if (!valid_script_path(name) || !valid_source(source)) {
+                     send_error(res, 400, "Expected a relative path to a .dgl script (use / between folders) and UTF-8 source");
                      return;
                  }
                  const bool updating = body.contains("previous_source");
                  std::lock_guard<std::mutex> lock(workspace->mutex);
-                 const auto path   = workspace->directory / fs::u8path(name);
-                 const auto status = fs::symlink_status(path);
+                 const auto relative = fs::u8path(name);
+                 const auto path     = workspace->directory / relative;
+                 const auto status   = workspace_script_status(workspace->directory, relative);
+                 if (!fs::status_known(status)) {
+                     send_error(res, 409, "A parent path is not a script directory");
+                     return;
+                 }
                  if (updating) {
                      if (!fs::is_regular_file(status) || read_script(path) != body.at("previous_source").get<std::string>()) {
                          send_error(res, 409, "The script changed on disk. Reopen it or save with a new name.");
@@ -187,7 +268,7 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
                      send_error(res, 409, "A file with that name already exists");
                      return;
                  }
-                 fs::create_directories(workspace->directory);
+                 fs::create_directories(path.parent_path());
                  save_script(path, source);
                  send_json(res, updating ? 200 : 201, {{"name", name}});
              }));

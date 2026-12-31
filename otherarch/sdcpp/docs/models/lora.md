@@ -19,29 +19,39 @@ See [Web UI guide](../../examples/server/README.md#web-ui) for the shared workfl
 
 ### DGL
 
-| Example | Description |
-| --- | --- |
-| [SD 1.5 with LoRA](../dgl/lora/sd1-5-lora.dgl) | Apply the same LoRA to the UNet and text encoder. |
+Generation scripts in [`dgl-templates`](../dgl/README.md) have empty
+`lora_paths` and `lora_strengths` lists. Add a path and a strength to each
+list to apply a LoRA. SD 1.x, SD 2.x and SDXL scripts apply the LoRAs to the
+UNet and text encoder, skipping a LoRA that has no text encoder weights;
+other scripts apply them to the diffusion model. Wan 2.2
+A14B scripts have separate `high_lora_paths` and `high_lora_strengths` lists
+for the high-noise expert.
 
 #### Run a script
 
-Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+Edit the lists in the script's `var` block:
+
+```text
+lora_paths = ["models/loras/marblesh.safetensors"]
+lora_strengths = [1.0]
+```
+
+Then run from the repository root. Paths inside the script resolve from the
+working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\lora\sd1-5-lora.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd\sd1-5-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/lora/sd1-5-lora.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl
 ```
 
-Choose another script from the table to run a different task. Add `--check`
-to validate syntax and types without loading weights. See the
+Add `--check` to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
 
@@ -74,24 +84,31 @@ The example loads `../models/loras/marblesh.safetensors` or
 
 ### LoRA apply mode
 
-There are two ways to apply LoRA: **immediately** and **at_runtime**. You can specify it using the `--lora-apply-mode` parameter.
+Set `--lora-apply-mode` to `auto` (default), `merge`, or `forward`.
+`merge` combines LoRA with the affected model weights on first use and caches
+the merged weights. `forward` keeps the adapter separate and applies it in the
+forward graph. For scripts, see [DGL LoRA combinations](../dgl.md#lora-combinations).
 
-The default **auto** mode chooses **immediately** for unquantized and INT8
-tensorwise weights on the compute backend without row splitting. It chooses
-**at_runtime** for other quantized formats, offloaded weights, or row-split
-weights. For scripts, see
-[DGL LoRA combinations](../dgl.md#lora-combinations).
+The deprecated names `immediately` (use `merge`) and `at_runtime` (use
+`forward`) are still accepted and will be removed in a future release.
 
-The **immediately** mode may have precision and compatibility issues with quantized parameters, but it usually offers faster inference speed and, in some cases, lower memory usage.
-For INT8 tensorwise and convrot weights, **immediately** merges and requantizes
-the affected weights. Requantizing can round away updates smaller than half an INT8
-step, so adapters with small updates can lose most or all of their effect; use
-**at_runtime** for them. See the [INT8 convrot guide](../guides/int8_convrot.md).
-When the weights fill the `--max-vram` budget, **immediately** can merge a few
+`auto` chooses `merge` for unquantized and INT8 tensorwise weights on the
+compute backend or in CPU RAM (including `--offload-to-cpu`). It chooses
+`forward` for row splitting, disk offload, weights stored on a different GPU,
+or other quantized formats.
+
+`merge` usually speeds up inference and can reduce memory usage. Its precision
+and compatibility depend on the weight format and backend.
+For INT8 tensorwise and convrot weights, `merge` requantizes the affected
+weights with seeded stochastic rounding. This preserves the effect
+of updates smaller than one INT8 step on average. See the
+[INT8 convrot guide](../guides/int8_convrot.md).
+When the weights fill the `--max-vram` budget, `merge` can process a few
 weights at a time. Merged weights that have to leave VRAM use temporary RAM,
 including with `--params-backend disk`. If the merge cannot fit, increasing the
-memory budget or choosing **at_runtime** can help.
-In contrast, the **at_runtime** mode provides better compatibility and higher precision, but inference may be slower and memory usage may be higher in some cases.
+memory budget or choosing `forward` can help.
+`forward` supports more weight formats and can preserve more precision.
+It can also increase inference time and memory usage.
 
 ## Notes and limitations
 

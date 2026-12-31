@@ -109,6 +109,14 @@ ModelRoot make_model_root(const fs::path& path, bool primary) {
     id << '@' << std::hex << std::setfill('0') << std::setw(16) << hash;
     root.id    = id.str();
     root.label = root.path.filename().u8string() + " [" + root.id.substr(1, 8) + "]";
+    // Keep ".." components: collapsing them lexically changes the target when
+    // an earlier component is a symlink.
+    fs::path script_path;
+    for (const auto& part : path) {
+        if (!part.empty() && part != ".")
+            script_path /= part;
+    }
+    root.script_path = script_path.empty() ? "." : script_path.generic_u8string();
     return root;
 }
 
@@ -182,7 +190,7 @@ std::vector<fs::path> model_category_directories(const ModelRoot& root, const st
         auto name = entry.path().filename().u8string();
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
         if (name == category || (category == "checkpoints" && name == "stable-diffusion") ||
-            (category == "loras" && name == "lora")) {
+            (category == "loras" && name == "lora") || (category == "text_encoders" && name == "clip")) {
             directories.push_back(entry.path());
         }
     }
@@ -580,6 +588,28 @@ void refresh_model_catalog(ServerRuntime& runtime) {
     }
 
     std::set<std::string> seen_files;
+    auto scan_category = [&](const ModelRoot& source, const fs::path& directory, const std::string& category) {
+        const auto& root = source.path;
+        for (fs::recursive_directory_iterator it(directory), end; it != end; ++it) {
+            std::error_code path_error;
+            const fs::path canonical = fs::canonical(it->path(), path_error);
+            if (path_error || !model_path_inside(root, canonical)) {
+                it.disable_recursion_pending();
+                report(source.id + "/" + it->path().lexically_relative(root).generic_u8string(),
+                       path_error ? path_error.message() : "path escapes model directory");
+                continue;
+            }
+            if (!it->is_regular_file() || !supported_model_file(it->path(), category) ||
+                !seen_files.insert(category + '\n' + model_path_key(canonical)).second)
+                continue;
+            const auto relative = it->path().lexically_relative(root).generic_u8string();
+            auto id             = source.primary ? relative : source.id + "/" + relative;
+            // A LoRA directory can overlap a model root; keep the existing entry and its ID.
+            if (files.count(id))
+                id = category + ":" + id;
+            files[id] = {category, it->path().lexically_relative(directory).generic_u8string(), relative, source};
+        }
+    };
     for (const auto& source : get_model_roots(*runtime.svr_params)) {
         const auto& root  = source.path;
         auto display_path = [&](const fs::path& path) {
@@ -634,7 +664,8 @@ void refresh_model_catalog(ServerRuntime& runtime) {
             recipes[item.first] = std::move(item.second.front());
         }
 
-        std::set<std::string> categories;
+        // LoRAs are not recipe slots, but DGL forms list them as model inputs.
+        std::set<std::string> categories{"loras"};
         for (const auto& slot : k_model_slots)
             categories.insert(slot.categories.begin(), slot.categories.end());
         for (const auto& category : categories) {
@@ -644,25 +675,23 @@ void refresh_model_catalog(ServerRuntime& runtime) {
                         report(display_path(directory), "category directory escapes model directory");
                         continue;
                     }
-                    for (fs::recursive_directory_iterator it(directory), end; it != end; ++it) {
-                        std::error_code path_error;
-                        const fs::path canonical = fs::canonical(it->path(), path_error);
-                        if (path_error || !model_path_inside(root, canonical)) {
-                            it.disable_recursion_pending();
-                            report(display_path(it->path()), path_error ? path_error.message() : "path escapes model directory");
-                            continue;
-                        }
-                        if (!it->is_regular_file() || !supported_model_file(it->path(), category) ||
-                            !seen_files.insert(model_path_key(canonical)).second)
-                            continue;
-                        const auto relative = it->path().lexically_relative(root).generic_u8string();
-                        const auto id       = source.primary ? relative : source.id + "/" + relative;
-                        files[id]           = {category, it->path().lexically_relative(directory).generic_u8string(), relative, source};
-                    }
+                    scan_category(source, directory, category);
                 }
             } catch (const std::exception& e) {
                 report(source.id + "/" + category, e.what());
             }
+        }
+    }
+    // The LoRA picker reads --lora-model-dir; list the same files for DGL forms.
+    // Read the startup snapshot: model switches replace ctx_params under another lock.
+    const auto& lora_model_dir = models.base_context.lora_model_dir;
+    if (!lora_model_dir.empty()) {
+        const auto source = make_model_root(fs::u8path(lora_model_dir), false);
+        try {
+            if (fs::exists(source.path))
+                scan_category(source, source.path, "loras");
+        } catch (const std::exception& e) {
+            report(source.id + "/loras", e.what());
         }
     }
     std::map<std::pair<std::string, std::string>, size_t> names;

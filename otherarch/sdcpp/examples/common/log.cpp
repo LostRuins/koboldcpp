@@ -116,13 +116,14 @@ void log_print(enum sd_log_level_t level, const char* log, sd_log_level_t min_le
             break;
     }
 
+    char prefix[32];
     if (color) {
-        fprintf(out_stream, "\033[%d;1m[%s]\033[0m ", tag_color, level_str);
+        snprintf(prefix, sizeof(prefix), "\033[%d;1m[%s]\033[0m ", tag_color, level_str);
     } else {
-        fprintf(out_stream, "[%s] ", level_str);
+        snprintf(prefix, sizeof(prefix), "[%s] ", level_str);
     }
-    fflush(out_stream);
-    print_utf8(out_stream, log);
+    const std::string message = std::string(prefix) + log;
+    print_utf8(out_stream, message.c_str());
     fflush(out_stream);
 }
 

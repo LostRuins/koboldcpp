@@ -89,6 +89,8 @@ namespace sd::dgl {
         std::optional<size_t> length;
         std::vector<Checked> items;
         bool complete_fields = false;
+        // A list whose items are all literals, so a binding can feed resource arguments.
+        bool constant_list = false;
     };
 
     using Types = std::map<std::string, Checked>;
@@ -435,8 +437,9 @@ namespace sd::dgl {
                 }
                 if (expr->form == Expr::Form::List) {
                     Checked result{{Kind::List}};
-                    result.length = expr->arguments.size();
-                    auto& element = result.type.element;
+                    result.length        = expr->arguments.size();
+                    result.constant_list = true;
+                    auto& element        = result.type.element;
                     for (const auto& item : expr->arguments) {
                         auto checked = expression(item.second, scope);
                         if (list_element != Kind::Any) {
@@ -457,6 +460,7 @@ namespace sd::dgl {
                         else if (!accepts_list_element(element, checked.type.kind))
                             throw std::runtime_error("list items have different types");
                         keep_common_fields(result, checked);
+                        result.constant_list = result.constant_list && checked.literal;
                         result.items.push_back(std::move(checked));
                     }
                     return result;
@@ -485,7 +489,9 @@ namespace sd::dgl {
                 if (bound.iteration) {
                     const auto& call = *bound.iteration;
                     auto list        = expression(call.items, scope);
-                    if (list.type.kind != Kind::List || list.type.element == Kind::Any)
+                    // An empty literal has no element type; its callback is still checked for the result type.
+                    const bool empty_literal = list.length && *list.length == 0;
+                    if (list.type.kind != Kind::List || (list.type.element == Kind::Any && !empty_literal))
                         throw std::runtime_error(expr->name + " requires a typed list");
                     const auto& parameters = call.function->parameters;
                     size_t item_index      = call.initial ? 1 : 0;
@@ -542,7 +548,7 @@ namespace sd::dgl {
                                                                                : Kind::Any;
                     auto checked       = expression(arg.expression, scope, element);
                     if (operation.resource() && !is_literal_argument(*arg.expression) &&
-                        !(active_.empty() && checked.literal))
+                        !(active_.empty() && (checked.literal || checked.constant_list)))
                         throw std::runtime_error("resource arguments must be literals or literal bindings in main");
                     constrain(checked, argument);
                     checked_args.emplace(argument.name, std::move(checked));
@@ -631,6 +637,33 @@ namespace sd::dgl {
                     } else {
                         result.items.clear();
                         keep_common_fields(result, value);
+                    }
+                }
+                if (operation_name == "list::concat") {
+                    const auto& first  = checked_args.at("first");
+                    const auto& second = checked_args.at("second");
+                    const auto a       = first.type.element;
+                    const auto b       = second.type.element;
+                    const bool numeric = (a == Kind::Integer && b == Kind::Number) || (a == Kind::Number && b == Kind::Integer);
+                    if (a != Kind::Any && b != Kind::Any && !numeric && !accepts_list_element(a, b))
+                        throw Error(SD_STATUS_TYPE_MISMATCH, "list::concat requires lists of one element type, got " +
+                                                                 type_name(first.type) + " and " + type_name(second.type));
+                    result               = {{Kind::List, numeric ? Kind::Number : (a == Kind::Any ? b : a)}};
+                    const auto& summary  = a == Kind::Any ? second : first;
+                    result.fields        = shape_only(summary).fields;
+                    result.tensor_rank   = summary.tensor_rank;
+                    result.tensor_scalar = summary.tensor_scalar;
+                    if (a != Kind::Any && b != Kind::Any)
+                        keep_common_fields(result, second);
+                    const bool known = first.length && first.items.size() == *first.length &&
+                                       second.length && second.items.size() == *second.length;
+                    if (known) {
+                        visits_ += first.items.size() + second.items.size();
+                        if (visits_ > 100000)
+                            throw std::runtime_error("expanded graph limit exceeded");
+                        result.length = *first.length + *second.length;
+                        result.items  = first.items;
+                        result.items.insert(result.items.end(), second.items.begin(), second.items.end());
                     }
                 }
                 for (const auto& field : operation.output.fields)

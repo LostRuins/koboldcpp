@@ -27,24 +27,24 @@ Use the matching SeedVR2 VAE for either model. The 7B model requires more memory
 
 | Example | Description |
 | --- | --- |
-| [Upscale an image](../dgl/seedvr2/seedvr2-3b-image-upscale.dgl) | Use the 3B diffusion model and matching SeedVR2 VAE. |
-| [Upscale a video](../dgl/seedvr2/seedvr2-3b-video-upscale.dgl) | Process frame windows and retain the source audio. |
+| [Upscale an image](../../dgl-templates/seedvr2/seedvr2-3b-image-upscale.dgl) | Use the 3B diffusion model and matching SeedVR2 VAE. |
+| [Upscale a video](../../dgl-templates/seedvr2/seedvr2-3b-video-upscale.dgl) | Process frame windows and retain the source audio. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\seedvr2\seedvr2-3b-image-upscale.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\seedvr2\seedvr2-3b-image-upscale.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/seedvr2/seedvr2-3b-image-upscale.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/seedvr2/seedvr2-3b-image-upscale.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
@@ -52,7 +52,7 @@ to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
 
-The [SeedVR2 script](../dgl/seedvr2/seedvr2-3b-video-upscale.dgl) loads the DiT and
+The [SeedVR2 script](../../dgl-templates/seedvr2/seedvr2-3b-video-upscale.dgl) loads the DiT and
 causal VAE independently. The script controls output resolution with
 bicubic resizing and pads each window to dimensions divisible by 16 and
 a frame count of `4n+1`. It uses the VAE posterior mode, the checkpoint's

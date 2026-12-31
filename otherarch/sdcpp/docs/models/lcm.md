@@ -35,23 +35,23 @@ sampling method, CFG, and steps for that model.
 
 | Example | Description |
 | --- | --- |
-| [LCM-LoRA with SD 1.5](../dgl/lcm/lcm-lora-sd1-5.dgl) | Apply the acceleration LoRA before sampling. |
+| [LCM-LoRA with SD 1.5](../../dgl-templates/lcm/lcm-lora-sd1-5.dgl) | Apply the acceleration LoRA before sampling. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\lcm\lcm-lora-sd1-5.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\lcm\lcm-lora-sd1-5.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/lcm/lcm-lora-sd1-5.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/lcm/lcm-lora-sd1-5.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

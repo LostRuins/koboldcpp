@@ -4,6 +4,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <vector>
 
@@ -28,6 +29,7 @@ namespace sd::weights {
             // Backend that owns a device source; RAM sources are uploaded directly.
             ggml_backend_t source_backend = nullptr;
             ggml_tensor* destination      = nullptr;
+            bool registered_host          = false;
         };
 
         WeightTransfer()                                 = default;
@@ -37,16 +39,15 @@ namespace sd::weights {
 
         // The transfer queue of a compute device; null when the device has none.
         ggml_backend_t queue_for(ggml_backend_t compute_backend);
-        static bool needs_vulkan_staging(const ggml_tensor& source, ggml_backend_buffer_type_t host_type);
+        static bool needs_host_staging(const ggml_tensor& source, ggml_backend_buffer_type_t host_type, bool registered_host);
         // Queues the copies on pending.queue and records their completion.
         void submit(PendingTransfer& pending, const std::vector<Copy>& copies);
-        static void submit_direct(PendingTransfer& pending, const std::vector<Copy>& copies);
         // Waits for submitted copies; pending can be reused afterwards.
         static void wait(PendingTransfer& pending);
         void release();
 
     private:
-        struct VulkanStaging {
+        struct HostStaging {
             ggml_backend_buffer_t buffer = nullptr;
             std::array<TransferEvent, 2> events;
             size_t slot_size = 0;
@@ -55,9 +56,10 @@ namespace sd::weights {
 
         std::map<ggml_backend_t, ggml_backend_t> queues_;
         std::set<ggml_backend_t> failed_;
-        std::map<ggml_backend_dev_t, VulkanStaging> vulkan_staging_;
+        std::mutex staging_mutex_;
+        std::map<ggml_backend_dev_t, HostStaging> host_staging_;
 
-        bool submit_vulkan_staged(PendingTransfer& pending, const std::vector<Copy>& copies);
+        bool submit_host_staged(PendingTransfer& pending, const std::vector<Copy>& copies);
     };
 }
 

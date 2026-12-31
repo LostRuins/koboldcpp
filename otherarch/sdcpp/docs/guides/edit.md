@@ -22,7 +22,7 @@ that do not support image guidance report an error.
 | Qwen Image Layered | References use decreasing position indexing |
 | Fibo 2.0 | Shared center crops for VAE and vision encoding; multiple references use aspect-ratio buckets |
 | [Anima Edit](../models/anima.md) | Matching community editing LoRA; VAE reference latents |
-| [Krea2 Edit](../models/krea2.md) | Matching community editing LoRA; vision inputs and VAE reference latents |
+| [Krea2 Edit](../models/krea2.md#dgl) | Ostris-style numbered Qwen3-VL images and zero-timestep VAE references. Use the Identity Edit DGL template for identity conditioning. |
 | [MOSS-Image Edit](../models/moss_image.md#moss-image-edit) | HQ LoRA with VAE reference latents and optional vision conditioning |
 | LLaDA-Image | Reference pixels go to the text encoder's native image components and reference latents to the diffusion model |
 | MiniMax-H3 | Aspect-preserving references aligned to the model grid |
@@ -51,7 +51,7 @@ pos = predictor(dit, condition, ref_latents = [reference], ref_index_mode = "inc
 ```
 
 These lines belong inside a complete DGL program with explicit model and RNG
-loading. Start from the [Qwen Image 2.1 edit example](../dgl/qwen_image_2.1/qwen-image-2-1-edit.dgl).
+loading. Start from the [Qwen Image 2.1 edit example](../../dgl-templates/qwen_image_2.1/qwen-image-2-1-edit.dgl).
 Vision and VAE inputs can be prepared separately when a workflow needs different
 reference images on those paths. Required model alignment and encoder-native
 preprocessing still apply.

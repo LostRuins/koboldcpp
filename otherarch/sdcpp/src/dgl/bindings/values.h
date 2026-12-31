@@ -11,6 +11,7 @@ namespace sd::dgl {
     sd::TilingConfig tiling_options(const Values& settings);
 
     Value execute_list_replace(Values& args, RunState&);
+    Value execute_list_concat(Values& args, RunState&);
     Value execute_math_product(Values& args, RunState&);
     Value execute_math_ceil_div(Values& args, RunState&);
     Value execute_math_min(Values& args, RunState&);

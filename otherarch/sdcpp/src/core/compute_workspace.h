@@ -15,6 +15,7 @@ namespace sd {
     struct BackendBufferSize {
         ggml_backend_t backend = nullptr;
         size_t bytes           = 0;
+        size_t scratch_bytes   = 0;
     };
 
     class ComputeWorkspace {

@@ -71,6 +71,13 @@ The duration covers the operation after argument evaluation, including any
 on-demand weight preparation, preprocessing and postprocessing within the
 call. A cache hit reports the time spent serving that invocation.
 
+By default, the executor logs the total elapsed time at INFO level after each
+successful graph execution, for example `DGL execution completed in 9.58 s`. This
+includes pruning expired resources, creating and releasing the run plan, and
+all work performed by the script. Compilation, host input binding and C API
+result conversion fall outside the timed interval. The `log_execution_time`
+context option controls this message independently of built-in timings.
+
 ## What the context retains
 
 A context owns backend settings, memory budgets and the model cache. A
