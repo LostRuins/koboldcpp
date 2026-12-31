@@ -5123,6 +5123,10 @@ Current version indicated by LITEVER below.
 
 	</script>
 
+	<!-- Keep async syntax out of classic scripts so Firefox 50 can parse them. -->
+	<script type="module">
+		window.CustomToolAsyncFunction = (async function() {}).constructor;
+	</script>
 	<script id="main">
 	/* split: src/utils/encoding.js */
 	// Utility helper functions for data processing
@@ -9081,10 +9085,6 @@ Current version indicated by LITEVER below.
 	{
 		return (typeof name==="string" && /^[$A-Z_a-z][$0-9A-Z_a-z]*$/.test(name));
 	}
-	function customtool_is_async(tool)
-	{
-		return (tool && tool.parameters && tool.parameters.additionalProperties && tool.parameters.additionalProperties.asynchronous);
-	}
 	function customtool_get_parameters(tool)
 	{
 		if(!tool || !tool.parameters || typeof tool.parameters!=="object" || Array.isArray(tool.parameters) || tool.parameters.type!=="object" || !tool.parameters.properties || typeof tool.parameters.properties!=="object" || Array.isArray(tool.parameters.properties))
@@ -9140,6 +9140,16 @@ Current version indicated by LITEVER below.
 		if(schemaerr)
 		{
 			throw new Error(schemaerr);
+		}
+		clean.asynchronous = tool.asynchronous === true;
+		// Older tools stored the checkbox inside the parameter schema.
+		let extra = clean.parameters.additionalProperties;
+		if(extra && typeof extra.asynchronous === "boolean")
+		{
+			if(typeof tool.asynchronous !== "boolean") clean.asynchronous = extra.asynchronous;
+			let schema = Object.assign({}, extra);
+			delete schema.asynchronous;
+			clean.parameters = Object.assign({}, clean.parameters, {additionalProperties:Object.keys(schema).length ? schema : false});
 		}
 		return clean;
 	}
@@ -9261,7 +9271,7 @@ Current version indicated by LITEVER below.
 	function export_customtools_to_file()
 	{
 		customtools_capture_user_callable();
-		let exported = customtools_snapshot.map(tool => filter_obj_by_keys(tool,["name","description","parameters","functionBody","userCallable"]));
+		let exported = customtools_snapshot.map(tool => filter_obj_by_keys(tool,["name","description","parameters","functionBody","userCallable","asynchronous"]));
 		saveFileGeneric("custom_tools",JSON.stringify(exported),"application/json");
 	}
 	function load_customtools_from_file()
@@ -9286,7 +9296,7 @@ Current version indicated by LITEVER below.
 					let clean = customtool_normalize(filecontent[i]);
 
 					has_unknown_attributes =
-						has_unknown_attributes || (Object.keys(filecontent[i]).length > 5);
+						has_unknown_attributes || Object.keys(filecontent[i]).some(key => !Object.prototype.hasOwnProperty.call(clean, key));
 
 					let lowername = clean.name.toLowerCase();
 
@@ -9331,7 +9341,7 @@ Current version indicated by LITEVER below.
 			customtools_capture_user_callable();
 			let tool = (customtools_snapshot.length===idx) ?
 				{name:"", description:"", parameters:customtools_empty_parameters(), functionBody:"",userCallable:false} :
-				customtools_clone(filter_obj_by_keys(customtools_snapshot[idx],["name","description","parameters","functionBody","userCallable"]));
+				customtools_clone(customtool_normalize(customtools_snapshot[idx]));
 			tool.tmp_origidx = idx;
 			customtools_snapshot.push(tool);
 
@@ -9341,7 +9351,7 @@ Current version indicated by LITEVER below.
 			let paramsjsonstr = JSON.stringify(tool.parameters);
 			document.getElementById("customtooleditor_parametersjson").value = paramsjsonstr;
 			document.getElementById("customtooleditor_functionbody").value = tool.functionBody;
-			document.getElementById("customtooleditor_asynchronous").checked = customtool_is_async(tool);
+			document.getElementById("customtooleditor_asynchronous").checked = tool.asynchronous;
 			try { //check if parameters JSON can be completely reconstructed from the template
 			document.getElementById("customtooleditor_editparametersjsondirectly").checked = (JSON.stringify(customtooleditor_templated_json(false))!==paramsjsonstr);
 			} catch (e) {
@@ -9406,7 +9416,7 @@ Current version indicated by LITEVER below.
 		if(newrequired.length){
 			newparams.required = newrequired;
 		}
-		newparams.additionalProperties = (usetemplate?(document.getElementById("customtooleditor_asynchronous").checked ?{asynchronous:true}:false):customtools_snapshot[customtools_snapshot.length-1].parameters.additionalProperties);
+		newparams.additionalProperties = customtools_snapshot[customtools_snapshot.length-1].parameters.additionalProperties;
 		return newparams;
 	}
 	function customtooleditor_modifyparams(argidx) //adding or deleting a parameter triggers a form redraw
@@ -9505,6 +9515,12 @@ Current version indicated by LITEVER below.
 			}
 
 			let tool = customtools_snapshot[idx];
+			let asynchronous = document.getElementById("customtooleditor_asynchronous").checked;
+			if(tool.asynchronous !== asynchronous)
+			{
+				tool.asynchronous = asynchronous;
+				tool.tmp_edited = true;
+			}
 			if(tool.name!==newname)
 			{
 				tool.name = newname;
@@ -9719,7 +9735,8 @@ Current version indicated by LITEVER below.
 			let name = tool.name;
 			if(!trusted_custom_tools.hasOwnProperty(name)) //evaluates the tool's functionBody
 			{
-				trusted_custom_tools[name] = new Function(...toolparams, tool.functionBody);
+				let Constructor = (tool.asynchronous && window.CustomToolAsyncFunction) || Function;
+				trusted_custom_tools[name] = new Constructor(...toolparams, tool.functionBody);
 			}
 			let result = trusted_custom_tools[name](...callargs);
 			if(result)
@@ -9727,8 +9744,7 @@ Current version indicated by LITEVER below.
 				console.log("Custom Tool Call OK");
 				console.log(result);
 			}
-			return (tool.parameters.additionalProperties && tool.parameters.additionalProperties.asynchronous) ?
-			result : Promise.resolve(result);
+			return result;
 		})
 		.catch(err => {
 			console.log("Custom Tool Call Error");
@@ -36584,7 +36600,7 @@ Current version indicated by LITEVER below.
 				<div class="settinglabel" id="customtooleditor_parameterstemplatecontainer">
 				</div>
 				<div class="settinglabel"><div class="justifyleft">&nbsp;&nbsp;Function Body: </div><textarea class="form-control menuinput_multiline" title="Function Body" placeholder="Javascript source code for the function (e.g. return String( localsettings.diary || 'The diary is empty' ); )" rows="5" id="customtooleditor_functionbody"></textarea></div>
-				<div class="settinglabel"><div class="justifyleft">&nbsp;&nbsp;Is Asynchronous (returns a Promise)?:  <input type="checkbox" title="Is Asynchronous?" id="customtooleditor_asynchronous"></div></div>
+				<div class="settinglabel"><div class="justifyleft">&nbsp;&nbsp;Enable async/await (modern browsers only) <input type="checkbox" title="For older browsers, return a Promise without using await." id="customtooleditor_asynchronous"></div></div>
 			</div>
 			<div class="popupfooter">
 				<button type="button" class="btn btn-primary" onclick="customtooleditor_done(true)">OK</button>
