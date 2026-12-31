@@ -1002,13 +1002,22 @@ def init_library():
     if not args: # debug helper: koboldcpp.py loaded by external script
         pass
     elif args.noavx2: #failsafe implies noavx2 always
-        if args.failsafe and (args.usevulkan is not None) and file_exists(lib_vulkan_failsafe):
-            libname = lib_vulkan_failsafe
+        if args.failsafe:
+            if (args.usevulkan is not None) and file_exists(lib_vulkan_failsafe):
+                libname = lib_vulkan_failsafe
+            elif file_exists(lib_failsafe):
+                if args.usevulkan is not None:
+                    print("!!! Vulkan failsafe backend not found, falling back to CPU FAILSAFE MODE !!!")
+                    args.usevulkan = None
+                else:
+                    print("!!! Attempting to use FAILSAFE MODE !!!")
+                libname = lib_failsafe
+            elif (args.usevulkan is not None) and file_exists(lib_vulkan_noavx2):
+                libname = lib_vulkan_noavx2
+            elif file_exists(lib_noavx2):
+                libname = lib_noavx2
         elif (args.usevulkan is not None) and file_exists(lib_vulkan_noavx2):
             libname = lib_vulkan_noavx2
-        elif (args.failsafe) and file_exists(lib_failsafe):
-            print("!!! Attempting to use FAILSAFE MODE !!!")
-            libname = lib_failsafe
         elif file_exists(lib_noavx2):
             libname = lib_noavx2
     elif (args.usecuda is not None):
@@ -2256,7 +2265,11 @@ def auto_set_backend_cli():
             args.usecuda = ["normal","mmq"]
             print(f"Auto Selected CUDA Backend (flag={cpusupport})\n")
             found_new_backend = True
-    elif exitcounter < 100 and (1 in VKIsDGPU) and ("Use Vulkan" in runopts or "Use Vulkan (Old CPU)" in runopts):
+    elif exitcounter < 100 and (1 in VKIsDGPU) and (
+        (cpusupport<1 and "Use Vulkan" in runopts)
+        or (cpusupport<2 and "Use Vulkan (Old CPU)" in runopts)
+        or "Use Vulkan (Older CPU)" in runopts
+    ):
         for i in range(0,len(VKIsDGPU)):
             if VKIsDGPU[i]==1:
                 args.usevulkan = []
@@ -12235,13 +12248,16 @@ def show_gui():
                         gpu_choice_var.set(str(g))
                         break
         elif "usevulkan" in mydict and mydict['usevulkan'] is not None:
-            if "failsafe" in mydict and mydict["failsafe"] and vulkan_failsafe_option is not None:
-                runopts_var.set(vulkan_failsafe_option)
-                gpu_choice_var.set("All")
-                for opt in range(0,4):
-                    if opt in mydict["usevulkan"]:
-                        gpu_choice_var.set(str(opt))
-                        break
+            if "failsafe" in mydict and mydict["failsafe"]:
+                if vulkan_failsafe_option is not None:
+                    runopts_var.set(vulkan_failsafe_option)
+                    gpu_choice_var.set("All")
+                    for opt in range(0,4):
+                        if opt in mydict["usevulkan"]:
+                            gpu_choice_var.set(str(opt))
+                            break
+                elif failsafe_option is not None:
+                    runopts_var.set(failsafe_option)
             elif "noavx2" in mydict and mydict["noavx2"]:
                 if vulkan_noavx2_option is not None:
                     runopts_var.set(vulkan_noavx2_option)
