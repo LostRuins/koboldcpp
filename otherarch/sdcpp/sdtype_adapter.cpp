@@ -2454,7 +2454,7 @@ static std::string dgl_preload_loras(const SDLoadParams& lp, SDVersion version, 
     if (lora_map.items.empty()) return {};
     const std::string mode = sd_lora_apply_mode_name(lp.lora_apply_mode);
     std::string s;
-    std::string model_source = "unet", text_source = "text";
+    std::string model_source = "base_model", text_source = "text";
     for (size_t i = 0; i < lora_map.items.size(); ++i) {
         const auto& path = lora_map.items[i].first;
         const float mult = check_small_mult(lora_map.items[i].second);
@@ -2477,7 +2477,7 @@ static std::string dgl_preload_loras(const SDLoadParams& lp, SDVersion version, 
         s += dgl_named(name.c_str(), "load_lora(" + dgl_quote(path) + ")");
         const std::string args = "weight = " + sd::api::literal(mult) + ", mode = " + dgl_quote(mode);
         // DGL does not permit rebinding a variable, so the patched models take
-        // new names (the loader block's unet/text stay the base models)
+        // new names (the loader block's base_model/text stay the base models)
         if (diffusion) {
             s += std::string("    ") + "unet_" + std::to_string(i) + " = apply_lora(" + model_source + ", " + name + ", " + args + ")\n";
             model_source = "unet_" + std::to_string(i);
@@ -2656,6 +2656,24 @@ static std::string add_line_numbers(const std::string& script) {
     return output.str();
 }
 
+// Bind all four main parameters, padding unused slots with empty tensors.
+static void bind_photomaker_inputs(const KcppImages& images, std::vector<std::shared_ptr<sd_tensor_t>>& tensors,
+                                   sd_dgl_input_t (&inputs)[4]) {
+    static constexpr const char* names[] = {"image0", "image1", "image2", "image3"};
+    constexpr int64_t empty_shape[] = {0};
+    tensors.resize(4);
+    for (size_t i = 0; i < 4; ++i) {
+        if (i < images.size()) {
+            tensors[i] = image_to_tensor(images[i]);
+        } else {
+            tensors[i].reset(sd_tensor_create(SD_TENSOR_U8, 1, empty_shape, nullptr, 0), sd_tensor_free);
+        }
+        inputs[i].name = names[i];
+        inputs[i].kind = SD_DGL_INPUT_TENSOR;
+        inputs[i].value.tensor = tensors[i].get();
+    }
+}
+
 // validate the DGL scripts with dummy parameters
 static bool check_dgl_scripts() {
     SDLoadParams lp;
@@ -2687,14 +2705,8 @@ static bool check_dgl_scripts() {
     }
     const std::string script_pm = dgl_generation_script(lp_pm, klp_pm, gp_pm, VERSION_SDXL);
     std::vector<std::shared_ptr<sd_tensor_t>> tensors;
-    const char* names[4] = {"image0", "image1", "image2", "image3"};
     sd_dgl_input_t inputs[4] = {};
-    for (int i = 0; i < 4; ++i) {
-        tensors.emplace_back(sd_tensor_create(SD_TENSOR_U8, 1, (const int64_t[]){0}, nullptr, 0), sd_tensor_free);
-        inputs[i].name = names[i];
-        inputs[i].kind = SD_DGL_INPUT_TENSOR;
-        inputs[i].value.tensor = tensors.back().get();
-    }
+    bind_photomaker_inputs({}, tensors, inputs);
     if (sd_dgl_check_inputs(script_pm.c_str(), inputs, 4) != SD_STATUS_OK) {
         printf("KCPP SD: DGL script check failed:\n%s", add_line_numbers(script_pm).c_str());
         printf("KCPP SD: %s\n", sd_dgl_error());
@@ -4331,21 +4343,11 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
         // the identity images are bound as host tensors; the unused slots are
         // empty U8 tensors (all four are always bound); the shared_ptrs keep
         // the tensors alive for the run
-        std::vector<std::shared_ptr<sd_tensor_t>> pm_tensors(4);
+        std::vector<std::shared_ptr<sd_tensor_t>> pm_tensors;
+        sd_dgl_input_t pm_inputs[4] = {};
         if (klp.photomaker_enabled) {
-            for (int i = 0; i < 4; ++i) {
-                if (i < (int)gp.photomaker_imgs.size()) {
-                    pm_tensors[i] = image_to_tensor(gp.photomaker_imgs[i]);
-                } else {
-                    pm_tensors[i] = std::shared_ptr<sd_tensor_t>(sd_tensor_create(SD_TENSOR_U8, 1, (const int64_t[]){0}, nullptr, 0), sd_tensor_free);
-                }
-            }
+            bind_photomaker_inputs(gp.photomaker_imgs, pm_tensors, pm_inputs);
         }
-        sd_dgl_input_t pm_inputs[4] = {
-            {"image0", SD_DGL_INPUT_TENSOR, {.tensor = pm_tensors[0].get()}},
-            {"image1", SD_DGL_INPUT_TENSOR, {.tensor = pm_tensors[1].get()}},
-            {"image2", SD_DGL_INPUT_TENSOR, {.tensor = pm_tensors[2].get()}},
-            {"image3", SD_DGL_INPUT_TENSOR, {.tensor = pm_tensors[3].get()}}};
 
         sd_dgl_result_t* dgl_result = nullptr;
         const sd_status_t status = sd_dgl_run(sd_ctx_get_dgl_ctx(sd_params->sd_ctx), script.c_str(),
@@ -4384,6 +4386,7 @@ sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs)
                     const bool is_cfg_pp = (gp.sample_method == "euler_cfg_pp" || gp.sample_method == "euler_a_cfg_pp");
                     if (!((cfg != 1.0f) || is_cfg_pp)) {
                         jsonresult.erase("cfg_scale");
+                        jsonresult.erase("negative_prompt");
                     }
                     if (klp.photomaker_enabled) {
                         // the extractor cannot see the in-branch PM load, and
