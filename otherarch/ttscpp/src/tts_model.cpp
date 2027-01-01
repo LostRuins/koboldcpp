@@ -108,24 +108,29 @@ void tts_model::prep_buffers_and_context(bool cpu_only, float size_offset, uint3
         /*.mem_buffer =*/ NULL,
         /*.no_alloc   =*/ true,
     };
-    if(dedicated_add_on_size>13000)
-    {
-        printf("Clamp TTS addon memory %zu to 13000\n",(size_t)dedicated_add_on_size);
-        dedicated_add_on_size = 13000;
-    }
+    TTS_ASSERT(tensor_meta.n_bytes <= SIZE_MAX - dedicated_add_on_size);
     printf("TTS Memory Requested: %zu, with buffer %zu + %zu\n",ctx_size,tensor_meta.n_bytes,(size_t)dedicated_add_on_size);
     ctx = ggml_init(params);
     buf = ggml_backend_buft_alloc_buffer(buffer, tensor_meta.n_bytes + dedicated_add_on_size);
+    TTS_ASSERT(buf != nullptr);
 }
 
 void tts_model::assign_weight(std::string name, ggml_tensor * tensor) {
 	TTS_ABORT("%s received name, %s, tensor without being defined. %s must be defined for all implementations of tts_model. \n", __func__, name.c_str(), __func__);
 }
 
+void tts_model::check_space(size_t size, const char * name) {
+    const size_t capacity = ggml_backend_buffer_get_size(buf);
+    if (offset > capacity || size > capacity - offset) {
+        TTS_ABORT("Tensor '%s' does not fit in the model buffer.", name);
+    }
+}
+
 void tts_model::set_tensor(struct ggml_tensor * tensor, struct ggml_tensor * target) {
     tensor->buffer = buf;
     tensor->data = (void *)((uint8_t *) ggml_backend_buffer_get_base(buf) + offset);
     size_t size = ggml_nbytes(target);
+    check_space(size, target->name);
     ggml_backend_tensor_set(tensor, target->data, 0, size);
     ggml_set_name(tensor, target->name);
     offset += size;

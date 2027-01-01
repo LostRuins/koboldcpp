@@ -899,7 +899,9 @@ void dia_runner::assign_weight(std::string name, ggml_tensor * tensor) {
 
     if (name.size() > 14 && name.substr(0, 14) == "audio_encoder.") {
         dac_runner->model->assign_weight(name.substr(14), tensor);
-    } else {
+    } else if (has_prefix(name, "dia.") || name == "GGUF tensor data binary blob") {
         model->assign_weight(name, tensor);
+    } else {
+        TTS_ABORT("Unrecognized tensor '%s' when loading Dia from GGUF file.", name.c_str());
     }
 }

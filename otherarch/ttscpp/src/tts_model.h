@@ -60,6 +60,7 @@ struct tts_model {
 
     void prep_buffers_and_context(bool cpu_only, float size_offset, uint32_t dedicated_add_on_size);
     void setup_from_file(gguf_context * meta_ctx, ggml_context * load_context, bool cpu_only, std::string model_prefix, float size_offset = 1.4, uint32_t dedicated_add_on_size = 0);
+    void check_space(size_t size, const char * name);
     void set_tensor(struct ggml_tensor * tensor, struct ggml_tensor * target);
     size_t max_nodes();
     void assign_weight(std::string name, ggml_tensor * tensor);

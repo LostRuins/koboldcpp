@@ -315,6 +315,7 @@ void kokoro_model::post_load_assign() {
 	n_kernels_tensor->data = (void *)((uint8_t *) ggml_backend_buffer_get_base(buf) + offset);
 	size_t size = ggml_nbytes(n_kernels_tensor);
 	float nker = (float) n_kernels;
+	check_space(size, "post load constant");
 	ggml_backend_tensor_set(n_kernels_tensor, &nker, 0, size);
 	offset += size;
 
@@ -323,6 +324,7 @@ void kokoro_model::post_load_assign() {
    	sqrt_tensor->data = (void *)((uint8_t *) ggml_backend_buffer_get_base(buf) + offset);
     size = ggml_nbytes(sqrt_tensor);
     float sqrt2 = sqrtf(2.0f);
+	check_space(size, "post load constant");
 	ggml_backend_tensor_set(sqrt_tensor, &sqrt2, 0, size);
 	offset += size;
 
@@ -338,11 +340,13 @@ void kokoro_model::post_load_assign() {
 			h->buffer = buf;
     		h->data = (void *)((uint8_t *) ggml_backend_buffer_get_base(buf) + offset);
     		size_t size = ggml_nbytes(h);
+			check_space(size, "post load constant");
 			ggml_backend_tensor_set(h, data.data(), 0, size);
 			ggml_format_name(h, "lstm%d_hidden", l);
     		offset += size;
 			s->buffer = buf;
     		s->data = (void *)((uint8_t *) ggml_backend_buffer_get_base(buf) + offset);
+			check_space(size, "post load constant");
 			ggml_backend_tensor_set(s, data.data(), 0, size);
 			ggml_format_name(h, "lstm%d_state", l);
     		offset += size;
@@ -360,6 +364,7 @@ void kokoro_model::post_load_assign() {
 		decoder->generator->window->buffer = buf;
 		decoder->generator->window->data = (void *)((uint8_t *) ggml_backend_buffer_get_base(buf) + offset);
 		size_t size = ggml_nbytes(decoder->generator->window);
+		check_space(size, "post load constant");
 		ggml_backend_tensor_set(decoder->generator->window, wdata.data(), 0, size);
     	ggml_set_name(decoder->generator->window, "stft_window");
     	offset += size;
@@ -377,6 +382,7 @@ void kokoro_model::post_load_assign() {
 		hdata.push_back(((float)i + 1.0f) / sample_rate);
 	}
 	size_t hsize = ggml_nbytes(harmonic_sampling_norm);
+	check_space(hsize, "post load constant");
 	ggml_backend_tensor_set(harmonic_sampling_norm, hdata.data(), 0, hsize);
 	hdata.clear();
 	offset += hsize;
@@ -387,6 +393,7 @@ void kokoro_model::post_load_assign() {
     size_t scsize = ggml_nbytes(sampling_factor_scalar);
     // while it might appear that the upsampling_rate could be used here, the interpolation rate (i.e. the upsampling scale) is actually independent in the kokoro model implementation.
     float sample_scalar = upsample_scale*2.0f*M_PI;
+	check_space(scsize, "post load constant");
 	ggml_backend_tensor_set(sampling_factor_scalar, &sample_scalar, 0, scsize);
 	offset += scsize;
 	post_load_tensor_bytes = 300 + offset - original_offset;
@@ -420,6 +427,9 @@ void kokoro_model::assign_weight(std::string name, ggml_tensor * tensor) {
 	std::vector<std::string> parts = split(name, ".");
 	if (parts.size() < 2) {
 		return; // handle the null context tensor;
+	}
+	if (parts[0] != "kokoro") {
+		TTS_ABORT("Unrecognized tensor '%s' when loading Kokoro from GGUF file.", name.c_str());
 	}
 	if (parts[1] == "albert") {
 		assign_albert_weight(name.substr(7+parts[1].size()+1), tensor);
