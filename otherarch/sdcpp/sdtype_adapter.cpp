@@ -2541,6 +2541,8 @@ static std::string dgl_preload_script(const SDLoadParams& lp, SDVersion version,
 // and yields a predictor that switches from the plain to the identity
 // condition after style_steps. PhotoMaker and shifted timestep are mutually
 // exclusive (resolve gives PhotoMaker priority and resets shifted_timestep).
+// For one PhotoMaker v1 image, restore the trailing slot dimension that
+// ggml drops from [2048, 1] before prompt encoding and fusion.
 static constexpr char dgl_generation_block[] = R"(
     shape = latent_shape(vae, width = width, height = height)
     base  = tensor::zeros(shape)
@@ -2566,7 +2568,12 @@ static constexpr char dgl_generation_block[] = R"(
             , conv_direct_mode = photomaker_options.conv_direct_mode
             , model_args = model_args
             , tensor_type_rules = tensor_type_rules)
-        tokens = photomaker::encode_images(pm, images)
+        raw_tokens = photomaker::encode_images(pm, images)
+        tokens = if use_image1 {
+            raw_tokens
+        } else {
+            tensor::reshape(raw_tokens, [2048, 1])
+        }
         conditions = photomaker::encode_prompt(text, prompt, tokens, width = width, height = height, clip_skip = clip_skip)
         fused = photomaker::apply(conditions.condition, pm, tokens, conditions.mask)
         switch_predictor(predictor(model, conditions.plain), predictor(model, fused), after_steps = style_steps)
