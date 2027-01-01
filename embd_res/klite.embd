@@ -8629,6 +8629,10 @@ Current version indicated by LITEVER below.
 			}
 			return outp + "</table>";
 		};
+		// Pair delimiters left to right. Only single characters and standalone commands
+		// allow word suffixes (e.g. $\Delta$FosB). Treat escapes like \$ as one unit.
+		const inlineMath = /(^|[^\\])\$(?:[A-Za-z0-9]\$(?!\d)|\\[A-Za-z]+\$(?!_)|(?!\s|[^\\]\$)(?:\\[^\n]|[^\\$\n])*(?:\\[^\n]|[^\s$\\])\$(?!\w))/g;
+
 		function stashLatex(text) { //this function preserves the contents of multiline latex blocks so they don't get corrupted by markdown
 			const latexBlocks = [];
 			let counter = 0;
@@ -8652,22 +8656,9 @@ Current version indicated by LITEVER below.
 			);
 
 			// 3. Inline: $word$ or $letter$ — mirrors replaceLatex patterns
-			text = text.replace(/(^|[^\\])\$(\S[^$\n]*?\S)\$(?!\w)/g, (match, prefix, inner) => {
-				if (inner.startsWith('$')) return match; // buggy match guard
-				if (inner.replace(/\s+/g, '').match(/^\$+$/)) return match; // only dollar signs
-				const key = `%%LATEXBLK${counter++}%%`;
-				latexBlocks.push({ key, value: `$${inner}$` });
-				return prefix + key;
-			});
+			text = text.replace(inlineMath, (match, prefix) => prefix + stash(match.slice(prefix.length)));
 
-			// 4. Inline: single letter/number $x$
-			text = text.replace(/(^|[^\\])\$([A-Za-z0-9])\$(?!\d)/g, (match, prefix, inner) => {
-				const key = `%%LATEXBLK${counter++}%%`;
-				latexBlocks.push({ key, value: `$${inner}$` });
-				return prefix + key;
-			});
-
-			// 5. Inline: $ content $ (space-padded variant)
+			// 4. Inline: $ content $ (space-padded variant)
 			text = text.replace(/(^|[^\\])\$ (\S[^$\n]*?) \$(?!\d)/g, (match, prefix, inner) => {
 				if (inner.replace(/\s+/g, '').match(/^\$+$/)) return match;
 				const key = `%%LATEXBLK${counter++}%%`;
@@ -8680,12 +8671,14 @@ Current version indicated by LITEVER below.
 		function unstashLatex(text, latexBlocks, render) {
 			for(let i=0;i<latexBlocks.length;++i)
 			{
-				let val = latexBlocks[i].value;
+				// Restore literal blocks outermost first, since later blocks can contain earlier keys.
+				const block = latexBlocks[render ? i : latexBlocks.length - 1 - i];
+				let val = block.value;
 				if(render)
 				{
 					val = replaceLatex(val);
 				}
-				text = literalReplace(text,latexBlocks[i].key,val);
+				text = literalReplace(text,block.key,val);
 			}
 			return text;
 		}
@@ -8695,12 +8688,12 @@ Current version indicated by LITEVER below.
 			let counter = 0;
 			text = text.replace(/``(.*?)``/gm, (match, code) => {
 				const key = `%%ILCODEXBLK${counter++}%%`;
-				codeBlocks.push({ key, value: match });
+				codeBlocks.push({ key, value: `<code>${escapeHTML(code)}</code>` });
 				return key;
 			});
 			text = text.replace(/`(.*?)`/gm, (match, code) => {
 				const key = `%%ILCODEXBLK${counter++}%%`;
-				codeBlocks.push({ key, value: match });
+				codeBlocks.push({ key, value: `<code>${code}</code>` });
 				return key;
 			});
 			return { "text":text, "blocks":codeBlocks };
@@ -8735,27 +8728,9 @@ Current version indicated by LITEVER below.
 			input = input.replace(/^<blockquote>\n([\s\S]*?)\n<\/blockquote>/gm, (match, p1) => {
 				return `<blockquote>${p1}</blockquote>`; //return blockquotes to their rightful place
 			});
-			input = input.replace(/(^|[^\\])\$(\S[^$\n]*?\S)\$(?!\w)/g, (match, prefix, p1) => {
-				let content = p1;
-				content = unescape_html(content);
-				if(content.replace(/\s+/g, '').match(/^\${1,}$/)) //only dollar signs, just return
-				{
-					return match;
-				}
-				if(p1 && p1.startsWith("$")) //buggy match, do not proceed
-				{
-					return match;
-				}
-				return prefix+temml.renderToString(content); // render LaTeX content
-			});
-			input = input.replace(/(^|[^\\])\$([A-Za-z0-9])\$(?!\d)/g, (match, prefix, p1) => { //single letter or number
-				let content = p1;
-				content = unescape_html(content);
-				if(content.replace(/\s+/g, '').match(/^\${1,}$/)) //only dollar signs, just return
-				{
-					return match;
-				}
-				return prefix+temml.renderToString(content); // render LaTeX content
+			input = input.replace(inlineMath, (match, prefix) => {
+				const content = match.slice(prefix.length + 1, -1);
+				return prefix + temml.renderToString(unescape_html(content));
 			});
 			input = input.replace(/(^|[^\\])\$ (\S[^$\n]*?) \$(?!\d)/g, (match, prefix, p1) => { //special version that handles a single space on both sides
 				let content = p1;
@@ -8818,8 +8793,15 @@ Current version indicated by LITEVER below.
 			{
 				stashLatexRes = stashLatex(md);
 				md = stashLatexRes.text;
+				// Restore literal math before splitting code spans. A math match can hide
+				// the closing and opening backticks of two adjacent spans.
+				if(stashLatexRes.blocks.length)
+				{
+					md = md.replace(/``.*?``|`.*?`/g, span =>
+						span.includes("%%LATEXBLK") ? unstashLatex(span, stashLatexRes.blocks, false) : span);
+				}
 			}
-			let stashInlineCodeRes = stashCodeblocks(md);
+			const stashInlineCodeRes = stashCodeblocks(md);
 			md = stashInlineCodeRes.text;
 
 			md = md.replace(/^###### (.*?)\s*#*$/gm, "<h6>$1</h6>")
@@ -8844,9 +8826,10 @@ Current version indicated by LITEVER below.
 			.replace(/\[(.*?)\]\((.*?)\)/gm, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
 
 			.replace(/^[\*+-][ ](.*)/gm, "<ul><li>$1</li></ul>")
-			.replace(/\%SpcEtg\%(\d\d?)[.](.*)([\n]?)/gm, "\%SpcEtg\%\n$1.$2\n")
-			.replace(/(^\d\d?[ .] .*)\%SpcStg\%/gm, "$1\n\%SpcTemp\%") //fix misalign
-			.replace(/^(\d\d?)[ .] (.*)([\n]??)/gm, function(match, p1, p2) {
+			// Require a period and space for three-digit markers.
+			.replace(/\%SpcEtg\%(\d{1,2}|\d{3}(?=\. ))[.](.*)([\n]?)/gm, "\%SpcEtg\%\n$1.$2\n")
+			.replace(/(^(\d{1,2}|\d{3}(?=\.))[ .] .*)\%SpcStg\%/gm, "$1\n\%SpcTemp\%") //fix misalign
+			.replace(/^(\d{1,2}|\d{3}(?=\.))[ .] (.*)([\n]??)/gm, function(match, p1, p2) {
 				return `<ol start="${p1}"><li>${p2}</li></ol>`;
 			})
 			.replace(/\n\%SpcTemp\%/gm, "\%SpcStg\%") //fix misalign
@@ -8884,15 +8867,6 @@ Current version indicated by LITEVER below.
 			//.replace(/  \n/g, "\n<br/>"); //this is the reddit behavior where spacespacenewline generates extra newline
 
 
-			//unstash inline code
-			if(stashInlineCodeRes!=null)
-			{
-				md = unstashCodeblocks(md,stashInlineCodeRes.blocks);
-			}
-			md = md.replace(/``(.*?)``/gm, (match, code) => {
-				return `<code>${escapeHTML(code).replace(/`/g, "`")}</code>`;})
-			.replace(/`(.*?)`/gm, "<code>$1</code>");
-
 			if(append_spcetg)
 			{
 				append_spcetg = false;
@@ -8915,7 +8889,7 @@ Current version indicated by LITEVER below.
 			}
 			md = md.replace(/<\/ul>\n/gm, "</ul>").replace(/<\/ol>\n/gm, "</ol>");
 			md = md.replace(/\\([`_~\*\+\-\.\^\\\<\>\(\)\[\]])/gm, "$1");
-			return md;
+			return unstashCodeblocks(md, stashInlineCodeRes.blocks);
 		};
 		//first stash all images/audio for faster performance
 		text = stash_image_placeholders(text,false);
