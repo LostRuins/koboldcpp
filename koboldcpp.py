@@ -259,6 +259,7 @@ default_rpc_port = 5551
 thinkformats = [{"start":"<|channel|>analysis<|message|>","end":"<|start|>assistant<|channel|>final<|message|>"},
                 {"start":" to=self<|message|>","end":"<|eom|><|start|>assistant"},
                 {"start":"<think>","end":"</think>"},
+                {"start":"<think:opensource>","end":"</think:opensource>"},
                 {"start":"<ifm|think>","end":"</ifm|think>"},
                 {"start":"<ifm|think_fast>","end":"</ifm|think>"},
                 {"start":"<ifm|think_faster>","end":"</ifm|think>"},
@@ -272,6 +273,7 @@ thinkformats = [{"start":"<|channel|>analysis<|message|>","end":"<|start|>assist
 tool_call_pairs = [ #third element is optional str to match in chat template before we use this pair, fourth element is whether its stream-handleable
     ("<ifm|tool_calls>", "</ifm|tool_calls>", None, True), # K2 Horizon
     ("<tool_call>", "</tool_call>", None, True), #qwen, glm
+    ("<tool_call:opensource>", "</tool_call:opensource>", None, True), #hy4 flash
     ("<seed:tool_call>", "</seed:tool_call>", None, True), #seed oss
     ("<|tool_call_begin|>", "<|tool_call_end|>", None, True), #kimi
     ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>", None, True), #deepseek
@@ -4607,10 +4609,10 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
         if not fn_match:
             return text
         fn_name = fn_match.group(1).strip()
-        # Extract all key/value pairs
+        # Extract all key/value pairs (hy4 flash suffixes the tags with :opensource)
         prefix = re.escape(prefix)
-        keys = re.findall(fr"<{prefix}_key>(.*?)</{prefix}_key>", text, re.DOTALL)
-        values = re.findall(fr"<{prefix}_value>(.*?)</{prefix}_value>", text, re.DOTALL)
+        keys = re.findall(fr"<{prefix}_key(?::opensource)?>(.*?)</{prefix}_key(?::opensource)?>", text, re.DOTALL)
+        values = re.findall(fr"<{prefix}_value(?::opensource)?>(.*?)</{prefix}_value(?::opensource)?>", text, re.DOTALL)
         params = {}
         for i in range(min(len(keys), len(values))):
             params[keys[i].strip()] = values[i].strip()
@@ -4767,7 +4769,7 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
         return text #is valid JSON or parsable
 
     for prefix in ("arg", "param", "ifm|arg"):
-        if f"<{prefix}_key>" in text and f"<{prefix}_value>" in text:
+        if (f"<{prefix}_key>" in text and f"<{prefix}_value>" in text) or (f"<{prefix}_key:opensource>" in text and f"<{prefix}_value:opensource>" in text):
             return parse_tagged_arguments(text, prefix)
 
     if "<function=" in text: # handle qwen3.5
