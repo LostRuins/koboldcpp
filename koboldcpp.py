@@ -6874,9 +6874,10 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         # The native parser needs the full output to match reasoning in the generation prompt.
         native_toolcall_text = recvtxt
-        #handle potential think tags, but only chat completions will return them. the others just drop them
+        # Use the same reasoning policy for explicit closing tags and tool calls.
         reasoningtxt = ""
-        if api_format==4 or api_format==8 or api_format==9 or (api_format==7 and genparams.get('encapsulate_thinking', True)): #chat completions, responses, anthropic messages and ollama chat, but responses drops the reasoning
+        split_reasoning = api_format in (4, 8, 9) or (api_format == 7 and genparams.get('encapsulate_thinking', True))
+        if split_reasoning:
             if recvtxt:
                 for pair in thinkformats:
                     starter = pair['start']
@@ -6933,7 +6934,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                             tc["function"]["arguments"] = json.dumps(tcarg)
                     recvtxt = extract_toolcall_prose_prefix_content(strip_address_headers(recvtxt))
                     # A tool call can end reasoning without a separate closing tag.
-                    if recvtxt and not reasoningtxt and api_format in (4, 7, 8, 9):
+                    if recvtxt and not reasoningtxt and split_reasoning:
                         for pair in thinkformats:
                             if recvtxt.startswith(pair["start"]):
                                 reasoningtxt = recvtxt[len(pair["start"]):]
