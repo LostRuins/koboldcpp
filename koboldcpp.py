@@ -218,6 +218,7 @@ cached_eos_token = ""
 cached_sd_info = {}
 cached_sd_custom_sigmas = {}
 cached_jinja_kwargs = None
+cached_thinking_profile = None # dynamically probed from cached_chat_template at load, see classify_thinking_profile
 savedata_obj = None
 savedata_lock = threading.Lock()
 mcp_connections = [] #every element is linked to one mcp source, contains obj {"client":obj, "tools":[]}
@@ -1957,6 +1958,245 @@ def read_gguf_metadata(file_path):
     except Exception:
         return None
 
+# --- Dynamic thinking-effort probing -------------------------------------------------
+# The helpers below learn, per model, how its chat template accepts thinking control
+# (effort tokens and/or bool switches) by extracting candidate names/values from the
+# template source and verifying them with tiny render probes. No model names are
+# hardcoded: candidates are only hypotheses, the render results decide what is real.
+# To support a future template that uses a new variable name (say "pondering"), add a
+# stem to _THINKING_NAME_HINTS / _EFFORT_NAME_HINTS below; nothing else needs to change.
+_THINKING_NAME_HINTS = ("thinking", "ponder")
+_EFFORT_NAME_HINTS = ("effort", "ponder", "strength")
+_THINK_EFFORT_RANKS = {"off":0, "none":0, "no_think":0, "nothink":0, "no-think":0, "disabled":0,
+                       "minimal":1, "low":2, "medium":3, "high":4, "on":4, "xhigh":5, "max":6}
+_THINK_OFF_TOKENS = {"off", "none", "no_think", "nothink", "no-think", "disabled", "false", "no"}
+_THINK_CANONICAL_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+_THINK_DEFAULT_GUI_VALUES = ['default', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none']
+_GGUF_TYPE_SIZES = {0:1, 1:1, 2:2, 3:2, 4:4, 5:4, 6:4, 7:1, 10:8, 11:8, 12:8} # 8=string, 9=array handled separately
+
+def extract_gguf_chat_template(file_path, max_bytes=64*1024*1024):
+    # Sequentially walk the GGUF KV section (immediately after the 24-byte header,
+    # ggml/include/gguf.h) and return tokenizer.chat_template, or None if not found.
+    # Only seeks/reads header bytes; tensor data is never touched.
+    try:
+        if not file_path or not isinstance(file_path, str) or not os.path.isfile(file_path):
+            return None
+        with open(file_path, 'rb') as f:
+            if f.read(4) != b'GGUF':
+                return None
+            version = struct.unpack('<I', f.read(4))[0]
+            if version == 1:
+                _ntensors, n_kv = struct.unpack('<II', f.read(8))
+            elif version in (2, 3):
+                _ntensors, n_kv = struct.unpack('<QQ', f.read(16))
+            else:
+                return None
+            if n_kv <= 0 or n_kv > 100000:
+                return None
+            def read_gguf_str():
+                n = struct.unpack('<Q', f.read(8))[0]
+                if n > 16*1024*1024:
+                    raise ValueError("gguf string too large")
+                return f.read(n)
+            def skip_gguf_value(vtype, count=1):
+                if vtype == 8: # string elements: u64 length + bytes, seek each
+                    for _ in range(count):
+                        n = struct.unpack('<Q', f.read(8))[0]
+                        if n > 16*1024*1024:
+                            raise ValueError("gguf string too large")
+                        f.seek(n, 1)
+                else:
+                    size = _GGUF_TYPE_SIZES.get(vtype)
+                    if size is None:
+                        raise ValueError("unknown gguf type")
+                    f.seek(size*count, 1)
+            for _ in range(n_kv):
+                if f.tell() > max_bytes:
+                    return None
+                key = read_gguf_str().decode('utf-8', 'replace')
+                vtype = struct.unpack('<i', f.read(4))[0]
+                is_array = (vtype == 9)
+                count = 1
+                if is_array:
+                    vtype = struct.unpack('<i', f.read(4))[0]
+                    count = struct.unpack('<I' if version == 1 else '<Q', f.read(4 if version == 1 else 8))[0]
+                if key == 'tokenizer.chat_template' and vtype == 8 and not is_array:
+                    n = struct.unpack('<Q', f.read(8))[0]
+                    if n <= 0 or n > 2*1024*1024:
+                        return None
+                    return f.read(n).decode('utf-8', 'ignore')
+                skip_gguf_value(vtype, count)
+        return None
+    except Exception:
+        return None
+
+def snap_thinking_value(value, profile):
+    # Snap a saved/requested effort value to the closest value the profile supports.
+    # Off-like values snap to the supported off value; thinking levels snap to the
+    # nearest supported thinking level (ties go to the higher level); else default.
+    if not profile:
+        return value
+    values = profile.get("values") or _THINK_DEFAULT_GUI_VALUES
+    raw = str(value).strip().lower() if value is not None else ""
+    if raw in values:
+        return raw
+    if raw in ("", "default"):
+        return "default"
+    if raw in _THINK_OFF_TOKENS or _THINK_EFFORT_RANKS.get(raw, 99) == 0:
+        for v in values:
+            if _THINK_EFFORT_RANKS.get(v, 99) == 0:
+                return v
+        return "default"
+    target_rank = _THINK_EFFORT_RANKS.get(raw)
+    if target_rank is None:
+        return "default"
+    best = None
+    best_key = None
+    for v in values:
+        r = _THINK_EFFORT_RANKS.get(v)
+        if r is None or r == 0:
+            continue
+        key = (abs(r - target_rank), -r)
+        if best_key is None or key < best_key:
+            best_key = key
+            best = v
+    return best if best is not None else "default"
+
+def classify_thinking_profile(template):
+    # Dynamically probe a chat template: generate candidate effort tokens and
+    # thinking bool variables from the template source (falling back to canonical
+    # names), then verify each by rendering a dummy turn. Returns a profile dict
+    # or None when nothing reliable was detected (callers then leave things as-is).
+    if not template or not isinstance(template, str):
+        return None
+    try:
+        # --- candidate effort tokens: canonical + tokens mentioned near effort vars
+        effort_vars = [m.group(1) for m in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_]*)\b', template)
+                       if any(h in m.group(1).lower() for h in _EFFORT_NAME_HINTS)]
+        effort_vars += ["reasoning_effort", "reasoning_strength", "effort"]
+        if "reasoning_effort" not in effort_vars:
+            effort_vars.insert(0, "reasoning_effort")
+        discovered = []
+        for var in dict.fromkeys(effort_vars):
+            for m in re.finditer(re.escape(var), template):
+                window = template[max(0, m.start()-300):m.start()+300]
+                for q in re.finditer(r"'([A-Za-z][A-Za-z0-9_-]{1,24})'|\"([A-Za-z][A-Za-z0-9_-]{1,24})\"", window):
+                    tok = (q.group(1) or q.group(2)).lower()
+                    if tok not in discovered:
+                        discovered.append(tok)
+        effort_candidates = list(_THINK_CANONICAL_LEVELS)
+        for tok in discovered:
+            if tok not in effort_candidates:
+                effort_candidates.append(tok)
+        effort_candidates = effort_candidates[:32]
+        # --- candidate thinking bool variables: tested/defaulted names containing a hint
+        bool_candidates = ["enable_thinking", "thinking"]
+        for m in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_]*)\s+is\s+(?:not\s+)?(?:defined|undefined|boolean|true|false)\b', template):
+            name = m.group(1)
+            if any(h in name.lower() for h in _THINKING_NAME_HINTS) and name not in bool_candidates:
+                bool_candidates.append(name)
+        for m in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*default\(\s*(?:true|false)\s*\)', template):
+            name = m.group(1)
+            if any(h in name.lower() for h in _THINKING_NAME_HINTS) and name not in bool_candidates:
+                bool_candidates.append(name)
+        for m in re.finditer(r'\bset\s+([A-Za-z_][A-Za-z0-9_]*)\s*=', template):
+            name = m.group(1)
+            if any(h in name.lower() for h in _THINKING_NAME_HINTS) and name not in bool_candidates:
+                bool_candidates.append(name)
+        bool_candidates = bool_candidates[:12]
+        # --- render probe (compiled once, rendered many times)
+        from jinja2.ext import Extension, loopcontrols
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+        class _IgnoreGenerationTags(Extension):
+            tags = {"generation"}
+            def parse(self, parser):
+                parser.stream.skip(1)
+                return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                            extensions=[_IgnoreGenerationTags, loopcontrols])
+        def _probe_raise(msg):
+            raise ValueError(str(msg))
+        env.globals['strftime_now'] = lambda format='%Y-%m-%d %H:%M:%S': datetime.now().strftime(format)
+        env.globals['raise_exception'] = _probe_raise
+        env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, separators=None, sort_keys=False: json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
+        compiled = env.from_string(template)
+        probe_messages = [{"role": "user", "content": "hi"}]
+        def _render(kwargs):
+            try:
+                out = compiled.render(messages=probe_messages, add_generation_prompt=True,
+                                      bos_token="", eos_token="", **kwargs)
+                return out if out else None
+            except Exception:
+                return None
+        baseline = _render({})
+        if baseline is None:
+            return None
+        unknown_render = _render({"reasoning_effort": "__unknown_effort__"})
+        effort_renders = {}
+        for tok in effort_candidates:
+            effort_renders[tok] = _render({"reasoning_effort": tok})
+        bool_renders = {}
+        for name in bool_candidates:
+            bool_renders[name] = (_render({name: True}), _render({name: False}))
+        # honored = accepted (no raise) and distinguishable from an unknown value
+        honored = []
+        for tok in effort_candidates:
+            r = effort_renders.get(tok)
+            if r is None:
+                continue
+            if unknown_render is None or r != unknown_render:
+                honored.append(tok)
+        # real bool switches: both settings render, and they differ from each other
+        real_bool_vars = []
+        for name in bool_candidates:
+            tval, fval = bool_renders.get(name, (None, None))
+            if tval is not None and fval is not None and tval != fval:
+                real_bool_vars.append(name)
+        if not honored and not real_bool_vars:
+            return None
+        def effort_sort_key(tok):
+            return (_THINK_EFFORT_RANKS.get(tok, 50), effort_candidates.index(tok) if tok in effort_candidates else 99)
+        honored_sorted = sorted(honored, key=effort_sort_key)
+        off_token = None
+        for tok in honored_sorted:
+            if tok in _THINK_OFF_TOKENS:
+                off_token = tok
+                break
+        # bool-only templates (effort ignored): the template only understands
+        # on/off, so offer just that.
+        if not honored:
+            values = ["default", "none", "on"]
+        else:
+            values = ["default"]
+            if off_token is None and real_bool_vars:
+                values.append("none") # off is reachable via the bool strategy
+            for tok in honored_sorted:
+                if tok not in values:
+                    values.append(tok)
+        off_kwargs = None
+        if off_token is not None:
+            off_kwargs = {"reasoning_effort": off_token}
+        elif real_bool_vars:
+            off_kwargs = {real_bool_vars[0]: False}
+        on_kwargs = {real_bool_vars[0]: True} if real_bool_vars else None
+        return {
+            "values": values,
+            "effort_values": honored_sorted,
+            "bool_vars": real_bool_vars,
+            "off_token": off_token,
+            "off_kwargs": off_kwargs,
+            "on_kwargs": on_kwargs,
+        }
+    except Exception:
+        return None
+
+def classify_gguf_thinking_profile(file_path):
+    # Extract the template from a GGUF file's metadata and probe it (no model load).
+    template = extract_gguf_chat_template(file_path)
+    if not template:
+        return None
+    return classify_thinking_profile(template)
+
 def extract_modelfile_params(filepath,sdfilepath,whisperfilepath,alignerfilepath,mmprojfilepath,draftmodelpath,ttsmodelpath,embdmodelpath,musicllmpath,musicditpath,musicvaepath):
     global modelfile_extracted_meta
     modelfile_extracted_meta = None
@@ -2591,7 +2831,7 @@ def generate(genparams, stream_flag=False):
     reasoning_effort = genparams.get('reasoning_effort', '')
     reasoning_effort = reasoning_effort.strip().lower() if reasoning_effort else ''
     reasoning_budget = -1
-    if reasoning_effort == "none":
+    if reasoning_effort in ("none", "off", "no_think", "nothink", "no-think", "disabled"):
         reasoning_budget = 0
     elif reasoning_effort == "minimal":
         reasoning_budget = tryparseint(0.1 * max_length,-1)  # 10% of gen amount
@@ -2599,7 +2839,7 @@ def generate(genparams, stream_flag=False):
         reasoning_budget = tryparseint(0.25 * max_length,-1)  # 25% of gen amount
     elif reasoning_effort == "medium":
         reasoning_budget = tryparseint(0.5 * max_length,-1)  # 50% of gen amount
-    elif reasoning_effort == "high":
+    elif reasoning_effort in ("high", "on"):
         reasoning_budget = tryparseint(0.75 * max_length,-1)  # 75% of gen amount
     else:
         pass #unrestricted
@@ -4795,11 +5035,78 @@ def get_chat_template_kwargs(genparams, omit_effort=False):
     user_kwargs = genparams.get("chat_template_kwargs")
     if isinstance(user_kwargs, dict):
         kwargs.update(user_kwargs)
+    profile = cached_thinking_profile
     if omit_effort:
         kwargs.pop("reasoning_effort", None)
-    elif genparams.get("reasoning_effort") is not None:
-        kwargs["reasoning_effort"] = genparams["reasoning_effort"]
-    if not kwargs.get("enable_thinking", True):
+    else:
+        raw_effort = genparams.get("reasoning_effort")
+        if raw_effort is None:
+            raw_effort = kwargs.get("reasoning_effort")
+        explicit_bool = None
+        explicit_bool_name = None
+        if profile:
+            for bname in profile.get("bool_vars") or []:
+                if isinstance(kwargs.get(bname), bool):
+                    explicit_bool_name = bname
+                    explicit_bool = kwargs[bname]
+                    break
+        if profile and raw_effort is not None and str(raw_effort).strip().lower() not in ("", "default"):
+            intent = str(raw_effort).strip().lower()
+            is_off = intent in _THINK_OFF_TOKENS
+            requested_off = is_off
+            # an explicit thinking bool wins over a conflicting effort value
+            if explicit_bool is not None and explicit_bool != (not is_off):
+                is_off = not explicit_bool
+            if is_off:
+                if profile.get("off_token"):
+                    kwargs["reasoning_effort"] = profile["off_token"]
+                    for bname in profile.get("bool_vars") or []:
+                        if bname in kwargs:
+                            kwargs[bname] = False
+                elif profile.get("off_kwargs"):
+                    kwargs.pop("reasoning_effort", None)
+                    kwargs.update(profile["off_kwargs"])
+                else:
+                    kwargs.pop("reasoning_effort", None)
+            else:
+                if explicit_bool is False:
+                    kwargs.pop("reasoning_effort", None)
+                elif explicit_bool is True and requested_off:
+                    # explicit on-bool wins over an off effort value (even a valid
+                    # off token): drop the effort so hybrid templates don't conflict
+                    kwargs.pop("reasoning_effort", None)
+                    if profile.get("on_kwargs"):
+                        kwargs.update(profile["on_kwargs"])
+                elif intent in (profile.get("effort_values") or []):
+                    kwargs["reasoning_effort"] = intent
+                elif explicit_bool is True:
+                    # explicit bool wins: drop the (conflicting) effort value and
+                    # let the template apply its own default level
+                    kwargs.pop("reasoning_effort", None)
+                    if profile.get("on_kwargs"):
+                        kwargs.update(profile["on_kwargs"])
+                elif profile.get("effort_values"):
+                    snapped = snap_thinking_value(intent, {"values": ["default"] + list(profile["effort_values"] + (["none"] if profile.get("off_kwargs") else []) )})
+                    if snapped == "default":
+                        kwargs.pop("reasoning_effort", None)
+                    else:
+                        kwargs["reasoning_effort"] = snapped
+                elif profile.get("on_kwargs"):
+                    kwargs.pop("reasoning_effort", None)
+                    kwargs.update(profile["on_kwargs"])
+                else:
+                    kwargs.pop("reasoning_effort", None)
+        elif raw_effort is not None:
+            kwargs["reasoning_effort"] = raw_effort
+        elif profile and explicit_bool is not None and not explicit_bool:
+            # thinking explicitly disabled via a bool kwarg: drop any effort value
+            # another kwarg source may have supplied, to avoid template conflicts
+            if profile.get("off_token"):
+                kwargs["reasoning_effort"] = profile["off_token"]
+            else:
+                kwargs.pop("reasoning_effort", None)
+    thinking_off = (kwargs.get("enable_thinking") is False) or (profile and any(kwargs.get(b) is False for b in (profile.get("bool_vars") or [])))
+    if thinking_off:
         kwargs["reasoning_strength"] = "none"
     elif kwargs.get("reasoning_effort"):
         kwargs["reasoning_strength"] = kwargs["reasoning_effort"]
@@ -11097,6 +11404,68 @@ def show_gui():
                 return
             import_vars(config)
 
+    thinking_probe_state = {"gen":0, "after_id":None, "box":None, "cache":{}}
+    def schedule_thinking_probe():
+        # Debounced: typing or browsing a model path never does probe I/O synchronously.
+        thinking_probe_state["gen"] += 1
+        gen = thinking_probe_state["gen"]
+        if thinking_probe_state["after_id"] is not None:
+            try:
+                root.after_cancel(thinking_probe_state["after_id"])
+            except Exception:
+                pass
+        thinking_probe_state["after_id"] = root.after(250, lambda: _start_thinking_probe(gen))
+    def _start_thinking_probe(gen):
+        thinking_probe_state["after_id"] = None
+        box = thinking_probe_state["box"]
+        if box is not None:
+            try:
+                box.configure(values=list(_THINK_DEFAULT_GUI_VALUES))
+            except Exception:
+                pass
+        path = model_var.get()
+        threading.Thread(target=_thinking_probe_worker, args=(gen, path), daemon=True).start()
+    def _thinking_probe_worker(gen, path):
+        profile = None
+        try:
+            if path and isinstance(path, str) and path.lower().endswith(".gguf") and os.path.isfile(path):
+                st = os.stat(path)
+                ckey = (path, st.st_size, getattr(st, "st_mtime_ns", st.st_mtime))
+                if ckey in thinking_probe_state["cache"]:
+                    profile = thinking_probe_state["cache"][ckey]
+                else:
+                    profile = classify_gguf_thinking_profile(path)
+                    thinking_probe_state["cache"][ckey] = profile
+        except Exception:
+            profile = None
+        try:
+            root.after(0, lambda: _apply_thinking_probe(gen, path, profile))
+        except Exception:
+            pass
+    def _apply_thinking_probe(gen, path, profile):
+        if gen != thinking_probe_state["gen"] or model_var.get() != path:
+            return
+        box = thinking_probe_state["box"]
+        if box is None:
+            return
+        if not profile:
+            try:
+                box.configure(values=list(_THINK_DEFAULT_GUI_VALUES))
+            except Exception:
+                pass
+            return
+        values = profile.get("values") or list(_THINK_DEFAULT_GUI_VALUES)
+        try:
+            box.configure(values=values)
+        except Exception:
+            return
+        cur = think_effort_var.get()
+        if cur not in values:
+            snapped = snap_thinking_value(cur, profile)
+            if snapped != cur:
+                print(f"Saved Think Effort '{cur}' is not supported by this model; using '{snapped}'.")
+                think_effort_var.set(snapped)
+
     def gui_changed_modelfile(*args):
         global importvars_in_progress
         if not importvars_in_progress:
@@ -11113,6 +11482,7 @@ def show_gui():
             musicvaepath = musicvae_var.get()
             extract_modelfile_params(filepath,sdfilepath,whisperfilepath,alignerfilepath,mmprojfilepath,draftmodelpath,ttsmodelpath,embdmodelpath,musicllmpath,musicditpath,musicvaepath)
             changed_gpulayers_estimate()
+            schedule_thinking_probe()
         pass
 
     def changed_autofit(*args):
@@ -11533,7 +11903,8 @@ def show_gui():
     jinjathinkbox, jinjathinklbl = makelabelcombobox(context_tab, "Jinja Thinking:", jinja_think_var, 45, command=togglejinjathink,labelpadx=(210), padx=300, width=100, tooltiptxt="Tries to enable or disable thinking in Jinja mode. This is a shortcut to setting Jinja Kwargs directly.", values=jinja_think_choices)
     jinjakwargsbox,jinjakwargsboxlbl = makelabelentry(context_tab, "Jinja Kwargs:", jinja_kwargs_var, row=47, width=160, labelpadx=(210), padx=(300), singleline=True, tooltip='Set additiona fields for Jinja JSON template parser, must be a valid json object.\nSpecified as JSON fields: {"KEY1":"VALUE1", "KEY2":"VALUE2"...}')
     think_effort_choices = ['default', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none']
-    makelabelcombobox(context_tab, "Think Effort:", think_effort_var, 47, command=togglethinkeffort, padx=84, width=100, tooltiptxt="Set the default thinking effort, can be overridden by the API.", values=think_effort_choices)
+    think_effort_box, _think_effort_lbl = makelabelcombobox(context_tab, "Think Effort:", think_effort_var, 47, command=togglethinkeffort, padx=84, width=100, tooltiptxt="Set the default thinking effort, can be overridden by the API.", values=think_effort_choices)
+    thinking_probe_state["box"] = think_effort_box
     jinja_var.trace_add("write", togglejinja)
     jinja_kwargs_var.trace_add("write", updatejinjathinktoggle)
     gen_defaults_var.trace_add("write", updategendefaults)
@@ -15119,7 +15490,7 @@ def disableSwappedFieldsInConfig(args, swapReqType):
 
 def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
     global embedded_kailite, embedded_kcpp_docs, embedded_kcpp_sdui, embedded_kailite_gz, embedded_kcpp_docs_gz, embedded_kcpp_sdui_gz, embedded_lcpp_ui_gz, embedded_musicui, embedded_musicui_gz, start_time, exitcounter, global_memory, using_gui_launcher
-    global libname, args, friendlymodelname, friendlysdmodelname, fullsdmodelpath, password, fullwhispermodelpath, ttsmodelpath, embeddingsmodelpath, musicdiffusionmodelpath, musicllmmodelpath, friendlyembeddingsmodelname, has_audio_support, has_vision_support, cached_chat_template, cached_jinja_kwargs, cached_sd_info, preloaded_custom_jinja
+    global libname, args, friendlymodelname, friendlysdmodelname, fullsdmodelpath, password, fullwhispermodelpath, ttsmodelpath, embeddingsmodelpath, musicdiffusionmodelpath, musicllmmodelpath, friendlyembeddingsmodelname, has_audio_support, has_vision_support, cached_chat_template, cached_jinja_kwargs, cached_sd_info, preloaded_custom_jinja, cached_thinking_profile
     global cached_eos_token
 
     start_server = True
@@ -15638,6 +16009,9 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         if args.model_param:
             ctbytes = handle.get_chat_template()
             cached_chat_template = ctypes.string_at(ctbytes).decode("UTF-8","ignore")
+            cached_thinking_profile = classify_thinking_profile(cached_chat_template) if cached_chat_template else None
+            if cached_thinking_profile:
+                print(f"Thinking probe: valid effort values are {cached_thinking_profile.get('values')}")
             eos_bytes = handle.get_eos_token_text() if hasattr(handle, "get_eos_token_text") else b""
             cached_eos_token = eos_bytes.decode("UTF-8", "ignore")
             if cached_chat_template != "" and (chatcompl_adapter_list is not None and isinstance(chatcompl_adapter_list, list)):
