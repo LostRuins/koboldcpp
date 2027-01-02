@@ -157,6 +157,7 @@ struct generation_inputs
     const int banned_tokens_len = 0;
     const char ** banned_tokens = nullptr;
     const int reasoning_budget = -1;
+    const int stream_id = 0;
 };
 struct generation_outputs
 {
@@ -343,6 +344,7 @@ extern std::string mmproj_filename;
 extern std::string draftmodel_filename;
 extern std::vector<std::string> generated_tokens;
 extern std::atomic<bool> generation_finished;
+extern std::atomic<int> legacy_stream_id;
 extern bool audio_multimodal_supported;
 extern bool vision_multimodal_supported;
 extern float last_eval_time;

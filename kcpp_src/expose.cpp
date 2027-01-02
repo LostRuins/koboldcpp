@@ -286,6 +286,10 @@ extern "C"
     bool has_finished() {
         return generation_finished.load();
     }
+
+    int get_legacy_stream_id() {
+        return legacy_stream_id.load();
+    }
     bool batch_generate_enabled() {
         return gpttype_batch_generate_enabled();
     }
