@@ -8168,6 +8168,17 @@ Change Mode<br>
                 opts = get_current_admindir_list()
             response_body = (json.dumps(opts).encode())
 
+        elif clean_path.endswith('/api/admin/get_last_loaded_config'):
+            config = {}
+            if args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
+                filename = global_memory["current_model"]
+                config = {
+                    "filename": filename,
+                    "baseconfig": global_memory["base_config"],
+                    "loaded": global_memory["load_complete"] and filename != "unload_model" and not args.nomodel,
+                }
+            response_body = json.dumps(config).encode()
+
         elif clean_path.endswith(('/api/extra/perf')):
             lastp = handle.get_last_process_time()
             laste = handle.get_last_eval_time()
