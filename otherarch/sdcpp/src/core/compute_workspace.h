@@ -18,6 +18,8 @@ namespace sd {
         size_t scratch_bytes   = 0;
     };
 
+    struct MeasurementGraph;
+
     class ComputeWorkspace {
         ggml_backend_t backend_;
         std::vector<ggml_backend_t> extra_backends_;
@@ -33,6 +35,7 @@ namespace sd {
         std::array<CachedMeasurement, 2> measurement_cache_;
         struct MeasurementScheduler;
         std::unique_ptr<MeasurementScheduler> measurement_;
+        std::unique_ptr<MeasurementGraph> reservation_;
 
         ggml_backend_sched_t make_scheduler(size_t graph_size, const CheckHostMemory& ensure_host_memory);
         bool release_scheduler();
@@ -58,7 +61,9 @@ namespace sd {
             const AssignNodes& assign_nodes,
             bool cache_measurement,
             bool reuse_scheduler,
-            const CheckHostMemory& ensure_host_memory);
+            const CheckHostMemory& ensure_host_memory,
+            bool plan_workspace = false);
+        size_t planned_bytes() const;
         void synchronize() const;
 #ifndef SD_USE_UPSTREAM_GGML
         ggml_backend_submission_t defer_segment();

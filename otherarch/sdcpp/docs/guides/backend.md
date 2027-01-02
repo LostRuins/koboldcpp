@@ -271,9 +271,10 @@ sd-cli -m model.safetensors -p "a cat" --conv-direct off,diffusion=on
 - `off` prefers the im2col-based convolution paths.
 - `auto` first checks support for a representative F16-weight/F32-input direct
   convolution graph. Vulkan then benchmarks direct convolution against im2col
-  using two small shapes per dimension, with warmup, output validation, and five
-  interleaved measurements per shape. Direct convolution must improve the sum of
-  median times by at least 5%; a failed probe defaults to `off`.
+  using two small shapes per dimension and an additional 32×32×4 volume with
+  128 channels for 3D. Each shape gets a warmup, output validation, and five
+  interleaved measurements. Direct convolution must improve the sum of
+  median times by at least 5%. A failed probe defaults to `off`.
   Other backends retain their implicit GEMM checks without benchmarking:
   CUDA 2D requires a compiled Turing-or-newer MMA architecture; HIP 2D requires
   the supported CDNA MFMA or RDNA WMMA architectures described below for flash

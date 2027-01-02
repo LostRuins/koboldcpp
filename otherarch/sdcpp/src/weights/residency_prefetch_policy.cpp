@@ -12,6 +12,7 @@
 
 #include "core/util.h"
 #include "ggml-alloc.h"
+#include "model_io/bf16_conversion.h"
 
 // The prefetch policy: which weights a segment loads ahead and from where,
 // memory admission for the loads, and whether a load is still current when it is published.
@@ -39,6 +40,10 @@ namespace sd::weights {
                 continue; // kcpp
             if (source.type == state.tensor->type && !source.is_f64 && !source.is_i64)
                 continue;
+            if (model_io::can_convert_bf16_in_place(source, state.tensor->type)) {
+                largest = std::max(largest, model_io::bf16_scratch_bytes);
+                continue;
+            }
             largest = std::max(largest, static_cast<size_t>(std::max(source.nbytes(), source.nbytes_to_read())));
             if (source.type != state.tensor->type) {
                 // The loader may dequantize through F32 and retain its read buffer across tensors.

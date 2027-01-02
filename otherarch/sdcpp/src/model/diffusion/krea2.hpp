@@ -624,10 +624,16 @@ namespace Krea2 {
             blocks["last"] = std::make_shared<KreaLastLayer>(this->config);
         }
 
+        ggml_tensor* encode_context(GGMLRunnerContext* ctx, ggml_tensor* context) {
+            auto txtfusion = std::dynamic_pointer_cast<KreaTextFusionTransformer>(blocks["txtfusion"]);
+            auto txtmlp    = std::dynamic_pointer_cast<KreaTextMLP>(blocks["txtmlp"]);
+            return txtmlp->forward(ctx, txtfusion->forward(ctx, context));
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
                              ggml_tensor* timestep,
-                             ggml_tensor* context,
+                             ggml_tensor* txt,
                              ggml_tensor* pe,
                              std::vector<ggml_tensor*> ref_latents = {},
                              bool zero_timestep_refs               = false) {
@@ -636,12 +642,10 @@ namespace Krea2 {
             int64_t N = x->ne[3];
             GGML_ASSERT(N == 1);
 
-            auto first     = std::dynamic_pointer_cast<Linear>(blocks["first"]);
-            auto tmlp      = std::dynamic_pointer_cast<KreaTimeMLP>(blocks["tmlp"]);
-            auto txtfusion = std::dynamic_pointer_cast<KreaTextFusionTransformer>(blocks["txtfusion"]);
-            auto txtmlp    = std::dynamic_pointer_cast<KreaTextMLP>(blocks["txtmlp"]);
-            auto tproj     = std::dynamic_pointer_cast<KreaTProj>(blocks["tproj"]);
-            auto last      = std::dynamic_pointer_cast<KreaLastLayer>(blocks["last"]);
+            auto first = std::dynamic_pointer_cast<Linear>(blocks["first"]);
+            auto tmlp  = std::dynamic_pointer_cast<KreaTimeMLP>(blocks["tmlp"]);
+            auto tproj = std::dynamic_pointer_cast<KreaTProj>(blocks["tproj"]);
+            auto last  = std::dynamic_pointer_cast<KreaLastLayer>(blocks["last"]);
 
             auto img        = DiT::pad_and_patchify(ctx, x, config.patch_size, config.patch_size, true);
             int64_t img_len = img->ne[1];
@@ -669,8 +673,6 @@ namespace Krea2 {
                 tvec_0          = tproj->forward(ctx, t_0);
             }
 
-            auto txt        = txtfusion->forward(ctx, context);
-            txt             = txtmlp->forward(ctx, txt);
             int64_t txt_len = txt->ne[1];
 
             auto hidden_states = ggml_concat(ctx->ggml_ctx, txt, img, 1);
@@ -735,12 +737,26 @@ namespace Krea2 {
             model.get_param_tensors(tensors, prefix);
         }
 
+        ggml_tensor* encode_context(GGMLRunnerContext* ctx, ggml_cgraph* graph, ggml_tensor* context, uint64_t prefix_id) {
+            if (prefix_id == 0) {
+                return model.encode_context(ctx, context);
+            }
+            const auto key = "krea2.context." + std::to_string(prefix_id);
+            if (auto* cached = get_cache_tensor_by_name(key)) {
+                return cached;
+            }
+            auto* encoded = model.encode_context(ctx, context);
+            cache(key, encoded, graph);
+            return encoded;
+        }
+
         ggml_cgraph* build_graph(const sd::Tensor<float>& x_tensor,
                                  const sd::Tensor<float>& timesteps_tensor,
                                  const sd::Tensor<float>& context_tensor,
                                  const std::vector<sd::Tensor<float>>& ref_latents_tensor = {},
                                  Rope::RefIndexMode ref_index_mode                        = Rope::RefIndexMode::FIXED,
-                                 bool force_ref_timestep_zero                             = false) {
+                                 bool force_ref_timestep_zero                             = false,
+                                 uint64_t prefix_id                                       = 0) {
             ggml_cgraph* gf        = new_graph_custom(KREA2_GRAPH_SIZE);
             ggml_tensor* x         = make_input(x_tensor);
             ggml_tensor* timesteps = make_input(timesteps_tensor);
@@ -773,7 +789,8 @@ namespace Krea2 {
             }));
 
             auto runner_ctx  = get_context();
-            ggml_tensor* out = model.forward(&runner_ctx, x, timesteps, context, pe, ref_latents, force_ref_timestep_zero);
+            ggml_tensor* txt = encode_context(&runner_ctx, gf, context, prefix_id);
+            ggml_tensor* out = model.forward(&runner_ctx, x, timesteps, txt, pe, ref_latents, force_ref_timestep_zero);
             ggml_build_forward_expand(gf, out);
             return gf;
         }
@@ -784,9 +801,10 @@ namespace Krea2 {
                                   const sd::Tensor<float>& context,
                                   const std::vector<sd::Tensor<float>>& ref_latents = {},
                                   Rope::RefIndexMode ref_index_mode                 = Rope::RefIndexMode::FIXED,
-                                  bool force_ref_timestep_zero                      = false) {
+                                  bool force_ref_timestep_zero                      = false,
+                                  uint64_t prefix_id                                = 0) {
             auto get_graph = [&]() -> ggml_cgraph* {
-                return build_graph(x, timesteps, context, ref_latents, ref_index_mode, force_ref_timestep_zero);
+                return build_graph(x, timesteps, context, ref_latents, ref_index_mode, force_ref_timestep_zero, prefix_id);
             };
             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
         }
@@ -796,12 +814,14 @@ namespace Krea2 {
             GGML_ASSERT(diffusion_params.x != nullptr);
             GGML_ASSERT(diffusion_params.timesteps != nullptr);
             static const std::vector<sd::Tensor<float>> empty_ref_latents;
+            const auto* extra = diffusion_extra_as<Krea2DiffusionExtra>(diffusion_params);
             return compute(n_threads,
                            *diffusion_params.x,
                            *diffusion_params.timesteps,
                            tensor_or_empty(diffusion_params.context),
                            diffusion_params.ref_latents ? *diffusion_params.ref_latents : empty_ref_latents,
-                           diffusion_params.ref_index_mode, diffusion_params.force_ref_timestep_zero);
+                           diffusion_params.ref_index_mode, diffusion_params.force_ref_timestep_zero,
+                           extra ? extra->prefix_id : 0);
         }
     };
 }  // namespace Krea2

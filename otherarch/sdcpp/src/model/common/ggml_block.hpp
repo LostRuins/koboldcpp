@@ -744,7 +744,7 @@ public:
           eps(eps),
           affine(affine) {}
 
-    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, bool silu = false) {
         ggml_tensor* w = nullptr;
         ggml_tensor* b = nullptr;
         if (affine) {
@@ -755,7 +755,7 @@ public:
                 b = ctx->weight_adapter->patch_weight(ctx, b, prefix + "bias");
             }
         }
-        return ggml_ext_group_norm(ctx, x, w, b, num_groups, eps);
+        return ggml_ext_group_norm(ctx, x, w, b, num_groups, eps, silu);
     }
 };
 

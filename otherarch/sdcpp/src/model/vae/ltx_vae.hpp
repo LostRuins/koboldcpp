@@ -59,13 +59,14 @@ namespace LTXVAE {
         const int64_t H = x->ne[1];
         const int64_t W = x->ne[0];
 
-        x = ggml_ext_cont(runner_ctx, ggml_ext_torch_permute(runner_ctx, x, 0, 1, 3, 2));  // [T, C, H, W]
-        x = ggml_reshape_4d(ctx, x, W, H, factor_s, factor_s * factor_t * c * T);          // [T*c*p1*p2, p3, H, W]
-        x = ggml_ext_cont(runner_ctx, ggml_ext_torch_permute(runner_ctx, x, 2, 0, 1, 3));  // [T*c*p1*p2, H, W, p3]
-        x = ggml_reshape_4d(ctx, x, factor_s * W, H, factor_s, factor_t * c * T);          // [T*c*p1, p2, H, W*p3]
-        x = ggml_ext_cont(runner_ctx, ggml_ext_torch_permute(runner_ctx, x, 0, 2, 1, 3));  // [T*c*p1, H, p2, W*p3]
-        x = ggml_reshape_4d(ctx, x, factor_s * W * factor_s * H, factor_t, c, T);          // [T, c, p1, H*p2*W*p3]
-        x = ggml_ext_cont(runner_ctx, ggml_ext_torch_permute(runner_ctx, x, 0, 1, 3, 2));  // [c, T, p1, H*p2*W*p3]
+        // Move just the subpixel axes across time, leaving channels outermost.
+        // This places p1 next to T without a second channel/time transpose.
+        x = ggml_reshape_4d(ctx, ggml_ext_cont(runner_ctx, x), W * H, T, factor_s * factor_s * factor_t, c);
+        x = ggml_ext_cont(runner_ctx, ggml_ext_torch_permute(runner_ctx, x, 0, 2, 1, 3));
+        x = ggml_reshape_4d(ctx, x, W, H, factor_s, factor_s * factor_t * T * c);
+        x = ggml_ext_cont(runner_ctx, ggml_ext_torch_permute(runner_ctx, x, 2, 0, 1, 3));  // [c*T*p1*p2, H, W, p3]
+        x = ggml_reshape_4d(ctx, x, factor_s * W, H, factor_s, factor_t * T * c);
+        x = ggml_ext_cont(runner_ctx, ggml_ext_torch_permute(runner_ctx, x, 0, 2, 1, 3));  // [c*T*p1, H, p2, W*p3]
         x = ggml_reshape_4d(ctx, x, factor_s * W, factor_s * H, factor_t * T, c);          // [T, c, T*p1, H*p2*W*p3]
 
         if (drop_first_temporal_frame && factor_t > 1 && x->ne[2] > 0) {
@@ -200,10 +201,16 @@ namespace LTXVAE {
             : eps(eps) {}
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
-            auto h = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, x, 3, 0, 1, 2));
-            h      = ggml_rms_norm(ctx->ggml_ctx, h, eps);
-            h      = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, h, 1, 2, 3, 0));
-            return h;
+            // Use tiled matrix transposes, but keep the RMSNorm grid split across W, H and T.
+            const int64_t spatial = x->ne[0] * x->ne[1] * x->ne[2];
+            auto c                = ctx->ggml_ctx;
+            auto h                = ggml_reshape_2d(c, ggml_ext_cont(ctx, x), spatial, x->ne[3]);
+            h                     = ggml_ext_cont(ctx, ggml_transpose(c, h));
+            h                     = ggml_reshape_4d(c, h, x->ne[3], x->ne[0], x->ne[1], x->ne[2]);
+            h                     = ggml_rms_norm(c, h, eps);
+            h                     = ggml_reshape_2d(c, h, x->ne[3], spatial);
+            h                     = ggml_ext_cont(ctx, ggml_transpose(c, h));
+            return ggml_reshape_4d(c, h, x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
         }
     };
 
@@ -274,14 +281,14 @@ namespace LTXVAE {
             if (timestep_conditioning) {
                 h = apply_scale_shift(ctx->ggml_ctx, h, scale1, shift1);
             }
-            h = ggml_silu_inplace(ctx->ggml_ctx, h);
+            h = ggml_silu(ctx->ggml_ctx, h);
             h = conv1->forward(ctx, h, causal);
 
             h = norm2->forward(ctx, h);
             if (timestep_conditioning) {
                 h = apply_scale_shift(ctx->ggml_ctx, h, scale2, shift2);
             }
-            h = ggml_silu_inplace(ctx->ggml_ctx, h);
+            h = ggml_silu(ctx->ggml_ctx, h);
             h = conv2->forward(ctx, h, causal);
 
             return ggml_add(ctx->ggml_ctx, h, x);
@@ -320,14 +327,14 @@ namespace LTXVAE {
             if (timestep_conditioning) {
                 h = apply_scale_shift(ctx->ggml_ctx, h, scale1, shift1);
             }
-            h = ggml_silu_inplace(ctx->ggml_ctx, h);
+            h = ggml_silu(ctx->ggml_ctx, h);
             h = conv1->forward(ctx, h, feat_map, feat_idx, chunk_idx, causal, temporal_pad);
 
             h = norm2->forward(ctx, h);
             if (timestep_conditioning) {
                 h = apply_scale_shift(ctx->ggml_ctx, h, scale2, shift2);
             }
-            h = ggml_silu_inplace(ctx->ggml_ctx, h);
+            h = ggml_silu(ctx->ggml_ctx, h);
             h = conv2->forward(ctx, h, feat_map, feat_idx, chunk_idx, causal, temporal_pad);
 
             return ggml_add(ctx->ggml_ctx, h, x);
@@ -984,7 +991,7 @@ namespace LTXVAE {
                                                           2);
                 x                       = apply_scale_shift(ctx->ggml_ctx, x, scale, shift);
             }
-            x = ggml_silu_inplace(ctx->ggml_ctx, x);
+            x = ggml_silu(ctx->ggml_ctx, x);
             x = conv_out->forward(ctx, x, causal_decoder);
             return x;
         }
@@ -1041,7 +1048,7 @@ namespace LTXVAE {
                                                           2);
                 x                       = apply_scale_shift(ctx->ggml_ctx, x, scale, shift);
             }
-            x = ggml_silu_inplace(ctx->ggml_ctx, x);
+            x = ggml_silu(ctx->ggml_ctx, x);
             x = conv_out->forward(ctx, x, feat_map, feat_idx, chunk_idx, causal_decoder, temporal_pad);
             return x;
         }

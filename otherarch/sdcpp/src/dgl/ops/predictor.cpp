@@ -228,7 +228,7 @@ namespace sd::dgl::ops {
                     resources.add_windows(model->controls, windows.controls);
                     resources.add_windows(model->ip_adapters, windows.ip_adapters);
                     resources.add_windows(model->pulid, windows.pulid);
-                } else if (model->dit().version() == VERSION_QWEN_IMAGE_2_1 || sd_version_is_minimax_h3(model->dit().version())) {
+                } else if (model->dit().version() == VERSION_QWEN_IMAGE_2_1 || model->dit().version() == VERSION_KREA2 || sd_version_is_minimax_h3(model->dit().version())) {
                     // This leaf's text, image slots and references are fixed for the sample.
                     resources.prefix_ids.emplace(model, resources.prefix_ids.size() + 1);
                 }

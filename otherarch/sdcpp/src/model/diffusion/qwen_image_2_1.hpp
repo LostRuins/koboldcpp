@@ -1,6 +1,8 @@
 #ifndef __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 #define __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 
+#include <array>
+
 #include "core/dry_run.h"
 #include "core/pe_cache.h"
 #include "model/diffusion/qwen_image.hpp"
@@ -265,28 +267,28 @@ namespace Qwen {
             blocks["img_mlp.out"] = std::make_shared<Linear>(config.intermediate_size, config.hidden_size, false);
         }
 
-        static ggml_tensor* modulate(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml_tensor* params, int64_t prefix_length, bool gate = false) {
-            auto ctx   = runner_ctx->ggml_ctx;
-            auto rows  = ggml_ext_chunk(runner_ctx, params, 2, 1);
-            auto apply = [&](ggml_tensor* part, ggml_tensor* row) {
-                row = gate ? ggml_tanh(ctx, row) : ggml_scale_bias(ctx, row, 1.f, 1.f);
-                runner_ctx->expand_graph(row);
-                return ggml_mul(ctx, part, row);
-            };
+        struct Modulation {
+            ggml_tensor* target;
+            ggml_tensor* prefix;
+        };
+        using Modulations = std::array<Modulation, 4>;
+
+        static ggml_tensor* modulate(GGMLRunnerContext* runner_ctx, ggml_tensor* x, const Modulation& params, int64_t prefix_length) {
+            auto ctx = runner_ctx->ggml_ctx;
             if (prefix_length == 0) {
-                return apply(x, rows[0]);
+                return ggml_mul(ctx, x, params.target);
             }
-            auto target = apply(ggml_ext_slice(runner_ctx, x, 1, prefix_length, x->ne[1]), rows[0]);
-            auto prefix = apply(ggml_ext_slice(runner_ctx, x, 1, 0, prefix_length), rows[1]);
+            auto target = ggml_mul(ctx, ggml_ext_slice(runner_ctx, x, 1, prefix_length, x->ne[1]), params.target);
+            auto prefix = ggml_mul(ctx, ggml_ext_slice(runner_ctx, x, 1, 0, prefix_length), params.prefix);
             return ggml_concat(ctx, prefix, target, 1);
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, const std::vector<ggml_tensor*>& modulation, ggml_tensor* pe, const QwenImage21Layout& layout, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache) {
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, const Modulations& modulation, ggml_tensor* pe, const QwenImage21Layout& layout, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache) {
             const int64_t prefix_length = cache.mode == QwenImage21PrefixCache::Mode::REUSE ? 0 : layout.prefix_length;
             auto h                      = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm1"])->forward(ctx, x);
             h                           = modulate(ctx, h, modulation[0], prefix_length);
             h                           = std::dynamic_pointer_cast<QwenImage21Attention>(blocks["attn"])->forward(ctx, h, pe, layout.segments, masks, cache);
-            x                           = ggml_add(ctx->ggml_ctx, x, modulate(ctx, h, modulation[1], prefix_length, true));
+            x                           = ggml_add(ctx->ggml_ctx, x, modulate(ctx, h, modulation[1], prefix_length));
             h                           = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm2"])->forward(ctx, x);
             h                           = modulate(ctx, h, modulation[2], prefix_length);
             auto fused                  = blocks.find("img_mlp.gate_up");
@@ -299,7 +301,7 @@ namespace Qwen {
                 h         = ggml_swiglu_split(ctx->ggml_ctx, gate, h);
             }
             h = std::dynamic_pointer_cast<Linear>(blocks["img_mlp.out"])->forward(ctx, h);
-            return ggml_add(ctx->ggml_ctx, x, modulate(ctx, h, modulation[3], prefix_length, true));
+            return ggml_add(ctx->ggml_ctx, x, modulate(ctx, h, modulation[3], prefix_length));
         }
     };
 
@@ -329,8 +331,19 @@ namespace Qwen {
             time = ggml_silu(ctx->ggml_ctx, time);
             sd::ggml_graph_cut::mark_graph_cut(time, "qwen_image_2_1.prelude", "time");
             auto modulation = std::dynamic_pointer_cast<Linear>(blocks["modulation.1"])->forward(ctx, time);
-            sd::ggml_graph_cut::mark_graph_cut(modulation, "qwen_image_2_1.prelude", "modulation");
-            auto mod           = ggml_ext_chunk(ctx, modulation, 4, 0);
+            QwenImage21TransformerBlock::Modulations mod;
+            auto parts = ggml_ext_chunk(ctx, modulation, int(mod.size()), 0, false);
+            for (size_t i = 0; i < mod.size(); ++i) {
+                auto rows    = ggml_ext_chunk(ctx, parts[i], 2, 1, false);
+                auto prepare = [&](ggml_tensor* row, const char* name) {
+                    auto value = i % 2 ? ggml_tanh(ctx->ggml_ctx, row) : ggml_scale_bias(ctx->ggml_ctx, row, 1.f, 1.f);
+                    sd::ggml_graph_cut::mark_graph_cut(value, "qwen_image_2_1.prelude", name + std::to_string(i));
+                    ctx->expand_graph(value);
+                    return value;
+                };
+                mod[i].target = prepare(rows[0], "target_modulation");
+                mod[i].prefix = cache.mode != QwenImage21PrefixCache::Mode::REUSE && layout.prefix_length ? prepare(rows[1], "prefix_modulation") : nullptr;
+            }
             auto img_in        = std::dynamic_pointer_cast<Linear>(blocks["img_in"]);
             ggml_tensor* joint = nullptr;
             if (cache.mode == QwenImage21PrefixCache::Mode::REUSE) {

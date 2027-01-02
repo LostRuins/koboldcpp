@@ -314,6 +314,12 @@ conversion scratch share that budget. The 512 MiB batch target applies to
 weight data. A larger tensor can occupy one batch. Model reads never
 reserve device memory or evict weights.
 
+For BF16 weights loaded into FP16 host storage, the reader uses the
+destination as its input buffer. Both formats occupy two bytes per element.
+The reader converts each chunk through a 4 KiB FP32 buffer before overwriting
+that chunk. Prefetch planning uses the same eligibility check and scratch
+size, so the conversion budget stays bounded even for large weights.
+
 The execution thread authorizes paths and snapshots file metadata.
 It marks a target as planned only after queuing the first batch, so a later
 attempt can retry if no batch fit. Batches share detached loaders within a plan.
@@ -513,6 +519,16 @@ allocations. If it fits, the runner accounts for it alongside the tile
 canvas and frees it after the decode. Otherwise each projection packs
 its weights in graph scratch.
 The cache is skipped for temporal tiling and active weight adapters.
+
+Streaming VAE decoders start with an empty history. For a multi-chunk GPU
+decode without a weight adapter, a shape-only pass stages the first
+chunk's history and measures the next chunk. On one device, a larger
+single-buffer workspace can be reserved before the first chunk if it
+fits the current budget. Segmented execution keeps its own sizing.
+When a Vulkan workspace spans multiple buffers, their individual sizes
+can change between chunks. The runner releases the smaller workspace
+after readback and allows up to 100 ms for the driver to report the
+freed memory before allocating its replacement.
 
 For a single scheduler split that writes all outputs directly into the
 graph-cut cache, the CPU can submit the next segment before the GPU

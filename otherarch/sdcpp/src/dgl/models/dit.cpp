@@ -424,6 +424,8 @@ namespace sd::dgl::models {
             params.extra = MiniMaxH3DiffusionExtra{present(condition.c_token_types), present(condition.c_position_ids),
                                                    present(condition.c_ref_audios), present(condition.c_reference_blocks),
                                                    options.audio_length, options.video_sigma_shift, options.audio_sigma_shift, step.target_sigma, step.prefix_id};
+        } else if (version() == VERSION_KREA2) {
+            params.extra = Krea2DiffusionExtra{step.prefix_id};
         } else if (sd_version_is_ltxav(version())) {
             params.extra = LTXAVDiffusionExtra{nullptr, present(audio_time), options.audio_length, options.fps,
                                                present(options.video_positions), first(condition.extra_c_crossattns), present(step.mask)};

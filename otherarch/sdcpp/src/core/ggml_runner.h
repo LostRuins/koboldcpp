@@ -96,6 +96,8 @@ struct GGMLRunnerContext {
     std::function<void(const std::string&, ggml_tensor*)> cache_tensor;
     std::function<void(ggml_tensor*, const void*)> set_backend_tensor_data;
     std::map<std::pair<ggml_tensor*, int>, ggml_tensor*> int8_convrot_cache;
+    ggml_tensor* last_i8_ffn               = nullptr;
+    ggml_tensor* last_f16_projection_input = nullptr;
     // Attention mask -> its F16 copy and block classes for the quantized attention kernels.
     std::map<std::pair<ggml_tensor*, int>, std::pair<ggml_tensor*, ggml_tensor*>> sage_mask_cache;
 

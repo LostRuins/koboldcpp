@@ -749,8 +749,7 @@ public:
         }
 
         // out
-        h = out_0->forward(ctx, h);
-        h = ggml_silu_inplace(ctx->ggml_ctx, h);
+        h = out_0->forward(ctx, h, true);
         h = out_2->forward(ctx, h);
         ggml_set_name(h, "bench-end");
         return h;  // [N, out_channels, h, w]

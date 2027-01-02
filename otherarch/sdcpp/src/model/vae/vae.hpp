@@ -144,10 +144,11 @@ protected:
 
     static inline void scale_tensor_to_0_1(sd::Tensor<float>* tensor) {
         GGML_ASSERT(tensor != nullptr);
-        for (int64_t i = 0; i < tensor->numel(); ++i) {
-            float value  = ((*tensor)[i] + 1.0f) * 0.5f;
-            (*tensor)[i] = std::max(0.0f, std::min(1.0f, value));
-        }
+        auto* data = tensor->data();
+        sd::tensor_for_each(tensor->numel(), [&](int64_t i) {
+            float value = (data[i] + 1.0f) * 0.5f;
+            data[i]     = std::max(0.0f, std::min(1.0f, value));
+        });
     }
 
     sd::Tensor<float> tiled_compute(const sd::Tensor<float>& input,
@@ -382,10 +383,12 @@ public:
         const auto& input = x;
         sd::Tensor<float> output;
 
+        const bool stream_output = tile_decoder == TileDecoder::Streaming && input.dim() == 5 &&
+                                   (packed || tiling_params.temporal_tiling);
+        if (auto_end && tile_decoder != TileDecoder::None && (tiling_params.enabled || stream_output) &&
+            decode_tiled_gpu(n_threads, input, tiling_params, circular_x, circular_y, silent, output, packed) != TileDecodeStatus::Fallback)
+            return output;
         if (tiling_params.enabled) {
-            if (auto_end && tile_decoder != TileDecoder::None &&
-                decode_tiled_gpu(n_threads, input, tiling_params, circular_x, circular_y, silent, output, packed) != TileDecodeStatus::Fallback)
-                return output;
             const int scale_factor = get_scale_factor();
             int64_t W              = input.shape()[0] * scale_factor;
             int64_t H              = input.shape()[1] * scale_factor;
@@ -450,7 +453,7 @@ struct FakeVAE : public VAE {
             std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
         : VAE(version, backend, "", weight_manager) {}
 
-    int get_encoder_output_channels(int input_channels) {
+    int get_encoder_output_channels(int input_channels) override {
         return input_channels;
     }
 

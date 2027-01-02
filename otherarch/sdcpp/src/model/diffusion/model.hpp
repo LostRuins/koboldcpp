@@ -102,6 +102,10 @@ struct MiniMaxH3DiffusionExtra {
     uint64_t prefix_id                                            = 0;
 };
 
+struct Krea2DiffusionExtra {
+    uint64_t prefix_id = 0;
+};
+
 struct MiniT2IDiffusionExtra {
     const sd::Tensor<float>* mask = nullptr;
 };
@@ -153,6 +157,7 @@ using DiffusionExtraParams = std::variant<std::monostate,
                                           HiDreamO1DiffusionExtra,
                                           LTXAVDiffusionExtra,
                                           MiniMaxH3DiffusionExtra,
+                                          Krea2DiffusionExtra,
                                           MiniT2IDiffusionExtra,
                                           SenseNovaU1DiffusionExtra,
                                           HunyuanVideoDiffusionExtra,

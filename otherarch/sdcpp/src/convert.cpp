@@ -11,6 +11,7 @@
 #include <regex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "core/ggml_extend_backend.h"
@@ -27,6 +28,8 @@ struct TensorExportInfo {
     TensorStorage storage;
     ggml_type type;
 };
+
+static constexpr uint64_t EXPORT_MEMORY_BUDGET = 1024ull * 1024ull * 1024ull;
 
 struct TensorExportJob {
     TensorExportInfo info;
@@ -183,8 +186,8 @@ static bool export_tensor_from_memory(const TensorExportInfo& info,
                        found->second->type,
                        out.data(),
                        info.type,
-                       (int)(storage.nelements() / storage.ne[0]),
-                       (int)storage.ne[0],
+                       storage.nelements() / storage.ne[0],
+                       storage.ne[0],
                        std::move(imatrix));
     }
     return true;
@@ -210,8 +213,7 @@ static bool stream_tensor_data(ModelLoader& model_loader,
     bool failed              = false;
     std::string failure;
 
-    const size_t memory_budget = 1024ull * 1024ull * 1024ull;
-    size_t reserved_bytes      = 0;
+    size_t reserved_bytes = 0;
 
     std::mutex work_mutex;
     std::mutex progress_mutex;
@@ -222,7 +224,7 @@ static bool stream_tensor_data(ModelLoader& model_loader,
     auto reserve_memory = [&](size_t bytes) -> bool {
         std::unique_lock<std::mutex> lock(work_mutex);
         memory_cv.wait(lock, [&]() {
-            return failed || reserved_bytes == 0 || reserved_bytes + bytes <= memory_budget;
+            return failed || reserved_bytes == 0 || reserved_bytes + bytes <= EXPORT_MEMORY_BUDGET;
         });
         if (failed) {
             return false;
@@ -362,6 +364,127 @@ static bool init_convert_path(ModelLoader& model_loader, const char* path, const
     return true;
 }
 
+static bool export_rows(ModelLoader& loader,
+                        const std::vector<TensorExportInfo>& tensors,
+                        const std::string& output_path,
+                        bool convert_name,
+                        int threads,
+                        std::string& error) {
+    if (!loader.validate_sources()) {
+        error = "input files changed before conversion";
+        return false;
+    }
+    const auto version = loader.get_sd_version();
+    const auto plans   = tensor_write_plans_from_export_infos(tensors, convert_name, version);
+    GGUFStreamingWriter writer;
+    if (!writer.write_metadata(output_path, plans, &error) ||
+        !preallocate_output_file(output_path, writer.file_size(), &error))
+        return false;
+
+    std::mutex mutex;
+    size_t index     = 0;
+    int64_t next_row = 0;
+    std::shared_ptr<std::vector<float>> importance;
+    std::vector<std::thread> workers;
+    auto worker = [&]() {
+        try {
+            std::fstream output(std::filesystem::u8path(output_path), std::ios::in | std::ios::out | std::ios::binary);
+            output.exceptions(std::ios::badbit | std::ios::failbit);
+            std::ifstream input;
+            input.exceptions(std::ios::badbit | std::ios::failbit);
+            size_t source = SIZE_MAX;
+            std::vector<uint8_t> raw, packed;
+            std::vector<float> values;
+            for (;;) {
+                size_t i;
+                int64_t row, count;
+                std::shared_ptr<std::vector<float>> im;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (!error.empty() || index == tensors.size())
+                        break;
+                    i             = index;
+                    const auto& w = tensors[i].storage;
+                    if (!next_row) {
+                        importance = std::make_shared<std::vector<float>>(get_imatrix_collector().get_values(convert_tensor_name(w.name, version)));
+                        if (!importance->empty() && importance->size() != size_t(w.ne[0]) && importance->size() != size_t(w.ne[0] * w.ne[2]))
+                            throw std::runtime_error("invalid importance matrix for " + w.name);
+                        LOG_INFO("converting %zu/%zu %s", i + 1, tensors.size(), w.name.c_str());
+                    }
+                    im = importance;
+                    // Bound per-worker FP32 scratch to 4 MiB and never cross a matrix boundary.
+                    constexpr int64_t max_elements = (4 << 20) / sizeof(float);
+                    row                            = next_row;
+                    count                          = std::min(w.ne[1] - row % w.ne[1], std::max<int64_t>(1, max_elements / w.ne[0]));
+                    next_row += count;
+                    if (next_row == w.nelements() / w.ne[0]) {
+                        next_row = 0;
+                        ++index;
+                    }
+                }
+                const auto& w = tensors[i].storage;
+                if (source != w.file_index) {
+                    if (input.is_open())
+                        input.close();
+                    source = w.file_index;
+                    input.open(std::filesystem::u8path(loader.physical_path(source)), std::ios::binary);
+                }
+                const int64_t cols  = w.ne[0];
+                const size_t stride = ggml_row_size(w.type, cols);
+                raw.resize(count * stride);
+                input.seekg(w.offset + row * stride);
+                input.read(reinterpret_cast<char*>(raw.data()), raw.size());
+                const auto type         = tensors[i].type;
+                const size_t dst_stride = ggml_row_size(type, cols);
+                if (type != w.type) {
+                    values.resize(count * cols);
+                    convert_tensor(raw.data(), w.type, values.data(), GGML_TYPE_F32, count, cols);
+                    std::vector<float> weights;
+                    if (!im->empty()) {
+                        auto start = im->begin() + (im->size() == size_t(cols) ? 0 : (row / w.ne[1]) * cols);
+                        weights.assign(start, start + cols);
+                    }
+                    packed.resize(count * dst_stride);
+                    convert_tensor(values.data(), GGML_TYPE_F32, packed.data(), type, count, cols, std::move(weights));
+                }
+                std::string message;
+                if (!writer.write_range(output, i, row * dst_stride, type == w.type ? raw.data() : packed.data(), count * dst_stride, &message))
+                    throw std::runtime_error(message);
+            }
+            output.close();
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (error.empty())
+                error = e.what();
+        }
+    };
+    const int n = threads > 0 ? threads : std::max(1, sd_get_num_physical_cores());
+    try {
+        for (int i = 1; i < n; ++i)
+            workers.emplace_back(worker);
+    } catch (const std::system_error&) {
+        LOG_WARN("continuing conversion with %zu threads", workers.size() + 1);
+    }
+    worker();
+    for (auto& thread : workers)
+        thread.join();
+    if (error.empty() && !loader.validate_sources())
+        error = "input files changed during conversion";
+    return error.empty();
+}
+
+static bool should_export_rows(const std::vector<TensorExportInfo>& tensors) {
+    bool exceeds_budget = false;
+    for (const auto& t : tensors) {
+        auto& w = t.storage;
+        if (w.index_in_zip >= 0 || w.n_dims > 3 || w.nelements() <= 0 || w.is_f64 || w.is_f8_e4m3 || w.is_f8_e5m2 ||
+            (w.type != GGML_TYPE_F32 && w.type != GGML_TYPE_BF16 && w.type != GGML_TYPE_F16))
+            return false;
+        exceeds_budget |= static_cast<uint64_t>(w.nbytes()) > EXPORT_MEMORY_BUDGET;
+    }
+    return exceeds_budget;
+}
+
 static bool export_loaded_model(ModelLoader& model_loader,
                                 const char* output_path,
                                 sd_type_t output_type,
@@ -376,7 +499,12 @@ static bool export_loaded_model(ModelLoader& model_loader,
     std::vector<TensorExportInfo> tensors;
     bool success = collect_tensors_for_export(model_loader, type, type_rules, tensors);
     std::string error;
-    if (success) {
+    if (success && !mem && !output_is_safetensors && should_export_rows(tensors)) {
+        std::sort(tensors.begin(), tensors.end(), [](const auto& a, const auto& b) {
+            return std::tie(a.storage.file_index, a.storage.offset) < std::tie(b.storage.file_index, b.storage.offset);
+        });
+        success = export_rows(model_loader, tensors, output_path, convert_name, n_threads, error);
+    } else if (success) {
         std::unique_ptr<StreamingModelWriter> writer;
         if (output_is_safetensors) {
             writer = std::make_unique<SafetensorsStreamingWriter>();

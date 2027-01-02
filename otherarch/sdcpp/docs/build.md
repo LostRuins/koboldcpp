@@ -311,6 +311,16 @@ cmake .. -DSD_VULKAN=ON
 cmake --build . --config Release
 ```
 
+INT8 models require a `glslc` that supports `GL_EXT_integer_dot_product`.
+Ubuntu 24.04 packages shaderc 2023.8, which does not. CMake then warns that
+INT8 projections will run on the CPU, which is much slower. Use `glslc` from a
+recent Vulkan SDK in a fresh build directory instead:
+
+```shell
+cmake -B build -DSD_VULKAN=ON -DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK/bin/glslc"
+cmake --build build --config Release
+```
+
 [SageAttention and INT8 attention](guides/sage_attention.md#vulkan) require
 patched GGML, a `glslc` with `GL_KHR_cooperative_matrix` support and a compatible
 GPU driver. Native FP8 also requires `GL_EXT_float_e4m3` in `glslc` and

@@ -429,28 +429,38 @@ namespace MiniMaxH3VAE {
                              ggml_tensor* pe,
                              const SolAttentionPlan::Inputs* sol,
                              int64_t rows_per_chunk) {
-            auto norm1  = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
-            auto attn   = std::dynamic_pointer_cast<DecoderAttention>(blocks["attn"]);
-            auto norm2  = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
-            auto ff     = std::dynamic_pointer_cast<DecoderFeedForward>(blocks["ff"]);
-            x           = ggml_add(ctx->ggml_ctx,
-                                   x,
-                                   ggml_mul(ctx->ggml_ctx,
-                                            attn->forward(ctx, x, pe, *norm1, sol),
-                                            params["scale1"]));
-            auto finish = [&](ggml_tensor* rows) {
-                auto update = ff->forward(ctx, norm2->forward(ctx, rows));
+            auto norm1   = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
+            auto attn    = std::dynamic_pointer_cast<DecoderAttention>(blocks["attn"]);
+            auto norm2   = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
+            auto ff      = std::dynamic_pointer_cast<DecoderFeedForward>(blocks["ff"]);
+            x            = ggml_add(ctx->ggml_ctx,
+                                    x,
+                                    ggml_mul(ctx->ggml_ctx,
+                                             attn->forward(ctx, x, pe, *norm1, sol),
+                                             params["scale1"]));
+            auto project = [&](ggml_tensor* rows) {
+                return ff->forward(ctx, norm2->forward(ctx, rows));
+            };
+            auto finish = [&](ggml_tensor* rows, ggml_tensor* update) {
                 return ggml_add(ctx->ggml_ctx, rows, ggml_mul(ctx->ggml_ctx, update, params["scale2"]));
             };
             if (rows_per_chunk == 0 || x->ne[1] <= rows_per_chunk) {
-                return finish(x);
+                return finish(x, project(x));
             }
             // Normalize and update each independent chunk before writing it to the layer output.
             auto output = ggml_new_tensor_2d(ctx->ggml_ctx, x->type, x->ne[0], x->ne[1]);
             for (int64_t row = 0; row < x->ne[1]; row += rows_per_chunk) {
-                auto input   = ggml_ext_slice(ctx, x, 1, row, std::min(row + rows_per_chunk, x->ne[1]), false);
-                auto indices = ggml_ext_slice(ctx, sol->row_ids, 0, row, std::min(row + rows_per_chunk, x->ne[1]), false);
-                output       = ggml_set_rows(ctx->ggml_ctx, output, finish(input), indices);
+                const int64_t end = std::min(row + rows_per_chunk, x->ne[1]);
+                auto input        = ggml_ext_slice(ctx, x, 1, row, end, false);
+                auto update       = project(input);
+                // A fused FFN can tile internally. Check the full shape too before dropping the slices.
+                if (row == 0 && update == ctx->last_i8_ffn && !ctx->weight_adapter) {
+                    auto full = project(x);
+                    if (full == ctx->last_i8_ffn)
+                        return finish(x, full);
+                }
+                auto indices = ggml_ext_slice(ctx, sol->row_ids, 0, row, end, false);
+                output       = ggml_set_rows(ctx->ggml_ctx, output, finish(input, update), indices);
                 ctx->expand_graph(output);
             }
             return output;

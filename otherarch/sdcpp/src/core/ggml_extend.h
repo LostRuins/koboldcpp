@@ -262,7 +262,8 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* w,
                                  ggml_tensor* b,
                                  int num_groups = 32,
-                                 float eps      = 1e-6f);
+                                 float eps      = 1e-6f,
+                                 bool silu      = false);
 
 ggml_tensor* ggml_ext_timestep_embedding(GGMLRunnerContext* runner_ctx,
                                          ggml_tensor* timesteps,

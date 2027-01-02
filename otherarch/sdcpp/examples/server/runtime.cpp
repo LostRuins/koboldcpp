@@ -397,10 +397,17 @@ std::string SDSvrParams::to_string() const {
 }
 
 void refresh_lora_cache(ServerRuntime& rt) {
+    // The catalog accepts LoRA symlinks whose target stays inside the model root
+    // (model_catalog.cpp); mirror that boundary here so such files are loadable.
+    struct LoraDirectory {
+        ModelRoot directory;
+        std::filesystem::path containment_root;
+    };
     std::vector<LoraEntry> new_cache;
-    std::vector<ModelRoot> directories;
+    std::vector<LoraDirectory> directories;
     if (!rt.ctx_params->lora_model_dir.empty()) {
-        directories.push_back(make_model_root(fs::u8path(rt.ctx_params->lora_model_dir), true));
+        const auto lora_root = make_model_root(fs::u8path(rt.ctx_params->lora_model_dir), true);
+        directories.push_back({lora_root, lora_root.path});
     } else {
         for (const auto& root : get_model_roots(*rt.svr_params)) {
             try {
@@ -410,7 +417,7 @@ void refresh_lora_cache(ServerRuntime& rt) {
                         LOG_WARN("LoRA directory escapes model directory: %s", paths[i].u8string().c_str());
                         continue;
                     }
-                    directories.push_back(make_model_root(paths[i], root.primary && lower_ascii(paths[i].filename().u8string()) == "loras"));
+                    directories.push_back({make_model_root(paths[i], root.primary && lower_ascii(paths[i].filename().u8string()) == "loras"), root.path});
                 }
             } catch (const std::exception& e) {
                 LOG_WARN("error while finding LoRA directories in %s: %s", root.label.c_str(), e.what());
@@ -419,14 +426,15 @@ void refresh_lora_cache(ServerRuntime& rt) {
     }
     std::set<std::string> seen;
     std::map<std::string, size_t> names;
-    for (const auto& directory : directories) {
+    for (const auto& lora_dir : directories) {
+        const auto& directory = lora_dir.directory;
         try {
             if (!fs::exists(directory.path))
                 continue;
             for (fs::recursive_directory_iterator it(directory.path), end; it != end; ++it) {
                 std::error_code ec;
                 const auto canonical = fs::canonical(it->path(), ec);
-                if (ec || !model_path_inside(directory.path, canonical)) {
+                if (ec || !model_path_inside(lora_dir.containment_root, canonical)) {
                     it.disable_recursion_pending();
                     LOG_WARN("skipping inaccessible LoRA or path outside LoRA directory: %s", it->path().u8string().c_str());
                     continue;
@@ -441,7 +449,7 @@ void refresh_lora_cache(ServerRuntime& rt) {
                 entry.path         = directory.primary ? relative : directory.id + "/" + relative;
                 entry.fullpath     = it->path().u8string();
                 entry.display_path = relative;
-                entry.root         = directory.path;
+                entry.root         = lora_dir.containment_root;
                 ++names[relative];
                 new_cache.push_back(std::move(entry));
             }

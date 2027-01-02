@@ -15,6 +15,10 @@
 namespace sd {
     struct MeasurementGraph {
         ggml_context* context = nullptr;
+        ggml_cgraph* graph    = nullptr;
+        size_t capacity       = 0;
+        size_t bytes          = 0;
+        size_t host_bytes     = 0;
         std::map<std::pair<ggml_backend_t, const void*>, ggml_backend_buffer_t> external_buffers;
 
         ~MeasurementGraph() {
@@ -88,6 +92,8 @@ namespace sd {
         if (measurement.buffers.empty()) {
             return false;
         }
+        if (reservation_ && measurement.buffers.front().bytes >= reservation_->bytes)
+            reservation_.reset();
         GGML_ASSERT(peak_scheduler_bytes_.empty() || peak_scheduler_bytes_.size() == measurement.buffers.size());
         // The reported size includes per-graph scratch, which can shrink while the scheduler is retained.
         for (size_t i = 0; i < peak_scheduler_bytes_.size(); ++i) {
@@ -120,6 +126,18 @@ namespace sd {
     AllocStatus ComputeWorkspace::allocate(ggml_cgraph* graph, const Measurement& measurement, const AssignNodes& assign_nodes, const CheckHostMemory& ensure_host_memory) {
         GGML_ASSERT(!active_);
         const size_t capacity = static_cast<size_t>(ggml_graph_n_nodes(graph) + ggml_graph_n_leafs(graph)) + 8;
+        auto reservation      = std::move(reservation_);
+        // Keep the shadow graph alive until allocation replaces the scheduler's reserve plan.
+        if (reservation && !scheduler_ && measurement.buffers.front().bytes == reservation->bytes &&
+            (!ensure_host_memory || ensure_host_memory(reservation->host_bytes, false))) {
+            const auto required = std::max(capacity, reservation->capacity);
+            scheduler_          = make_scheduler(required, ensure_host_memory);
+            if (scheduler_ && ggml_backend_sched_reserve(scheduler_, reservation->graph)) {
+                scheduler_capacity_ = required;
+            } else if (!release_scheduler()) {
+                return AllocStatus::Failed;
+            }
+        }
         if (scheduler_ == nullptr || capacity > scheduler_capacity_) {
             if (scheduler_ != nullptr) {
                 LOG_DEBUG("releasing workspace to grow scheduler capacity from %zu to %zu tensors", scheduler_capacity_, capacity);
@@ -164,13 +182,18 @@ namespace sd {
         return AllocStatus::Success;
     }
 
+    size_t ComputeWorkspace::planned_bytes() const {
+        return reservation_ ? reservation_->bytes : 0;
+    }
+
     ComputeWorkspace::Measurement ComputeWorkspace::measure(
         ggml_cgraph* graph,
         const std::function<ggml_backend_t(const ggml_tensor*)>& external_backend,
         const AssignNodes& assign_nodes,
         bool cache_measurement,
         bool reuse_scheduler,
-        const CheckHostMemory& ensure_host_memory) {
+        const CheckHostMemory& ensure_host_memory,
+        bool plan_workspace) {
         std::vector<const ggml_tensor*> tensors;
         std::unordered_set<const ggml_tensor*> seen;
         auto visit = [&](const ggml_tensor* tensor) {
@@ -253,14 +276,17 @@ namespace sd {
             *copy          = *tensor;
             copies[tensor] = copy;
         }
+        auto map_sources = [&](const ggml_tensor* source, ggml_tensor* copy) {
+            for (int i = 0; i < GGML_MAX_SRC; ++i) {
+                copy->src[i] = source->src[i] == nullptr ? nullptr : copies.at(source->src[i]);
+            }
+        };
         uintptr_t next_address = 1;
         for (const auto& entry : copies) {
             auto source    = entry.first;
             auto copy      = entry.second;
             copy->view_src = source->view_src == nullptr ? nullptr : copies.at(source->view_src);
-            for (int i = 0; i < GGML_MAX_SRC; ++i) {
-                copy->src[i] = source->src[i] == nullptr ? nullptr : copies.at(source->src[i]);
-            }
+            map_sources(source, copy);
             auto external = external_backend(source);
             if (external != nullptr && source->view_src == nullptr) {
                 // Preserve distinct external allocations so overlap checks do not invent aliases.
@@ -338,6 +364,17 @@ namespace sd {
         }
         // Reserve releases the previous plans, which can refer to the previous graph.
         measurement->graph = std::move(shadow);
+        if (plan_workspace && !scheduler_ && !reuse_scheduler && extra_backends_.empty() && !sd_backend_is_cpu(backend_) &&
+            ggml_backend_sched_get_n_splits(scheduler) == 1 && ggml_backend_sched_get_buffer_size(scheduler, backend_) == 0) {
+            // Splitting can replace host inputs with copies owned by the measurement scheduler.
+            for (const auto& entry : copies)
+                map_sources(entry.first, entry.second);
+            reservation_             = std::move(measurement->graph);
+            reservation_->graph      = copy_graph;
+            reservation_->capacity   = graph_size;
+            reservation_->bytes      = sizes[0];
+            reservation_->host_bytes = sizes[1];
+        }
         Measurement result;
         result.buffers.push_back({backend_, sizes[0]});
 #ifndef SD_USE_UPSTREAM_GGML
@@ -399,6 +436,7 @@ namespace sd {
             return false;
         }
         scheduler_capacity_ = 0;
+        reservation_.reset();
         measurement_.reset();
         measurement_cache_ = {};
         return true;

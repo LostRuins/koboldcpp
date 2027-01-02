@@ -8,6 +8,13 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_runner.h"
+#ifndef SD_USE_UPSTREAM_GGML
+#include "core/vae_fusion.h"
+#endif
+
+#if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
+#include "core/vulkan/projection.hpp"
+#endif
 
 ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
     auto ctx = runner_ctx->ggml_ctx;
@@ -247,6 +254,10 @@ ggml_tensor* ggml_ext_linear(GGMLRunnerContext* runner_ctx,
         auto* result = ggml_mul_mat(ctx, w, input);
         if (force_prec_f32)
             ggml_prec_set_acc(result, GGML_PREC_F32);
+#if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
+        if ((input->op == GGML_OP_ADD || input->op == GGML_OP_RESHAPE || input->op == GGML_OP_GLU) && sd_backend_is(runner_ctx->backend, "Vulkan"))
+            sd_vulkan_bf16::share_projection_input(ctx, runner_ctx->backend, result, runner_ctx->last_f16_projection_input);
+#endif
         return result;
     };
     if (x->ne[2] * x->ne[3] > 1024) {
@@ -263,7 +274,7 @@ ggml_tensor* ggml_ext_linear(GGMLRunnerContext* runner_ctx,
         x = ggml_ext_scale(runner_ctx, x, 1.f / scale);
     }
     if (b != nullptr) {
-        x = ggml_add_inplace(ctx, x, b);
+        x = ggml_add(ctx, x, b);
     }
     return x;
 }
@@ -612,11 +623,51 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
     };
     x = conv_with_fallback(runner_ctx, x, w, s1, p1, d1, direct, !force_prec_f32, conv);
 
+#ifndef SD_USE_UPSTREAM_GGML
+    if (backend && x->op == GGML_OP_CONV_3D && b && b->ne[0] == OC && scale == 1.f &&
+        s0 == 1 && s1 == 1 && s2 == 1 && d0 == 1 && d1 == 1 && d2 == 1 && p0 == 1 && p1 == 1 && p2 == 0) {
+        ggml_tensor* previous = nullptr;
+        if (auto* source = sd_depth_replicate_source(x->src[1], &previous)) {
+            sd_ggml_register_extensions(backend);
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA) || defined(GGML_USE_VULKAN)
+            const void* eps = nullptr;
+            if (auto* raw = sd_silu_pixel_norm_input(source, &eps)) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+                ggml_tensor* args[] = {raw, previous};
+                auto* packed        = ggml_ext_op_create(ctx, sd_ggml_norm_pack3d_op(), args, previous ? 2 : 1, eps);
+                if (packed && ggml_backend_supports_op(backend, packed)) {
+                    ggml_tensor* inputs[] = {w, packed, b};
+                    auto* norm            = ggml_ext_op_create(ctx, sd_ggml_conv3d_replicate_op(), inputs, 3, nullptr);
+                    if (norm && ggml_are_same_shape(norm, x) && ggml_backend_supports_op(backend, norm))
+                        return norm;
+                }
+#endif
+#if defined(GGML_USE_VULKAN)
+                ggml_tensor* inputs[] = {w, raw, b, previous};
+                auto* norm            = ggml_ext_op_create(ctx, sd_ggml_norm_conv3d_replicate_op(), inputs, previous ? 4 : 3, eps);
+                if (norm && ggml_are_same_shape(norm, x) && ggml_backend_supports_op(backend, norm))
+                    return norm;
+#endif
+            }
+#endif
+            ggml_tensor* inputs[] = {w, source, b, previous};
+            auto* fused           = ggml_ext_op_create(ctx, sd_ggml_conv3d_replicate_op(), inputs, previous ? 4 : 3, nullptr);
+            if (fused && ggml_are_same_shape(fused, x) && ggml_backend_supports_op(backend, fused))
+                return fused;
+        }
+    }
+#endif
+
     if (scale != 1.f) {
         x = ggml_ext_scale(runner_ctx, x, 1.f / scale);
     }
     if (b != nullptr) {
         b = ggml_reshape_4d(ctx, b, 1, 1, 1, b->ne[0]);  // [OC, 1, 1, 1]
+#if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
+        // An in-place write cannot start a Vulkan bias + residual or PixelNorm fusion.
+        if (x->op == GGML_OP_CONV_3D && sd_backend_is(backend, "Vulkan"))
+            return ggml_add(ctx, x, b);
+#endif
         x = ggml_add_inplace(ctx, x, b);
     }
     return x;
@@ -719,6 +770,15 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
     if (!supported_type(q) || !supported_type(k) || !supported_type(v)) {
         return nullptr;
     }
+#if defined(GGML_USE_VULKAN)
+    if (!skip_reshape && !sparse && sd_backend_is(runner_ctx->backend, "Vulkan")) {
+        auto* device = ggml_backend_get_device(runner_ctx->backend);
+        for (auto** input : {&q, &k, &v}) {
+            if (sd_vulkan_bf16::half_projection(device, *input))
+                *input = ggml_cast(ctx, *input, GGML_TYPE_F16);
+        }
+    }
+#endif
     // Views [d_head, tokens, heads, N].
     ggml_tensor *q_in, *k_in, *v_in;
     if (!skip_reshape) {
@@ -765,6 +825,25 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
         return nullptr;
     }
     return out;  // [N, L_q, n_head, d_head]
+}
+#endif
+
+#if (defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)) && !defined(SD_USE_UPSTREAM_GGML)
+static ggml_tensor* cast_attention_rows(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* rows) {
+    const bool concat = rows->op == GGML_OP_CONCAT && rows->op_params[0] == 1;
+    ggml_tensor* inputs[4];
+    for (int i = 0; i < (concat ? 2 : 1); ++i) {
+        auto* part = concat ? rows->src[i] : rows;
+        auto* get  = part->op == GGML_OP_RESHAPE ? part->src[0] : part;
+        if (get->op != GGML_OP_GET_ROWS || get->ne[0] != part->ne[0] || part->ne[3] != 1 ||
+            ((rows->flags | part->flags | get->flags) & GGML_TENSOR_FLAG_OUTPUT) ||
+            !ggml_is_matrix(get->src[0]) || !ggml_is_vector(get->src[1]) || !ggml_is_contiguous(get->src[1]))
+            return nullptr;
+        inputs[2 * i]     = get->src[0];
+        inputs[2 * i + 1] = ggml_reshape_2d(ctx, get->src[1], part->ne[1], part->ne[2]);
+    }
+    auto* result = ggml_ext_op_create(ctx, sd_ggml_gather_cast_op(), inputs, concat ? 4 : 2, nullptr);
+    return result && ggml_backend_supports_op(backend, result) ? result : nullptr;
 }
 #endif
 
@@ -823,7 +902,56 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     (void)sparse_exact_prefix;
 #endif
 
+    constexpr int64_t cuda_mma_min_head = 64;
     if (!skip_reshape) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA) || defined(GGML_USE_VULKAN)
+        // Keep batch separate from heads so flash attention writes token-major rows directly.
+        constexpr size_t flash_alignment = 16;
+        const auto query_layout          = reinterpret_cast<uintptr_t>(q->data) | q->view_offs | q->nb[1] | q->nb[2];
+#if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
+        const bool vulkan_rows = N > 1 && backend && sd_vulkan_attention::supports_direct_rows(ggml_backend_get_device(backend), d_head, L_q, L_k);
+#else
+        constexpr bool vulkan_rows = false;
+#endif
+        const bool direct_rows = vulkan_rows || sd_backend_is(backend, "ROCm") ||
+                                 (N > 1 && d_head >= cuda_mma_min_head && sd_backend_is(backend, "CUDA"));
+        if (attn_type != SDAttentionType::DEFAULT && !mask && kv_scale == 1.f && direct_rows &&
+            q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
+            query_layout % flash_alignment == 0 && d_head * sizeof(ggml_fp16_t) % flash_alignment == 0 &&
+            ggml_are_same_shape(k, v) && q->ne[2] == k->ne[2] && q->ne[3] == 1 && k->ne[3] == 1 &&
+            ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(v)) {
+            auto heads = [&](ggml_tensor* rows, int64_t count) {
+                return ggml_view_4d(ctx, rows, d_head, rows->ne[1], count, N, rows->nb[1], d_head * rows->nb[0], rows->nb[2], 0);
+            };
+            auto kv_heads = [&](ggml_tensor* rows) {
+                // Vulkan can transpose and narrow K/V in the same dispatch.
+                if (vulkan_rows) {
+#if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
+                    if (sd_vulkan_bf16::half_projection(ggml_backend_get_device(backend), rows))
+                        return heads(ggml_cast(ctx, rows, GGML_TYPE_F16), n_kv_head);
+#endif
+                    auto* packed = ggml_cast(ctx, heads(rows, n_kv_head), GGML_TYPE_F16);
+                    if (ggml_backend_supports_op(backend, packed))
+                        return packed;
+                }
+#if (defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)) && !defined(SD_USE_UPSTREAM_GGML)
+                if (auto* packed = cast_attention_rows(ctx, backend, rows))
+                    return heads(packed, n_kv_head);
+#endif
+                return heads(ggml_cast(ctx, rows, GGML_TYPE_F16), n_kv_head);
+            };
+            auto query = heads(q, n_head);
+            auto key   = kv_heads(k);
+            auto value = kv_heads(v);
+            auto out   = ggml_flash_attn_ext(ctx, query, key, value, nullptr, scale, 0.f, 0.f);
+            if (ggml_backend_supports_op(backend, out)) {
+                ggml_prec_set_acc(out, GGML_PREC_F32);
+                if (used_flash_attn)
+                    *used_flash_attn = true;
+                return ggml_reshape_3d(ctx, out, C, L_q, N);
+            }
+        }
+#endif
         q = ggml_reshape_4d(ctx, q, d_head, n_head, L_q, N);              // [N, L_q, n_head, d_head]
         q = ggml_ext_cont(runner_ctx, ggml_permute(ctx, q, 0, 2, 1, 3));  // [N, n_head, L_q, d_head]
         q = ggml_reshape_3d(ctx, q, d_head, L_q, n_head * N);             // [N * n_head, L_q, d_head]
@@ -838,14 +966,15 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     ggml_tensor* kqv = nullptr;
 
     auto build_kqv = [&](ggml_tensor* q_in, ggml_tensor* k_in, ggml_tensor* v_in, ggml_tensor* mask_in) -> ggml_tensor* {
-        const bool pad_head = d_head > 0 && d_head < 64 && q_in->ne[0] == d_head && k_in->ne[0] == d_head &&
+        const bool pad_head = d_head > 0 && d_head < cuda_mma_min_head && q_in->ne[0] == d_head && k_in->ne[0] == d_head &&
                               q_in->type == GGML_TYPE_F32 && k_in->type == GGML_TYPE_F32 &&
                               v_in->type == GGML_TYPE_F32 && sd_backend_supports_cuda_mma(backend);
         if (pad_head) {
             // CUDA FA MMA starts at 64 channels; keep the original head's attention scale.
-            q_in = ggml_pad(ctx, q_in, static_cast<int>(64 - d_head), 0, 0, 0);
-            k_in = ggml_pad(ctx, k_in, static_cast<int>(64 - d_head), 0, 0, 0);
-            v_in = ggml_pad(ctx, v_in, static_cast<int>(64 - d_head), 0, 0, 0);
+            const int padding = static_cast<int>(cuda_mma_min_head - d_head);
+            q_in              = ggml_pad(ctx, q_in, padding, 0, 0, 0);
+            k_in              = ggml_pad(ctx, k_in, padding, 0, 0, 0);
+            v_in              = ggml_pad(ctx, v_in, padding, 0, 0, 0);
         }
         if (kv_scale != 1.0f) {
             k_in = ggml_ext_scale(runner_ctx, k_in, kv_scale);
@@ -1089,9 +1218,9 @@ ggml_tensor* ggml_ext_layer_norm(GGMLRunnerContext* runner_ctx,
     auto ctx = runner_ctx->ggml_ctx;
     x        = ggml_norm(ctx, x, eps);
     if (w != nullptr) {
-        x = ggml_mul_inplace(ctx, x, w);
+        x = ggml_mul(ctx, x, w);
         if (b != nullptr) {
-            x = ggml_add_inplace(ctx, x, b);
+            x = ggml_add(ctx, x, b);
         }
     }
     return x;
@@ -1102,8 +1231,21 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* w,
                                  ggml_tensor* b,
                                  int num_groups,
-                                 float eps) {
+                                 float eps,
+                                 bool silu) {
     auto ctx = runner_ctx->ggml_ctx;
+#ifndef SD_USE_UPSTREAM_GGML
+    if (silu && runner_ctx->backend && w && b && x->ne[2] == w->ne[0] && ggml_is_contiguous(x)) {
+        // FrameNorm stores [width, height, frames, channels * batch].
+        auto* frames          = ggml_reshape_4d(ctx, x, x->ne[0], x->ne[1], 1, x->ne[2] * x->ne[3]);
+        ggml_tensor* inputs[] = {frames, w, b};
+        const SDVAEFrameNormParams params{num_groups, eps};
+        sd_ggml_register_extensions(runner_ctx->backend);
+        auto* fused = ggml_ext_op_create(ctx, sd_ggml_vae_frame_norm_op(), inputs, 3, &params);
+        if (fused && ggml_backend_supports_op(runner_ctx->backend, fused))
+            return ggml_reshape(ctx, fused, x);
+    }
+#endif
     if (ggml_n_dims(x) >= 3 && w != nullptr && b != nullptr) {
         w = ggml_reshape_4d(ctx, w, 1, 1, w->ne[0], 1);
         b = ggml_reshape_4d(ctx, b, 1, 1, b->ne[0], 1);
@@ -1114,7 +1256,7 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
         x = ggml_mul_inplace(ctx, x, w);
         x = ggml_add_inplace(ctx, x, b);
     }
-    return x;
+    return silu ? ggml_silu_inplace(ctx, x) : x;
 }
 
 ggml_tensor* ggml_ext_timestep_embedding(GGMLRunnerContext* runner_ctx,
@@ -1144,6 +1286,12 @@ ggml_tensor* ggml_ext_vec_concat(GGMLRunnerContext* runner_ctx, std::vector<ggml
 }
 
 #ifndef SD_USE_UPSTREAM_GGML
+#ifdef GGML_USE_HIP
+namespace sd_hip::wmma_i8 {
+    ggml_tensor* build_ffn(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* down, ggml_tensor*& previous);
+}
+#endif
+
 ggml_tensor* ggml_ext_mul_mat_i8_tensorwise(GGMLRunnerContext* runner_ctx,
                                             ggml_tensor* w,
                                             ggml_tensor* x,
@@ -1183,7 +1331,14 @@ ggml_tensor* ggml_ext_mul_mat_i8_tensorwise(GGMLRunnerContext* runner_ctx,
         inputs[count++] = codebook;
         inputs[count++] = relative_scale;
     }
-    return ggml_ext_op_create(ctx, sd_ggml_i8_op(), inputs, count, &attr);
+    auto* result = ggml_ext_op_create(ctx, sd_ggml_i8_op(), inputs, count, &attr);
+#ifdef GGML_USE_HIP
+    if (result && logical->op == GGML_OP_GLU && logical != x && runner_ctx->backend) {
+        sd_ggml_register_extensions(runner_ctx->backend);
+        result = sd_hip::wmma_i8::build_ffn(ctx, runner_ctx->backend, result, runner_ctx->last_i8_ffn);
+    }
+#endif
+    return result;
 }
 
 ggml_tensor* ggml_ext_quantize_i8_convrot(GGMLRunnerContext* runner_ctx, ggml_tensor* x, int group) {

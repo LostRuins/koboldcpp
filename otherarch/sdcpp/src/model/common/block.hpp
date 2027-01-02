@@ -140,8 +140,7 @@ public:
         }
 
         // in_layers
-        auto h = in_layers_0->forward(ctx, x);
-        h      = ggml_silu_inplace(ctx->ggml_ctx, h);
+        auto h = in_layers_0->forward(ctx, x, true);
         h      = in_layers_2->forward(ctx, h);  // [N, out_channels, h, w] if dims == 2 else [N, out_channels, t, h, w]
 
         // emb_layers
@@ -165,8 +164,7 @@ public:
         }
 
         // out_layers
-        h = out_layers_0->forward(ctx, h);
-        h = ggml_silu_inplace(ctx->ggml_ctx, h);
+        h = out_layers_0->forward(ctx, h, true);
         // dropout, skip for inference
         h = out_layers_3->forward(ctx, h);
 
@@ -546,9 +544,10 @@ public:
 
         x = norm->forward(ctx, x);
         if (use_linear) {
-            x = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 1, 2, 0, 3));  // [N, h, w, inner_dim]
-            x = ggml_reshape_3d(ctx->ggml_ctx, x, inner_dim, w * h, n);                // [N, h * w, inner_dim]
-            x = proj_in->forward(ctx, x);                                              // [N, inner_dim, h, w]
+            // Flatten the contiguous spatial axes first so backends can use a batched matrix transpose.
+            x = ggml_reshape_3d(ctx->ggml_ctx, x, w * h, x->ne[2], n);
+            x = ggml_cont(ctx->ggml_ctx, ggml_transpose(ctx->ggml_ctx, x));
+            x = proj_in->forward(ctx, x);  // [N, h * w, inner_dim]
         } else {
             x = proj_in->forward(ctx, x);                                              // [N, inner_dim, h, w]
             x = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 1, 2, 0, 3));  // [N, h, w, inner_dim]

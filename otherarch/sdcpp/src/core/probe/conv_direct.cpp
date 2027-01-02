@@ -66,7 +66,12 @@ bool sd_probe_conv_direct(ggml_backend_t backend, bool conv3d) {
         }
         if (sd_backend_is(backend, "Vulkan")) {
             std::vector<BackendProbeCase> cases;
-            for (const auto& shape : {std::pair<int, int>{32, 64}, {16, 128}}) {
+            std::vector<std::pair<int, int>> shapes{{32, 64}, {16, 128}};
+            // Include a 32x32x4 volume so launch latency doesn't dominate the
+            // Conv3D decision. Its FP16 im2col buffer fits in 27 MiB.
+            if (conv3d)
+                shapes.emplace_back(64, 128);
+            for (const auto& shape : shapes) {
                 BackendProbeCase test;
                 test.build = [conv3d, shape](BackendProbeGraph& graph, bool direct) {
                     build_conv_direct_probe(graph, conv3d, direct, shape.first, shape.second);

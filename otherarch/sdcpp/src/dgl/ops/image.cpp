@@ -5,6 +5,7 @@
 #include "dgl/ops/media_encoding.h"
 #include "dgl/ops/media_input.h"
 #include "dgl/ops/tensor.h"
+#include "runtime/preprocessing.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -414,10 +415,11 @@ namespace sd::dgl::ops {
         auto pixels       = make_tensor(SD_TENSOR_U8, std::move(shape));
         auto* data        = static_cast<uint8_t*>(pixels->mutable_data());
         const auto stride = pixels->bytes / size_t(frames);
-        for (int64_t i = 0; i < frames; ++i) {
-            std::unique_ptr<uint8_t, decltype(&std::free)> frame(tensor_to_sd_image(tensor, int(i)).data, std::free);
-            std::memcpy(data + stride * size_t(i), frame.get(), stride);
-        }
+        tensor_for_each(
+            frames, [&](int64_t i) {
+                preprocessing_tensor_frame_to_sd_image(tensor, int(i), data + stride * size_t(i));
+            },
+            1);
         return pixels;
     }
 }  // namespace sd::dgl::ops

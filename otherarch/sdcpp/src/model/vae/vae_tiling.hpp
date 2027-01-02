@@ -105,17 +105,46 @@ template <typename Fn>
 inline sd::Tensor<float> process_vae_temporal_tiles(const sd::Tensor<float>& input,
                                                     const VAETemporalTilePlan& plan,
                                                     Fn&& on_processing) {
-    sd::Tensor<float> output;
+    std::vector<sd::Tensor<float>> chunks;
+    chunks.reserve(plan.tiles.size());
+    int64_t frames = 0;
     for (const auto& tile : plan.tiles) {
         auto input_tile  = sd::ops::slice(input, 2, tile.start, tile.end);
         auto output_tile = on_processing(input_tile, tile);
         if (output_tile.empty()) {
             return {};
         }
-        output = output.empty() ? std::move(output_tile)
-                                : sd::ops::concat(output, output_tile, 2);
+        if (plan.tiles.size() == 1)
+            return output_tile;
+        if (output_tile.dim() < 3)
+            return {};
+        if (!chunks.empty()) {
+            auto shape = output_tile.shape();
+            shape[2]   = chunks.front().shape()[2];
+            if (shape != chunks.front().shape())
+                sd::tensor_throw_invalid_argument("Temporal tile outputs must match outside the frame dimension");
+        }
+        frames += output_tile.shape()[2];
+        chunks.push_back(std::move(output_tile));
     }
-    return output;
+    if (chunks.empty())
+        return {};
+
+    // Tiles may emit different frame counts. Join each channel once instead
+    // of recopying the entire decoded prefix when each new tile arrives.
+    auto shape          = chunks.front().shape();
+    const int64_t outer = chunks.front().numel() / (shape[0] * shape[1] * shape[2]);
+    shape[2]            = frames;
+    std::vector<float> data;
+    data.reserve(sd::tensor_numel(shape));
+    for (int64_t i = 0; i < outer; ++i) {
+        for (const auto& chunk : chunks) {
+            const auto count = chunk.numel() / outer;
+            const auto* src  = chunk.data() + i * count;
+            data.insert(data.end(), src, src + count);
+        }
+    }
+    return sd::Tensor<float>(std::move(shape), std::move(data));
 }
 
 inline float vae_temporal_weight(const VAETemporalTile& tile, int64_t frame, int64_t tile_frames, int64_t overlap_frames) {

@@ -81,9 +81,10 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
         (video && shape[3] > INT_MAX) || (video && tile_decoder == TileDecoder::Image))
         return TileDecodeStatus::Fallback;
 
-    int tw, th;
-    float factor;
-    if (!get_tile_sizes(tw, th, factor, tiling, shape[0], shape[1]))
+    const bool direct = !windows && !tiling.enabled;
+    int tw = static_cast<int>(shape[0]), th = static_cast<int>(shape[1]);
+    float factor = 0.f;
+    if (!direct && !get_tile_sizes(tw, th, factor, tiling, shape[0], shape[1]))
         return TileDecodeStatus::Fallback;
     const int w            = static_cast<int>(shape[0]);
     const int h            = static_cast<int>(shape[1]);
@@ -122,7 +123,10 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
     const auto xs                = sd_tiling_plan_axis(w, tw, factor, circular_x || circular_x_enabled);
     const auto ys                = sd_tiling_plan_axis(h, th, factor, circular_y || circular_y_enabled);
     const size_t plane           = size_t(w) * h * scale * scale;
-    const size_t window_elements = plane * colors * (stride + overlap);
+    const int64_t buffer_frames  = direct ? std::min(expected, int64_t(tokens) * time_scale) : stride + overlap;
+    const size_t window_elements = plane * colors * buffer_frames;
+    if (direct && (xs.size() != 1 || ys.size() != 1 || plane % 4 != 0))
+        return TileDecodeStatus::Fallback;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> tensors(ggml_init({7 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
     if (!tensors)
         return TileDecodeStatus::Fallback;
@@ -134,7 +138,7 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
                               channels, colors, scale_input, stride + overlap, 0, 0},
                              tile,
                              ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w, h, frames, channels),
-                             ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w * scale, h * scale, stride + overlap, colors),
+                             direct ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w * scale, h * scale, stride + overlap, colors),
                              overlap ? ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w * scale, h * scale, overlap, colors) : nullptr,
                              packed ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, window_elements / 4) : nullptr,
                              nullptr};
@@ -157,7 +161,7 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
                 fp32.squeeze_(2);
         }
     };
-    if (auto* recorder = sd::DryRun::active()) {
+    auto measure_tiles = [&](sd::DryRun* recorder) {
         struct DryTileScope {
             VAE& runner;
             sd::DryRun& recorder;
@@ -182,8 +186,15 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
                 return tile_graph(value, chunk);
             };
             if (!GGMLRunner::compute(get_graph, n_threads, false, true).has_value())
-                return TileDecodeStatus::Fallback;
+                return false;
+            if (recorder->plan_workspace && !chunk.first)
+                break;
         }
+        return true;
+    };
+    if (auto* recorder = sd::DryRun::active()) {
+        if (!measure_tiles(recorder))
+            return TileDecodeStatus::Fallback;
         resize_output(result, packed);
         return TileDecodeStatus::Success;
     }
@@ -233,6 +244,15 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
         ggml_backend_tensor_set(temporal_weights, weights.data(), 0, ggml_nbytes(temporal_weights));
     resize_output(fp32, packed ? &rgb : nullptr);
 
+    // The first chunk has no history. Size the shared workspace for the next chunk
+    // before the first allocation can become stranded in the device buffer pool.
+    if (streaming && chunks.tiles.size() > 1 && !runner_started() && !weight_adapter) {
+        if (!runner_start())
+            return TileDecodeStatus::Fallback;
+        sd::DryRun probe;
+        probe.plan_workspace = true;
+        measure_tiles(&probe);
+    }
     if (streaming)
         free_cache_ctx_and_buffer();
 
@@ -301,6 +321,28 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
                     offset += part.merge_frames;
                     weight_offset += part.merge_frames;
                 }
+                if (direct) {
+                    // Streaming chunks already exclude overlap. Read each channel into
+                    // its final frame range before the graph releases the output.
+                    const size_t start = part.frame_offset;
+                    if (n > buffer_frames)
+                        return true;
+                    if (packed) {
+                        part.canvas = output;
+                        part.stride = static_cast<int>(n);
+                        if (!ops->finish(runtime_backend, part, part.stride, true, true))
+                            return true;
+                        ggml_backend_tensor_get_async(runtime_backend, part.packed, rgb.data() + start * plane * colors, 0, n * plane * colors);
+                    } else {
+                        for (int c = 0; c < colors; ++c) {
+                            auto* dst = fp32.data() + (size_t(c) * total + start) * plane;
+                            ggml_backend_tensor_get_async(runtime_backend, output, dst, c * output->nb[3], n * plane * sizeof(float));
+                        }
+                    }
+                    ggml_backend_synchronize(runtime_backend);
+                    merged = true;
+                    return true;
+                }
                 merged = ops->merge(runtime_backend, part, x, y, output);
                 return true;
             };
@@ -321,6 +363,19 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
     };
 
     const int count = static_cast<int>(xs.size() * ys.size());
+    if (direct) {
+        const auto status = decode_tile(xs.front(), ys.front(), 0);
+        if (status != TileDecodeStatus::Success)
+            return status;
+        if (packed) {
+            *packed = std::move(rgb);
+        } else {
+            if (scale_input)
+                scale_tensor_to_0_1(&fp32);
+            result = std::move(fp32);
+        }
+        return TileDecodeStatus::Success;
+    }
     if (!silent) {
         LOG_VERBOSE("VAE decode tile size: %dx%d pixels (%dx%d latent)", tw * scale, th * scale, tw, th);
         LOG_VERBOSE("%s %s tiling: %d tiles per window, chunks per tile %zu, %.2f MiB workspace, %s output",

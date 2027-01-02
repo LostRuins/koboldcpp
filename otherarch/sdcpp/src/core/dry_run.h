@@ -49,6 +49,9 @@ namespace sd {
 
         static DryRun* active();
 
+        // Keep the measured graph for a one-time workspace reservation at execution.
+        bool plan_workspace = false;
+
         // An input backed by a caller-owned workspace that stays live during graph execution.
         struct ExternalInput {
             const ggml_tensor* tensor = nullptr;

@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <deque>
 #include <exception>
+#include <thread>
 #include <unordered_set>
 
 #include "core/dry_run.h"
@@ -457,8 +459,10 @@ namespace sd {
             return manager_->residency().ensure_host_memory(bytes, task_.weights, 0, require_available);
         };
         // Whole-graph probes can be much larger than any segment that will actually run.
-        return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device(),
-                                           external_outputs != nullptr, ensure_host_memory);
+        const auto* recorder      = dry_run ? DryRun::active() : nullptr;
+        const bool plan_workspace = recorder && recorder->plan_workspace;
+        return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device() && !plan_workspace,
+                                           external_outputs != nullptr, ensure_host_memory, plan_workspace);
     }
 
     std::vector<ExecutionSession::DryRunSegment> GraphExecution::measure_segments(ggml_cgraph* graph, const GraphCutPlan& plan) {
@@ -560,6 +564,16 @@ namespace sd {
 
     ComputeResult GraphExecution::dry_run(DryRun& recorder) {
         auto* graph = task_.graph;
+        if (recorder.plan_workspace) {
+            if (is_multi_device() || session_.segmented_compute_forced())
+                return {GGML_STATUS_ALLOC_FAILED, {}, {}, AllocStatus::DeviceAllocFailed};
+            // The first graph only needs to stage the history shapes.
+            if (session_.cache_.dry_run_inputs(dry_run_inputs_)) {
+                dry_run_inputs_.insert(recorder.external_input.tensor);
+                measure(graph, nullptr, true);
+            }
+            return {GGML_STATUS_SUCCESS, {}, {}, AllocStatus::Success};
+        }
         if (!assign_graph_cut_layer_split_backends(graph, true))
             return {};
         const auto params = collect_used_param_tensors(graph);
@@ -849,6 +863,10 @@ namespace sd {
                     cached_plan.full_graph_bytes_hint = segmented ? full_measurement.buffers.front().bytes : 0;
             }
         }
+        const size_t planned = session_.workspace_.planned_bytes();
+        const bool growing   = !segmented && planned > full_measurement.buffers.front().bytes;
+        // With multiple allocations, a larger total does not guarantee every chunk fits.
+        const bool multi_buffer = growing && planned > ggml_backend_get_max_size(session_.backend_);
         ggml_graph_cut::Plan monolithic_plan;
         if (!segmented) {
             monolithic_plan.segments.emplace_back();
@@ -1195,7 +1213,13 @@ namespace sd {
                 }
                 return fail_segment("output cache allocation");
             }
-            new_cache_bytes         = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
+            new_cache_bytes       = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
+            const size_t required = measurement.buffers.front().bytes;
+            if (growing && !multi_buffer &&
+                fits(memory_requests({{session_.backend_, planned}}, new_cache_bytes), weights.params(index), DeviceMemoryCheck::Inspect)) {
+                LOG_DEBUG("reserving %.2f MiB for subsequent graphs", planned / (1024.0 * 1024.0));
+                measurement.buffers.front().bytes = planned;
+            }
             auto ensure_host_memory = [&](size_t bytes, bool require_available) {
                 size_t device_commit = 0;
 #ifdef _WIN32
@@ -1213,6 +1237,7 @@ namespace sd {
             const auto allocated = session_.workspace_.allocate(
                 segment_graph, measurement, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) { pin_multi_device_nodes(scheduler, current); },
                 ensure_host_memory);
+            measurement.buffers.front().bytes = required;
             if (allocated != AllocStatus::Success) {
                 if (retry_or_record_failure(allocated)) {
                     continue;
@@ -1309,6 +1334,26 @@ namespace sd {
             session_.logged_segment_count_ = plan.segments.size();
         }
         segment_progress.finish();
+        if (multi_buffer && sd_backend_is(session_.backend_, "Vulkan")) {
+            // Vulkan can report the old buffers as resident well after destruction.
+            // Allow the same bounded reclamation interval as the residency manager.
+            auto device = ggml_backend_get_device(session_.backend_);
+            size_t available, total;
+            ggml_backend_dev_memory(device, &available, &total);
+            const auto target = std::min(total, add_bytes(available, session_.workspace_.bytes(session_.backend_)));
+            if (!session_.workspace_.release()) {
+                record_failure(AllocStatus::Failed);
+                return false;
+            }
+            sync_runtime_residency();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            while (std::chrono::steady_clock::now() < deadline) {
+                ggml_backend_dev_memory(device, &available, &total);
+                if (available >= target)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
         return true;
     }
 

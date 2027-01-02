@@ -17,8 +17,8 @@ void convert_tensor(void* src,
                     ggml_type src_type,
                     void* dst,
                     ggml_type dst_type,
-                    int nrows,
-                    int n_per_row,
+                    int64_t nrows,
+                    int64_t n_per_row,
                     std::vector<float> imatrix = {});
 
 class MmapWrapper;
@@ -122,6 +122,7 @@ public:
     uint64_t file_revision(FileId id) const;
     bool same_weight_file(FileId id, size_t index, const ModelLoader& other, FileId other_id, size_t other_index) const;
     std::string file_path(FileId id) const;
+    const std::string& physical_path(size_t index) const { return file_paths_.at(index); }
     std::map<std::string, std::string> file_metadata(FileId id) const;
     ModelLoader file_reader(FileId id, SDVersion version) const;
     String2TensorStorage file_tensors(FileId id) const;
