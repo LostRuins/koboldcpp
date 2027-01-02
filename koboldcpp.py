@@ -2583,7 +2583,8 @@ def generate(genparams, stream_flag=False):
     system_prefix = genparams.get('_system_prefix', "")
     if system_prefix and prompt.startswith(system_prefix) and (estimated_input_tokens < 0 or estimated_input_tokens + max_length > max_context_length):
         kept = memory + system_prefix
-        if token_count_text(kept, False) * 2 <= max_context_length - max_length:
+        kept_tokens = token_count_text(kept, False)
+        if 0 <= kept_tokens <= (max_context_length - max_length) // 2:
             inputs.memory = kept.encode("UTF-8")
             inputs.prompt = prompt[len(system_prefix):].encode("UTF-8")
 
