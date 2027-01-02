@@ -2762,6 +2762,11 @@ def continuous_batching_python_eligible(genparams, api_format):
     if genparams.get("negative_prompt"):
         utfprint("Batching disabled due to negative prompt",2)
         return False
+    images = genparams.get("images") or []
+    audio = genparams.get("audio") or []
+    if (images and not has_vision_support) or (audio and not has_audio_support):
+        utfprint("Batching disabled due to unsupported media",2)
+        return False
     if genparams.get("grammar_retain_state") or genparams.get("banned_tokens") or genparams.get("banned_strings"):
         utfprint("Batching disabled due to retained grammar or bans",2)
         return False
@@ -9333,7 +9338,8 @@ Change Mode<br>
                     bring_terminal_to_foreground()
 
                 #if it's a non-batchable request and we already have batching ongoing, stall this request
-                if batched_request_runner_count > 0 and not continuous_batching_python_eligible(genparams, api_format):
+                batch_eligible = continuous_batching_python_eligible(genparams, api_format)
+                if not batch_eligible:
                     with batched_cond:
                         while batched_request_runner_count > 0:
                             batched_cond.wait()
@@ -9344,12 +9350,12 @@ Change Mode<br>
                         sse_stream_flag = True
                     if (api_format == 6 or api_format == 7) and genparams.get('stream', True):
                         sse_stream_flag = True
-                    if continuous_batching_python_eligible(genparams, api_format):
+                    if batch_eligible:
                         genparams['_batch_expected'] = True
-                        modelbusy.release()
-                        is_batchable_req = True
                         with batched_cond:
                             batched_request_runner_count += 1
+                        is_batchable_req = True
+                        modelbusy.release()
 
                     keep_text_gen = genparams.get('kcpp_extra_args', {}).get('keep_text_gen_on_disconnect', gendefaults.get('keep_text_gen_on_disconnect'))
                     # batched generations cannot be recovered through generate/check, so those still abort

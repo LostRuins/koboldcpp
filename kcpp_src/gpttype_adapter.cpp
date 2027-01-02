@@ -4924,10 +4924,8 @@ static bool batch_inputs_eligible(const generation_inputs & inputs)
     {
         return false;
     }
-    if(inputs.guidance_scale != 1.0f)
-    {
-        return false;
-    }
+    // Guidance scale alone has no effect without the guidance context and
+    // negative prompt already excluded above.
     if(inputs.images_len < 0 || inputs.audio_len < 0 || inputs.images_len > 2048 ||
        inputs.audio_len > 2048 || inputs.images_len + inputs.audio_len > 2048)
     {
@@ -6257,11 +6255,10 @@ int gpttype_batch_generate_submit(const generation_inputs inputs)
     {
         return -1;
     }
-    std::lock_guard<std::mutex> lock(batch_mutex);
-    if(batch_legacy_active || batch_legacy_waiting > 0)
-    {
-        return -1;
-    }
+    // Returning -1 here would turn each overlapping submission into another
+    // legacy waiter. Let legacy work drain before admitting new batch work.
+    std::unique_lock<std::mutex> lock(batch_mutex);
+    batch_cv.wait(lock, [](){ return !batch_legacy_active && batch_legacy_waiting == 0; });
     auto req = std::make_unique<BatchGenerateRequest>();
     req->id = batch_next_request_id++;
     req->prompt = inputs.prompt ? inputs.prompt : "";
