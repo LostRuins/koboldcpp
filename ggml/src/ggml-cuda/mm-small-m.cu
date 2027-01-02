@@ -238,7 +238,7 @@ static __device__ __forceinline__ void gemv16_load_x(const TX * x, int64_t k8, f
         const nv_bfloat162 * p = (const nv_bfloat162 *) &a;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float2 f = __bfloat1622float2(p[i]);
+            const float2 f = ggml_cuda_cast<float2>(p[i]); //kcpp: Use the scalar fallback below SM 80 where __bfloat1622float2 is unavailable.
             v[2*i + 0] = f.x; v[2*i + 1] = f.y;
         }
     }
@@ -267,7 +267,7 @@ static __global__ void __launch_bounds__(256) mul_mat_gemv16(
             const nv_bfloat162 * p = (const nv_bfloat162 *) &a;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float2 f = __bfloat1622float2(p[i]);
+                const float2 f = ggml_cuda_cast<float2>(p[i]);  //kcpp: Use the scalar fallback below SM 80 where __bfloat1622float2 is unavailable.
                 sum = fmaf(f.x, xv[2*i + 0], sum);
                 sum = fmaf(f.y, xv[2*i + 1], sum);
             }
