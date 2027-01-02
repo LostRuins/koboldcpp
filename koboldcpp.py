@@ -1014,9 +1014,12 @@ def init_library():
                 else:
                     print("!!! Attempting to use FAILSAFE MODE !!!")
                 libname = lib_failsafe
+            elif old_cpu_check() == 2:
+                raise SystemExit("This CPU lacks AVX. Install a failsafe backend to run KoboldCpp.")
             elif (args.usevulkan is not None) and file_exists(lib_vulkan_noavx2):
                 libname = lib_vulkan_noavx2
             elif file_exists(lib_noavx2):
+                args.usevulkan = None
                 libname = lib_noavx2
         elif (args.usevulkan is not None) and file_exists(lib_vulkan_noavx2):
             libname = lib_vulkan_noavx2
@@ -2262,22 +2265,25 @@ def auto_set_backend_cli():
             args.noavx2 = True
             args.failsafe = True
 
-    if eligible_cuda and exitcounter < 100 and MaxMemory[0]>3500000000 and (("Use CUDA" in runopts and CUDevicesNames[0]!="") or "Use hipBLAS (ROCm)" in runopts) and any(CUDevicesNames):
+    if eligible_cuda and not args.noavx2 and exitcounter < 100 and MaxMemory[0]>3500000000 and (("Use CUDA" in runopts and CUDevicesNames[0]!="") or "Use hipBLAS (ROCm)" in runopts) and any(CUDevicesNames):
         if "Use CUDA" in runopts or "Use hipBLAS (ROCm)" in runopts:
             args.usecuda = ["normal","mmq"]
             print(f"Auto Selected CUDA Backend (flag={cpusupport})\n")
             found_new_backend = True
-    elif exitcounter < 100 and (1 in VKIsDGPU) and (
-        (cpusupport<1 and "Use Vulkan" in runopts)
-        or (cpusupport<2 and "Use Vulkan (Old CPU)" in runopts)
-        or "Use Vulkan (Older CPU)" in runopts
-    ):
-        for i in range(0,len(VKIsDGPU)):
-            if VKIsDGPU[i]==1:
-                args.usevulkan = []
-                print(f"Auto Selected Vulkan Backend (flag={cpusupport})\n")
-                found_new_backend = True
-                break
+    elif exitcounter < 100 and 1 in VKIsDGPU:
+        # Match the flags used by init_library to the best compatible Vulkan build.
+        if cpusupport < 1 and not args.noavx2 and "Use Vulkan" in runopts:
+            found_new_backend = True
+        elif cpusupport < 2 and not args.failsafe and "Use Vulkan (Old CPU)" in runopts:
+            args.noavx2 = True
+            found_new_backend = True
+        elif "Use Vulkan (Older CPU)" in runopts:
+            args.noavx2 = True
+            args.failsafe = True
+            found_new_backend = True
+        if found_new_backend:
+            args.usevulkan = []
+            print(f"Auto Selected Vulkan Backend (flag={cpusupport})\n")
     if not found_new_backend:
         print(f"Auto Selected Default Backend (flag={cpusupport})\n")
 
@@ -12242,6 +12248,16 @@ def show_gui():
         global importvars_in_progress
         importvars_in_progress = True
         mydict = convert_invalid_args(mydict)
+
+        wants_vulkan = mydict.get("usevulkan") is not None
+        if mydict.get("failsafe") and not (failsafe_option or (wants_vulkan and vulkan_failsafe_option)):
+            if old_cpu_check() == 2 or not (noavx2_option or (wants_vulkan and vulkan_noavx2_option)):
+                importvars_in_progress = False
+                show_gui_msgbox("Cannot import settings", "No compatible failsafe backend is installed.")
+                return
+            mydict = dict(mydict, failsafe=False, noavx2=True)
+            if vulkan_noavx2_option is None:
+                mydict["usevulkan"] = None
 
         ple_var.set("|".join(parse_model_shards(mydict.get("ple", []))))
 
