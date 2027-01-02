@@ -282,6 +282,11 @@ static common_speculative_type speculative_draft_type_from_model(const llama_mod
         return COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
     }
 
+    if(model->arch == LLM_ARCH_HY_V4_NEXT_DFLY)
+    {
+        return COMMON_SPECULATIVE_TYPE_DRAFT_DFLY;
+    }
+
     if(model->arch == LLM_ARCH_DFLASH)
     {
         return model->dspark_markov_w1 != nullptr ? COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
@@ -299,7 +304,8 @@ static bool speculative_draft_type_verifies_all_logits(common_speculative_type t
 {
     return type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP
         || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH
-        || type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+        || type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK
+        || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY;
 }
 
 static bool speculative_draft_type_needs_preprocess_kv_rollback(common_speculative_type type)
@@ -1073,6 +1079,12 @@ static void speculative_decoding_setup(std::string spec_model_filename, llama_co
         draft_ctx_params.ctx_other = main_ctx;
         speculative_apply_block_draft_output_limits(draft_ctx_params, draft_spec_type);
     }
+    else if(draft_spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY)
+    {
+        // DFly2 has no KV cache of its own: the draft context reads the target's MLA cells and captured hidden rows via ctx_other
+        printf("Detected DFly2 draft model, using llama.cpp DFly2 speculative decoding.\n");
+        draft_ctx_params.ctx_other = main_ctx;
+    }
     draft_ctx = llama_init_from_model(draftmodel, draft_ctx_params);
     if(draft_ctx == NULL)
     {
@@ -1211,7 +1223,8 @@ static speculative_draft_result speculative_decoding_eval_chunk(llama_context * 
             llama_memory_seq_pos_min(llama_get_memory(main_ctx), 0),
             llama_memory_seq_pos_max(llama_get_memory(main_ctx), 0));
         mtp_spec_ckpt.update_tgt(main_ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        if(draft_ctx)
+        // DFly2 drafts are stateless between rounds (one-shot encode reading the target's captured rows), so there is no draft KV to checkpoint; upstream also never checkpoints a DFly draft
+        if(draft_ctx && draft_spec_type_active != COMMON_SPECULATIVE_TYPE_DRAFT_DFLY)
         {
             mtp_spec_ckpt.update_dft(draft_ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         }
@@ -9109,7 +9122,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                 const size_t replay_count = std::min(draft_results.verify_tokens.size(), (size_t) draft_accepted_this_round + 1);
 
                 mtp_spec_ckpt.load_tgt(llama_ctx_v4, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                if(draft_ctx)
+                if(draft_ctx && draft_spec_type_active != COMMON_SPECULATIVE_TYPE_DRAFT_DFLY)
                 {
                     mtp_spec_ckpt.load_dft(draft_ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
